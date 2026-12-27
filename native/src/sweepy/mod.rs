@@ -2121,14 +2121,28 @@ fn run_decide_worker(
     }
 
     let cfg_now = get_config();
-    let adv = apply_scoremaxxer_schedule_override(
+    let base_adv = apply_scoremaxxer_schedule_override(
         format_decision(&dec, &state_snapshot, burn_clocks),
         &state_snapshot,
         turn,
         &cfg_now,
     );
+    // Log full-board snapshot (stats, GM pyramid, all 5 facilities + shards + races) for post-run analysis
+    if matches!(
+        base_adv.action,
+        AdviceAction::Training { .. }
+            | AdviceAction::Rest { .. }
+            | AdviceAction::Outing { .. }
+            | AdviceAction::Infirmary
+            | AdviceAction::Wisdom
+            | AdviceAction::Race { .. }
+    ) {
+        if let Some(board_line) = gemini::format_board_audit_line(&state_snapshot, turn, scen_id) {
+            crate::tools::log(&board_line);
+        }
+    }
     let coach_res = gemini::maybe_review_decision(
-        adv,
+        base_adv,
         &state_snapshot,
         turn,
         scen_id,

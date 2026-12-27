@@ -1830,6 +1830,21 @@ pub fn should_invoke_llm(
         if (headroom <= 150 || target_rem <= 80) && other_needs_work {
             return (true, "blueprint-stat-steering");
         }
+        // Highroll catcher for lagging target stats (e.g. 1-Wit deck relying on Wit rainbows/highrolls):
+        // Wake Coach when a lagging target stat (deficit >= 350 and >= 200 further behind than Sweepy's pick)
+        // actually has a GOOD roll on the board (>= 32 total stat+SP or >= 2 partners or Ancestors) — never for dead empty clicks!
+        let picked_def = (cfg.blueprint.target_stats[facility_idx] - cur[facility_idx]).max(0);
+        let lagging_highroll = safe_facs.iter().any(|f| {
+            if f.facility_idx == facility_idx {
+                return false;
+            }
+            let alt_def = (cfg.blueprint.target_stats[f.facility_idx] - cur[f.facility_idx]).max(0);
+            let good_roll = (f.total_stat + f.sp) >= 32 || f.partners >= 2 || f.has_ancestors;
+            alt_def >= 350 && alt_def >= picked_def + 200 && good_roll
+        });
+        if lagging_highroll {
+            return (true, "lagging-stat-highroll");
+        }
         if let Some(picked) = safe_facs.iter().find(|f| f.facility_idx == facility_idx) {
             let best_val = safe_facs
                 .iter()
@@ -1873,18 +1888,19 @@ CORE DECISION PHILOSOPHY:
 - Follow `blueprint.user_goal_prompt` as your primary strategic objective, and factor in `upcoming_career_goals` (mandatory goal races consume that turn and grant 2 random-color fragments — plan Red shard locks and energy around back-to-back mandatory races!).
 - Treat Sweepy RL's pick as a strong raw-EV prior. Choose \"follow_sweepy\" on close coinflips or when Sweepy already serves the Career Blueprint well.
 - OVERRIDE Sweepy ONLY when a concrete strategic gain exists:
-  1. CAREER BLUEPRINT STAT STEERING: Steer away from stats already near cap/target toward lagging target stats (e.g. Stamina 1200 for Long S, Speed 1500, Power 1200+, Wit 1200, Guts 800-1000+), especially from Classic Year onward.
+  1. CAREER BLUEPRINT STAT STEERING: Steer away from stats already near cap/target toward lagging target stats (e.g. Stamina 1200 for Long S, Speed 1500, Power 1200+, Wit 1200, Guts 800-1000+), especially from Classic Year onward. Check `most_lagging_stat`: when a stat like Wit (often a 1-Wit deck relying on highrolls) is far behind target, prioritize catching strong rainbows / multi-partner highrolls on that stat — NEVER force weak empty clicks on it just to chase the deficit!
   2. GRAND MASTERS RED ANCHORS (when prefer_red_anchors=true):
      - Aim to enter Classic Late Dec (T48 -> WBC), Senior Late Dec (T72 -> Super WBC), and Finale (T78) with a ready RED burst (+35% Race Bonus, +50 Energy, Lv6 facilities).
      - NEVER pop a ready RED burst when turns_until_red_anchor <= 4 (impossible to rebuild 8 fragments!).
      - Lock Slot 1 / Slot 5 RED in T43-47, T65-71, T73-77 when a decent Red training exists, without throwing away monster +30 stat+SP rainbows.
+     - SENIOR BURST BUDGET (T58-T72): Aim to finish 3/3/3 (e.g. Yellow Lv3) BEFORE stacking an extra Lv4 Blue around T58-T62! After Summer 2 (T65+), if `mandatory_races_before_next_anchor >= 2` (e.g. T67+T68), you generally only have time for ONE burst before T72 — reserve that T65-T71 burst for RED (T72 Super WBC) instead of spending it on Yellow/Blue!
   3. GODDESS LEVEL BALANCING & TARGETS (Guideline: Y1 ~1/1/1 -> Y2 ~2/2/2 -> End ~R:5 / B:3+ / Y:3):
      - SOFT GUIDELINE (NOT a hard rule): Generally aim for balanced 1/1/1 by Y1 (T24), 2/2/2 by Y2 (T48), and 3/3/3 by T72, finishing around your Blueprint target (e.g. R:5 / B:3+ / Y:3).
      - It is totally fine to be temporarily behind on Red mid-career because T48, T72, and T78 Red anchors naturally supply 3 guaranteed Red levels — NEVER throw away strong trainings or high-EV Blue/Yellow bursts just to force strict symmetry!
      - Use Slot 1 & Slot 5 fragments as a tiebreaker/steer toward `lagging_colors` or Blueprint deficits when training EV is close.
      - Blue Burst buffs training + hints + SP and guarantees Ancestors proc; NEVER pop Blue or Yellow on a race turn!
   4. ENERGY, PRE-SUMMER PREP & ANCESTORS DATES:
-     - Pre-Summer (T35-36 before Summer 1, T59-60 before Summer 2): Enter Summer healthy (>=75 energy unless ready Red burst refills +50).
+     - Pre-Summer (T35-36 before Summer 1, T59-60 before Summer 2): Enter Summer healthy (>=75-80 energy unless ready Red burst refills +50). On T36/T60, avoid dropping below ~75 energy via a voluntary race if it would force a Summer Rest on T39/T63 — prefer a Wit click (enters Summer at ~90+ EN & feeds Wit!) or Rest when needed.
      - DO NOT WASTE ENERGY ON PAL OUTINGS (UNLESS NEEDED/2x SHARD): Ancestors Pal Outings restore +35 to +52 Energy! Avoid burning a Pal Outing when energy is already high (`vital >= max_vital - 25`, e.g. >=80/104) just to bump mood 4->5 or on a mediocre board — prefer a matching graded voluntary \"race\" (+50-75 SP + fans) or a safe training/Wit click, and save Pal Outings for <=65-70% energy (or mood <=3). EXCEPTION: Taking a Pal Outing at high energy IS acceptable if `gm_pyramid.other_command_shards.outing` carries a critical needed shard color (locking Slot 1/5, Red anchor, or lagging Goddess milestone) or a 2x (`double: true`) shard on a weak training board!
      - SAVE FINAL ANCESTORS DATE (#5 — PURE PASSION): When `next_pal_is_final_passion_date == true` (only 1 Ancestors date left!) AND `turn <= 64`, DO NOT burn the final Pal Outing early! Prefer Rest, Wit, or a solid training so you save Date #5's guaranteed Pure Passion (+52 Energy, +45 stats, +36 SP) for post-Senior-Summer (T65+, especially when `ancestors_passion_active == false`) to fuel late-game Red/Blue bursts!
      - On <=12% fail strong rainbows, take them; avoid >22% fail unless insane jackpot.
@@ -1989,18 +2005,30 @@ pub fn build_turn_context_json(
 
     let stat_keys = ["spd", "sta", "pow", "gut", "wit"];
     let mut stats_obj = serde_json::Map::new();
+    let mut worst_stat_idx = 0usize;
+    let mut worst_stat_def = -1i64;
     for i in 0..5 {
+        let def = (cfg.blueprint.target_stats[i] - cur_stats[i]).max(0);
+        if def > worst_stat_def {
+            worst_stat_def = def;
+            worst_stat_idx = i;
+        }
         stats_obj.insert(
             stat_keys[i].into(),
             json!({
                 "cur": cur_stats[i],
                 "target": cfg.blueprint.target_stats[i],
                 "cap": caps[i],
-                "deficit": (cfg.blueprint.target_stats[i] - cur_stats[i]).max(0),
+                "deficit": def,
                 "headroom": (caps[i] - cur_stats[i]).max(0),
             }),
         );
     }
+    let most_lagging_stat = if worst_stat_def >= 200 {
+        format!("{} (deficit {})", stat_keys[worst_stat_idx], worst_stat_def)
+    } else {
+        "balanced".to_string()
+    };
 
     let aptitudes = json!({
         "turf": aptitude_letter(j_i64(chara.and_then(|c| c.get("proper_ground_turf")))),
@@ -2108,6 +2136,7 @@ pub fn build_turn_context_json(
             "ancestors_passion_active": anc.passion_active,
             "ancestors_dates_remaining": anc.dates_remaining,
             "next_pal_is_final_passion_date": anc.dates_remaining == Some(1),
+            "most_lagging_stat": most_lagging_stat,
             "stats": stats_obj,
         },
         "sweepy_rl_pick": {
@@ -2784,6 +2813,93 @@ pub fn maybe_review_decision(
     }
 }
 
+// ── Compact Board Audit Log Line (for Post-Run Analysis in trackside-native.log) ──
+
+/// Format a compact 1-line full-board snapshot for post-run analysis:
+/// stats, energy/mood, GM pyramid + Goddess levels + Ancestors Passion/dates,
+/// all 5 facilities (+stat/+sp/energy/fail%/partners/shard/Anc), and top available voluntary races.
+pub fn format_board_audit_line(state: &J, turn: i64, scen_id: i64) -> Option<String> {
+    let chara = state.get("chara_info")?;
+    let vital = j_i64(chara.get("vital"));
+    let max_vital = j_i64(chara.get("max_vital")).max(100);
+    let mood = j_i64(chara.get("motivation"));
+    let sp = j_i64(chara.get("skill_point"));
+    let cur = current_stats_arr(state);
+    let pyr = if scen_id == 5 { parse_gm_pyramid(state) } else { None };
+    let empty_shards = BTreeMap::new();
+    let shards = pyr.as_ref().map(|p| &p.command_shards).unwrap_or(&empty_shards);
+    let facs = extract_facility_table(state, shards);
+    if facs.is_empty() {
+        return None;
+    }
+
+    let anc = detect_ancestors_state(state);
+    let mut gm_part = String::new();
+    if let Some(ref p) = pyr {
+        let ready = p.ready_burst.as_deref().unwrap_or("-");
+        let act = p.active_goddess.as_deref().unwrap_or("-");
+        let pas = if anc.passion_active { "Pas:ON" } else { "Pas:off" };
+        let dates = anc
+            .dates_remaining
+            .map(|d| format!(" D:{d}"))
+            .unwrap_or_default();
+        gm_part = format!(
+            " | GM:R{}/B{}/Y{} {}/8 rdy={ready} act={act} {pas}{dates}",
+            p.levels[0], p.levels[1], p.levels[2], p.bottom_count
+        );
+    }
+
+    let labels = ["SPD", "STA", "POW", "GUT", "WIT"];
+    let mut fac_bits = Vec::with_capacity(5);
+    for f in &facs {
+        let mut tags = Vec::new();
+        tags.push(format!("{}p", f.partners));
+        if let Some(ref sh) = f.shard {
+            let c = sh.color.chars().next().unwrap_or('?');
+            if sh.double {
+                tags.push(format!("2x{c}"));
+            } else {
+                tags.push(c.to_string());
+            }
+        }
+        if f.has_ancestors {
+            tags.push("Anc".into());
+        }
+        let dis = if !f.enabled { "OFF " } else { "" };
+        fac_bits.push(format!(
+            "{}:{dis}+{}st/{:+}sp/{:+}e/{}%({})",
+            labels[f.facility_idx],
+            f.total_stat,
+            f.sp,
+            f.energy,
+            f.fail_pct,
+            tags.join(",")
+        ));
+    }
+
+    let races = available_voluntary_races(state, turn);
+    let race_part = if races.is_empty() {
+        String::new()
+    } else {
+        let top: Vec<String> = races
+            .iter()
+            .take(2)
+            .map(|r| format!("{} {}({})", r.grade, r.name, r.program_id))
+            .collect();
+        format!(" | Races:{}", top.join(", "))
+    };
+
+    Some(format!(
+        "[sweepy-board] T{turn} HP:{vital}/{max_vital} M:{mood} SP:{sp} | Stats:{}/{}/{}/{}/{}{gm_part} | {}{race_part}",
+        cur[0],
+        cur[1],
+        cur[2],
+        cur[3],
+        cur[4],
+        fac_bits.join(" ")
+    ))
+}
+
 // ── Run Pace Checkpoints (T24 Junior End, T37 Summer 1, T48 Classic End, T72 Senior End) ──
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2835,32 +2951,50 @@ pub fn evaluate_run_pace(
     let d_sta = cur_sta - tgt_sta;
     let d_wit = cur_wit - tgt_wit;
 
-    let (raw_deficit, surplus, other_delta, detail_core) = if let Some(tgt_pow) = tgt_pow_opt {
-        let d_pow = cur_pow - tgt_pow;
-        let d_gut = cur_gut - base_other;
-        let def = (-d_spd).max(0) + (-d_sta).max(0) + (-d_pow).max(0) + (-d_wit).max(0);
-        let sur = d_spd.max(0) + d_sta.max(0) + d_pow.max(0) + d_wit.max(0) + d_gut.max(0);
-        let core = format!(
-            "Spd {cur_spd}/{tgt_spd} · Sta {cur_sta}/{tgt_sta} · Pow {cur_pow}/{tgt_pow} · Wit {cur_wit}/{tgt_wit}"
-        );
-        (def, sur, d_gut, core)
-    } else {
-        let d_pg = (cur_pow + cur_gut) - base_other;
-        let def = (-d_spd).max(0) + (-d_sta).max(0) + (-d_wit).max(0);
-        let sur = d_spd.max(0) + d_sta.max(0) + d_wit.max(0) + d_pg.max(0);
-        let core = format!(
-            "Spd {cur_spd}/{tgt_spd} · Sta {cur_sta}/{tgt_sta} · Wit {cur_wit}/{tgt_wit}"
-        );
-        (def, sur, d_pg, core)
-    };
+    let (raw_deficit, surplus, other_delta, worst_anchor_name, worst_anchor_gap, detail_core) =
+        if let Some(tgt_pow) = tgt_pow_opt {
+            let d_pow = cur_pow - tgt_pow;
+            let d_gut = cur_gut - base_other;
+            let def = (-d_spd).max(0) + (-d_sta).max(0) + (-d_pow).max(0) + (-d_wit).max(0);
+            let sur = d_spd.max(0) + d_sta.max(0) + d_pow.max(0) + d_wit.max(0) + d_gut.max(0);
+            let anchors = [
+                ("SPD", -d_spd),
+                ("STA", -d_sta),
+                ("POW", -d_pow),
+                ("WIT", -d_wit),
+            ];
+            let (wn, wg) = anchors.into_iter().max_by_key(|(_, g)| *g).unwrap_or(("", 0));
+            let core = format!(
+                "Spd {cur_spd}/{tgt_spd} · Sta {cur_sta}/{tgt_sta} · Pow {cur_pow}/{tgt_pow} · Wit {cur_wit}/{tgt_wit}"
+            );
+            (def, sur, d_gut, wn, wg, core)
+        } else {
+            let d_pg = (cur_pow + cur_gut) - base_other;
+            let def = (-d_spd).max(0) + (-d_sta).max(0) + (-d_wit).max(0);
+            let sur = d_spd.max(0) + d_sta.max(0) + d_wit.max(0) + d_pg.max(0);
+            let anchors = [("SPD", -d_spd), ("STA", -d_sta), ("WIT", -d_wit)];
+            let (wn, wg) = anchors.into_iter().max_by_key(|(_, g)| *g).unwrap_or(("", 0));
+            let core = format!(
+                "Spd {cur_spd}/{tgt_spd} · Sta {cur_sta}/{tgt_sta} · Wit {cur_wit}/{tgt_wit}"
+            );
+            (def, sur, d_pg, wn, wg, core)
+        };
 
     // 65% compensating credit from ahead stats so strong Power/Guts/other stats can make up a gap
     let effective_gap = raw_deficit - (surplus * 65 / 100);
 
     let (verdict, headline) = if effective_gap <= 0 {
-        ("ahead", format!("PACE AHEAD ({label})"))
+        if worst_anchor_gap >= 180 {
+            ("behind", format!("LAGGING {worst_anchor_name} -{worst_anchor_gap} ({label})"))
+        } else {
+            ("ahead", format!("PACE AHEAD ({label})"))
+        }
     } else if effective_gap <= 90 {
-        ("on_track", format!("ON TRACK ({label})"))
+        if worst_anchor_gap >= 180 {
+            ("behind", format!("ON TRACK · {worst_anchor_name} -{worst_anchor_gap} ({label})"))
+        } else {
+            ("on_track", format!("ON TRACK ({label})"))
+        }
     } else if effective_gap <= 200 && !(cur_spd < tgt_spd - 180 && effective_gap > 140) {
         ("behind", format!("SLIGHTLY BEHIND ({label})"))
     } else {
@@ -3368,5 +3502,15 @@ mod tests {
         .unwrap();
         assert_eq!(bad61.checkpoint_turn, 61);
         assert_eq!(bad61.verdict, "restart");
+
+        // T61 with huge Sta/Pow surplus BUT Wit 583/800 (-217) -> warns LAGGING WIT instead of false PACE AHEAD!
+        let wit_lag61 = evaluate_run_pace(
+            61,
+            [(1228, 1500), (1057, 1400), (950, 1500), (600, 1300), (583, 1300)],
+            &bp,
+        )
+        .unwrap();
+        assert_eq!(wit_lag61.verdict, "behind");
+        assert!(wit_lag61.headline.contains("WIT"));
     }
 }
