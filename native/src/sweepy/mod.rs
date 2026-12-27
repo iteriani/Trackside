@@ -114,6 +114,8 @@ pub struct SweepyConfig {
     pub force_schedule_in_scoremaxxer: bool,
     pub parent_config: ParentConfig,
     pub strategy_coach: gemini::StrategyCoachConfig,
+    pub pause_after_first_inspo: bool,
+    pub pause_on_restart_pace: bool,
     pub autoplay_dry_run: bool,
     pub autoplay_delay_ms: u64,
 }
@@ -142,6 +144,8 @@ impl Default for SweepyConfig {
             force_schedule_in_scoremaxxer: false,
             parent_config: ParentConfig::default(),
             strategy_coach: gemini::StrategyCoachConfig::default(),
+            pause_after_first_inspo: true,
+            pause_on_restart_pace: false,
             autoplay_dry_run: false,
             autoplay_delay_ms: 650,
         }
@@ -343,6 +347,7 @@ pub struct TelemetrySnap {
     pub live_perf: [i64; 5],
     pub live_mastered: usize,
     pub running_style: i64,
+    pub pace_checkpoint: Option<gemini::PaceCheckpoint>,
 }
 
 #[derive(Debug, Clone)]
@@ -851,6 +856,11 @@ struct EngineState {
     last_advised_race: Option<AdvisedRace>,
     last_advice_was_skills: bool,
 
+    // First Inspiration pause & Pace checkpoint logging (reset per career)
+    saw_first_inspo: bool,
+    paused_after_first_inspo: bool,
+    last_logged_pace_cp: i64,
+
     // Async coordination
     last_fingerprint: Option<String>,
     active_cancel: Option<Arc<AtomicBool>>,
@@ -896,6 +906,9 @@ impl EngineState {
         self.last_advised_race = None;
         self.last_fingerprint = None;
         self.resume_pending = true;
+        self.saw_first_inspo = false;
+        self.paused_after_first_inspo = false;
+        self.last_logged_pace_cp = 0;
         gemini::reset_session();
     }
 
@@ -1301,6 +1314,53 @@ impl EngineState {
             .get("chara_info")
             .map(|c| j_i64(c.get("turn")))
             .unwrap_or(0);
+
+        // Pause Autoplay right after First Inspiration (Classic Early Apr, T30->T31) to buy Ramonu skills
+        if cur_turn > 0 && cur_turn <= 36 {
+            let inspo_now = current_events.iter().any(|ev| {
+                let eid = j_i64(ev.get("event_id"));
+                let sid = j_i64(ev.get("story_id"));
+                matches!(eid, 7040 | 7044 | 7045)
+                    || sid == 400000040
+                    || (sid > 0 && catalog().story_name(sid).eq_ignore_ascii_case("Inspiration"))
+            });
+            if inspo_now {
+                self.saw_first_inspo = true;
+            } else if self.saw_first_inspo && !self.paused_after_first_inspo && current_events.is_empty() {
+                self.paused_after_first_inspo = true;
+                let cfg = get_config();
+                if cfg.pause_after_first_inspo && autoplay::is_enabled() {
+                    autoplay::set_enabled(
+                        false,
+                        "First Inspiration complete — buy Ramonu skills (F8 to resume)",
+                    );
+                    push_log(format!(
+                        "T{cur_turn}: Paused Autoplay after First Inspiration — buy Ramonu skills (press F8 to resume)"
+                    ));
+                }
+            }
+        }
+
+        // Log Run Pace Checkpoint once at each milestone (T24, T37, T48, T72) & optionally auto-pause on Restart
+        if matches!(cur_turn, 24 | 37 | 48 | 72) && self.last_logged_pace_cp < cur_turn {
+            let cp_opt = ui_lock()
+                .lock()
+                .ok()
+                .and_then(|u| u.telemetry.pace_checkpoint.clone());
+            if let Some(cp) = cp_opt {
+                if cp.checkpoint_turn == cur_turn {
+                    self.last_logged_pace_cp = cur_turn;
+                    push_log(format!("T{cur_turn} PACE: {} — {}", cp.headline, cp.detail));
+                    let cfg = get_config();
+                    if cp.verdict == "restart" && cfg.pause_on_restart_pace && autoplay::is_enabled() {
+                        autoplay::set_enabled(
+                            false,
+                            &format!("{} — review or restart run (F8 to resume)", cp.headline),
+                        );
+                    }
+                }
+            }
+        }
         let sm_cid = self
             .state
             .get("chara_info")
@@ -1473,6 +1533,17 @@ impl EngineState {
                 .unwrap_or(0);
         }
 
+        let turn_val = j_i64(chara.get("turn"));
+        let stats_arr = [
+            (j_i64(chara.get("speed")), j_i64(chara.get("max_speed")).max(1200)),
+            (j_i64(chara.get("stamina")), j_i64(chara.get("max_stamina")).max(1200)),
+            (j_i64(chara.get("power")), j_i64(chara.get("max_power")).max(1200)),
+            (j_i64(chara.get("guts")), j_i64(chara.get("max_guts")).max(1200)),
+            (j_i64(chara.get("wiz")), j_i64(chara.get("max_wiz")).max(1200)),
+        ];
+        let bp_now = get_config().strategy_coach.blueprint;
+        let pace_checkpoint = gemini::evaluate_run_pace(turn_val, stats_arr, &bp_now);
+
         let snap = TelemetrySnap {
             active: true,
             card_id,
@@ -1480,19 +1551,13 @@ impl EngineState {
             chara_name: cat.chara_name(card_id),
             scenario_id: self.scenario_id,
             scenario_label: scenario_label(self.scenario_id).into(),
-            turn: j_i64(chara.get("turn")),
+            turn: turn_val,
             vital: j_i64(chara.get("vital")),
             max_vital: j_i64(chara.get("max_vital")).max(100),
             mood: j_i64(chara.get("motivation")),
             sp: j_i64(chara.get("skill_point")),
             fans: j_i64(chara.get("fans")),
-            stats: [
-                (j_i64(chara.get("speed")), j_i64(chara.get("max_speed")).max(1200)),
-                (j_i64(chara.get("stamina")), j_i64(chara.get("max_stamina")).max(1200)),
-                (j_i64(chara.get("power")), j_i64(chara.get("max_power")).max(1200)),
-                (j_i64(chara.get("guts")), j_i64(chara.get("max_guts")).max(1200)),
-                (j_i64(chara.get("wiz")), j_i64(chara.get("max_wiz")).max(1200)),
-            ],
+            stats: stats_arr,
             facilities: extract_facilities(&self.state),
             gm_levels,
             gm_active_goddess: gm_active,
@@ -1500,6 +1565,7 @@ impl EngineState {
             live_perf,
             live_mastered,
             running_style: j_i64(chara.get("running_style")),
+            pace_checkpoint,
         };
 
         if let Ok(mut u) = ui_lock().lock() {

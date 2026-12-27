@@ -160,6 +160,26 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
         let nxt = !cfg.autoplay_dry_run;
         update_config(|c| c.autoplay_dry_run = nxt, false, false);
     }
+    if toggle_row(
+        ui,
+        "##sw_ap_inspo",
+        "Pause after First Inspiration (buy Ramonu skills)",
+        cfg.pause_after_first_inspo,
+        w,
+    ) {
+        let nxt = !cfg.pause_after_first_inspo;
+        update_config(|c| c.pause_after_first_inspo = nxt, false, false);
+    }
+    if toggle_row(
+        ui,
+        "##sw_ap_pace",
+        "Auto-pause Autoplay if Restart Recommended (T24/T37/T48)",
+        cfg.pause_on_restart_pace,
+        w,
+    ) {
+        let nxt = !cfg.pause_on_restart_pace;
+        update_config(|c| c.pause_on_restart_pace = nxt, false, false);
+    }
     let mut delay_ms = cfg.autoplay_delay_ms as i32;
     ui.set_next_item_width((w - 140.0).max(120.0));
     if ui.slider_config("Action delay (ms)##sw_ap_delay", 250, 2500).build(&mut delay_ms) {
@@ -1059,6 +1079,21 @@ pub(crate) fn draw_hud_window(ui: &Ui) {
                             rt.detail,
                         ),
                     );
+                }
+
+                // Run Pace Checkpoint Alert (T24 Junior End / T37 Summer 1 / T48 Classic End / T72 Senior End)
+                if let Some(cp) = &t.pace_checkpoint {
+                    let (p_col, prefix) = match cp.verdict.as_str() {
+                        "restart" => (BAD, "!! "),
+                        "behind" => (WARN, "! "),
+                        _ => (GOOD, ""),
+                    };
+                    if cp.verdict == "restart" {
+                        let _f = opt_semibold(ui, false);
+                        text_wrapped_colored(ui, p_col, &format!("{prefix}{} — {}", cp.headline, cp.detail));
+                    } else {
+                        text_wrapped_colored(ui, p_col, &format!("{prefix}{} · {}", cp.headline, cp.detail));
+                    }
                 }
 
                 // Compact 5-facility gains strip

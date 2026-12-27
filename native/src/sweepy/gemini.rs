@@ -890,9 +890,17 @@ pub fn parse_gm_pyramid(state: &J) -> Option<GmPyramid> {
     Some(pyr)
 }
 
-fn detect_ancestors_state(state: &J) -> (Option<i64>, bool) {
+#[derive(Debug, Clone, Copy, Default)]
+struct AncestorsState {
+    partner_pos: Option<i64>,
+    passion_active: bool,
+    outing_unlocked: bool,
+    dates_remaining: Option<i64>, // Some(0..=5) when evaluation row is present
+}
+
+fn detect_ancestors_state(state: &J) -> AncestorsState {
     let Some(chara) = state.get("chara_info").and_then(|v| v.as_object()) else {
-        return (None, false);
+        return AncestorsState::default();
     };
     let mut anc_pos = None;
     if let Some(arr) = chara.get("support_card_array").and_then(|v| v.as_array()) {
@@ -904,16 +912,81 @@ fn detect_ancestors_state(state: &J) -> (Option<i64>, bool) {
             }
         }
     }
-    let passion = chara
+    let passion_active = chara
         .get("chara_effect_id_array")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().any(|x| j_i64(Some(x)) == ANCESTORS_PASSION_EFFECT_ID))
         .unwrap_or(false);
-    (anc_pos, passion)
+
+    let mut outing_unlocked = false;
+    let mut dates_remaining = None;
+    if let Some(pos) = anc_pos {
+        if let Some(evals) = chara.get("evaluation_info_array").and_then(|v| v.as_array()) {
+            for row in evals {
+                let tid = j_i64(row.get("target_id")).max(j_i64(row.get("training_partner_id")));
+                if tid == pos {
+                    outing_unlocked = j_i64(row.get("is_outing")) > 0;
+                    let main_step = j_i64(row.get("story_step")).max(0);
+                    let group_arr = row.get("group_outing_info_array").and_then(|v| v.as_array());
+                    let indiv_done: i64 = group_arr
+                        .map(|a| a.iter().map(|g| j_i64(g.get("story_step")).max(0)).sum())
+                        .unwrap_or(0);
+                    let has_group_entries = group_arr.map(|a| !a.is_empty()).unwrap_or(false);
+                    let total_done = if !has_group_entries {
+                        main_step
+                    } else if main_step >= indiv_done + 1 && main_step >= 3 {
+                        main_step
+                    } else {
+                        indiv_done + main_step
+                    };
+                    dates_remaining = Some((5 - total_done).clamp(0, 5));
+                    break;
+                }
+            }
+        }
+    }
+
+    AncestorsState {
+        partner_pos: anc_pos,
+        passion_active,
+        outing_unlocked,
+        dates_remaining,
+    }
+}
+
+fn mandatory_goal_race_on_turn(state: &J, turn: i64) -> Option<(i64, String, i64)> {
+    let chara = state.get("chara_info");
+    let card_id = j_i64(chara.and_then(|c| c.get("card_id")));
+    let cat = catalog();
+    if let Some(goal) = cat
+        .career_goals_for_card(card_id)
+        .iter()
+        .find(|g| g.turn == turn && g.kind == 1 && g.cond_id > 0)
+    {
+        let info = cat.race_info(goal.cond_id);
+        let target_rank = if goal.req1 > 0 { goal.req1 } else { 18 };
+        return Some((goal.cond_id, info.name, target_rank));
+    }
+    let pid = j_i64(chara.and_then(|c| c.get("race_program_id")));
+    if pid > 0 {
+        let info = cat.race_info(pid);
+        return Some((pid, info.name, 18));
+    }
+    None
+}
+
+fn is_mandatory_race_board(orig: &AdviceSnap, facs: &[FacilityRow]) -> bool {
+    if matches!(orig.action, AdviceAction::EventChoice { .. }) {
+        return false;
+    }
+    if matches!(orig.action, AdviceAction::Race { mandatory: true, .. }) {
+        return true;
+    }
+    !facs.is_empty() && facs.iter().all(|f| !f.enabled)
 }
 
 pub fn extract_facility_table(state: &J, shards: &BTreeMap<i64, ShardInfo>) -> Vec<FacilityRow> {
-    let (anc_pos, _) = detect_ancestors_state(state);
+    let anc_pos = detect_ancestors_state(state).partner_pos;
     let mut eval_by_partner: BTreeMap<i64, i64> = BTreeMap::new();
     if let Some(arr) = state
         .get("chara_info")
@@ -1356,6 +1429,33 @@ fn build_override_race(
     }
 }
 
+fn build_override_mandatory_race(
+    orig: &AdviceSnap,
+    state: &J,
+    turn: i64,
+    burn_clocks: bool,
+    tag: &str,
+    reason: &str,
+) -> AdviceSnap {
+    let (pid, rname, target_rank) = mandatory_goal_race_on_turn(state, turn)
+        .unwrap_or((0, "Mandatory Career Race".into(), 18));
+    let clock_limit = if burn_clocks { 1 } else { target_rank };
+    AdviceSnap {
+        category: "race".into(),
+        headline: format!("ENTER RACE: {rname} [COACH]"),
+        subline: format!("[{tag}] {reason} | Sweepy: {}", orig.headline),
+        action: AdviceAction::Race {
+            phase: "entry".into(),
+            program_id: pid,
+            race_name: rname,
+            running_style: 0,
+            mandatory: true,
+            clock_limit,
+        },
+        ..Default::default()
+    }
+}
+
 fn apply_tier1_rules(
     orig: &AdviceSnap,
     state: &J,
@@ -1450,10 +1550,11 @@ fn apply_tier1_rules(
         };
     }
 
-    // 3) Flag if Sweepy wants to pop a ready RED burst too close to T48 / T72 / T78
-    let (anchor, turns_left) = next_red_anchor(turn);
-    let in_post_summer_senior = anchor == 72 && (65..=71).contains(&turn);
-    let hold_red_hint = (matches!(turns_left, 1..=5) || in_post_summer_senior)
+    // 3) Flag if Sweepy wants to pop a ready RED burst too close to T48 / T72 / T78.
+    // Soft warning at turns_left == 5 (T43 / T67 / T73); hard hold at turns_left <= 4 (T44-47 / T68-71 / T74-77).
+    // Do NOT over-hold at T65-T66 (6-7 turns before T72): popping there easily rebuilds a fresh burst before T72!
+    let (_anchor, turns_left) = next_red_anchor(turn);
+    let hold_red_hint = matches!(turns_left, 1..=5)
         && pyr.ready_burst.as_deref() == Some("Red")
         && matches!(orig.action, AdviceAction::Wisdom);
 
@@ -1469,16 +1570,30 @@ fn fallback_hold_red_move(
     pyr: &GmPyramid,
     turn: i64,
     blueprint: &CareerBlueprint,
+    burn_clocks: bool,
 ) -> AdviceSnap {
     let (anchor, turns_left) = next_red_anchor(turn);
+    let facs = extract_facility_table(state, &pyr.command_shards);
+    // CRITICAL: On a mandatory career race turn (e.g. T67 Kyoto Daishoten / T68 Tenno Sho Autumn),
+    // training and recreation are disabled — the ONLY legal non-Wisdom action is entering the mandatory race!
+    if is_mandatory_race_board(orig, &facs) {
+        let reason = format!(
+            "HOLD RED for T{anchor} ({} frag turns left) — run mandatory race",
+            turns_left.saturating_sub(1)
+        );
+        return build_override_mandatory_race(orig, state, turn, burn_clocks, "GM Rule", &reason);
+    }
+
     let vital = j_i64(state.get("chara_info").and_then(|c| c.get("vital")));
     let is_sum = is_summer_turn(turn);
-    let facs = extract_facility_table(state, &pyr.command_shards);
     let safe: Vec<&FacilityRow> = facs.iter().filter(|f| f.enabled && f.fail_pct <= 15).collect();
     let cur_stats = current_stats_arr(state);
 
     if (vital < 35 && turn != 77) || safe.is_empty() {
-        let reason = format!("HOLD RED for T{anchor} ({} frag turns left) — Rest safely", turns_left.saturating_sub(1));
+        let reason = format!(
+            "HOLD RED for T{anchor} ({} frag turns left) — Rest safely",
+            turns_left.saturating_sub(1)
+        );
         return build_override_rest(orig, is_sum, "GM Rule", &reason);
     }
 
@@ -1570,6 +1685,16 @@ pub fn should_invoke_llm(
             }
         }
         _ => return (false, "non-decision-screen"),
+    }
+
+    // Always catch Sweepy trying to burn the final Ancestors Date (#5, Pure Passion) before Senior Summer ends!
+    let anc_state = detect_ancestors_state(state);
+    if turn > 0
+        && turn <= 64
+        && anc_state.dates_remaining == Some(1)
+        && matches!(orig.action, AdviceAction::Outing { is_pal: true, .. })
+    {
+        return (true, "save-final-ancestors-date");
     }
 
     // Pacing gates (keep early career fast without sacrificing Goddess milestones or Summer 1!)
@@ -1719,7 +1844,7 @@ pub fn should_invoke_llm(
             if (best_val - picked_val) >= 16 {
                 return (true, "large-ev-gap");
             }
-            let (_, passion_on) = detect_ancestors_state(state);
+            let passion_on = anc_state.passion_active;
             if !passion_on && !picked.has_ancestors {
                 if let Some(anc) = safe_facs.iter().find(|f| f.has_ancestors) {
                     if picked_val - (anc.total_stat + anc.sp) <= 12 {
@@ -1752,10 +1877,13 @@ CORE DECISION PHILOSOPHY:
      - Hit milestones 1/1/1 by T24, 2/2/2 by T48, 3/3/3 by T72, then push the Blueprint's target color (e.g. Blue Lv5 for SP & hints).
      - Use Slot 1 & Slot 5 fragments to steer toward lagging/target colors instead of over-stacking an already-capped color.
      - Blue Burst buffs training + hints + SP and guarantees Ancestors proc; NEVER pop Blue or Yellow on a race turn!
-  4. ENERGY & PRE-SUMMER PREP (T35-36 before Summer 1, T59-60 before Summer 2):
-     - Enter Summer healthy (>=75 energy unless ready Red burst refills +50). Prefer Ancestors Pal Outing or Wit over Rest when available.
+  4. ENERGY, PRE-SUMMER PREP & FINAL ANCESTORS DATE (#5):
+     - Pre-Summer (T35-36 before Summer 1, T59-60 before Summer 2): Enter Summer healthy (>=75 energy unless ready Red burst refills +50).
+     - SAVE FINAL ANCESTORS DATE (#5 — PURE PASSION): When `next_pal_is_final_passion_date == true` (only 1 Ancestors date left!) AND `turn <= 64`, DO NOT burn the final Pal Outing early! Prefer Rest, Wit, or a solid training so you save Date #5's guaranteed Pure Passion (+52 Energy, +45 stats, +36 SP) for post-Senior-Summer (T65+, especially when `ancestors_passion_active == false`) to fuel late-game Red/Blue bursts!
      - On <=12% fail strong rainbows, take them; avoid >22% fail unless insane jackpot.
-  5. EVENTS: Pick the option that best fits the Blueprint (energy when low, SP on Senior New Year, target skills, avoid dead fragment colors when pyramid is 8/8 or active).
+  5. EVENTS & GODDESS FRAGMENT CHOICES:
+     - On `A Change of Pace with the Goddesses`: Choice #1 = +1 RED Fragment (+SP), Choice #2 = +1 BLUE Fragment (+Spd), Choice #3 = +1 YELLOW Fragment (+Sta) whenever pyramid <8/8 & no burst active! NEVER pick Choice #3 just for +4 Stamina when Blue is behind your Blueprint target (e.g. 3/5/3+) — pick Choice #2 (+1 BLUE Fragment) to steer toward Blue Lv5! When pyramid is already 8/8 or a burst is active, 0 fragments are added so pick by pure stat/SP value.
+     - Otherwise pick the option that best fits the Blueprint (energy when low, SP on Senior New Year, target skills).
   6. DEAD TRAINING vs. VOLUNTARY RACE: If all trainings are weak/empty (e.g. an empty Wit click with <=22 total stats, 0 partners, or >5% fail risk on a weak click) AND `available_races` has a matching graded race (G1 > G2 > G3) — ESPECIALLY when holding a full 8/8 Red Burst before T48/T72 (Red refills +50 Energy next turn!) or needing fans/SP — STRONGLY prefer overriding to \"race\" (pick the highest-grade matching `program_id`, G1 first then G2/G3). Racing has 0% training fail risk! Avoid entering a voluntary race if it would cause 3 consecutive normal races (fatigue risk).
 
 LEGALITY RULES:
@@ -1784,14 +1912,14 @@ pub fn build_turn_context_json(
     let cur_stats = current_stats_arr(state);
     let caps = max_stats_arr(state);
     let (anchor, turns_to_anchor) = next_red_anchor(turn);
-    let (anc_pos, passion_active) = detect_ancestors_state(state);
+    let anc = detect_ancestors_state(state);
 
     let empty_shards = BTreeMap::new();
     let shards = pyr.map(|p| &p.command_shards).unwrap_or(&empty_shards);
     let facs = extract_facility_table(state, shards);
 
     let is_event = matches!(orig.action, AdviceAction::EventChoice { .. });
-    let is_mand_race = matches!(orig.action, AdviceAction::Race { mandatory: true, .. });
+    let is_mand_race = is_mandatory_race_board(orig, &facs);
     let consec_races = consecutive_races_before(state, turn);
     let avail_races = if !is_event && !is_mand_race {
         available_voluntary_races(state, turn)
@@ -1803,7 +1931,13 @@ pub fn build_turn_context_json(
     if is_event {
         legal.push("event_choice".into());
     } else if is_mand_race {
-        if pyr.map(|p| p.ready_burst.as_deref() == Some("Red") && p.active_goddess.is_none()).unwrap_or(false) {
+        if matches!(orig.action, AdviceAction::Wisdom) {
+            // Sweepy wants to pop Wisdom on a mandatory race turn -> only legal override is entering the mandatory race!
+            legal.push("race".into());
+        } else if pyr
+            .map(|p| p.ready_burst.as_deref() == Some("Red") && p.active_goddess.is_none())
+            .unwrap_or(false)
+        {
             legal.push("wisdom".into());
         }
     } else {
@@ -1822,7 +1956,11 @@ pub fn build_turn_context_json(
         legal.push("rest".into());
         if !is_summer_turn(turn) {
             legal.push("outing_solo".into());
-            if anc_pos.is_some() || matches!(orig.action, AdviceAction::Outing { is_pal: true, .. }) {
+            let pal_has_dates = anc.dates_remaining.map(|n| n > 0).unwrap_or(true);
+            if pal_has_dates
+                && (anc.partner_pos.is_some()
+                    || matches!(orig.action, AdviceAction::Outing { is_pal: true, .. }))
+            {
                 legal.push("outing_pal".into());
             }
             let inf_enabled = find_command_row(state, 801)
@@ -1959,7 +2097,10 @@ pub fn build_turn_context_json(
             "sp": sp,
             "fans": fans,
             "aptitudes": aptitudes,
-            "ancestors_passion_active": passion_active,
+            "mandatory_race_turn": is_mand_race,
+            "ancestors_passion_active": anc.passion_active,
+            "ancestors_dates_remaining": anc.dates_remaining,
+            "next_pal_is_final_passion_date": anc.dates_remaining == Some(1),
             "stats": stats_obj,
         },
         "sweepy_rl_pick": {
@@ -2047,20 +2188,48 @@ pub fn build_turn_context_json(
             })
             .unwrap_or_default();
         let meta = catalog().lookup_event_for_story(sid, &sup_ids);
+        let title = if sid > 0 {
+            catalog().story_name(sid)
+        } else {
+            "Event".into()
+        };
+        let is_goddess_pace = title.eq_ignore_ascii_case("A Change of Pace with the Goddesses");
+        let pyr_blocks_frag = pyr
+            .map(|p| p.bottom_count >= 8 || p.active_goddess.is_some())
+            .unwrap_or(false);
         let raw_choices = event_choices(ev);
         let choices_j: Vec<J> = (0..raw_choices.len())
             .map(|idx| {
-                let sum = meta
+                let base_sum = meta
                     .and_then(|m| m.choices.get(idx))
                     .map(|c| c.summary.clone())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "(outcome unknown)".into());
+                let sum = if is_goddess_pace {
+                    let frag_note = if pyr_blocks_frag {
+                        "[0 FRAGMENTS - pyramid full/active, pure stat pick]"
+                    } else {
+                        match idx {
+                            0 => "[+1 RED Fragment]",
+                            1 => "[+1 BLUE Fragment]",
+                            2 => "[+1 YELLOW Fragment]",
+                            _ => "",
+                        }
+                    };
+                    if frag_note.is_empty() {
+                        base_sum
+                    } else {
+                        format!("{frag_note} {base_sum}")
+                    }
+                } else {
+                    base_sum
+                };
                 json!({ "slot": idx + 1, "summary": sum })
             })
             .collect();
         ctx["active_event"] = json!({
             "story_id": sid,
-            "title": if sid > 0 { catalog().story_name(sid) } else { "Event".into() },
+            "title": title,
             "choices": choices_j,
         });
     }
@@ -2193,12 +2362,26 @@ pub fn apply_validated_reply(
             Some(build_override_wisdom(&orig, ready, source_tag, &reason))
         }
         "race" => {
-            let avail = available_voluntary_races(state, turn);
-            let picked = avail
-                .iter()
-                .find(|r| reply.program_id > 0 && r.program_id == reply.program_id)
-                .or_else(|| avail.first());
-            picked.map(|r| build_override_race(&orig, r, burn_clocks, source_tag, &reason))
+            let empty_shards = BTreeMap::new();
+            let shards = pyr.map(|p| &p.command_shards).unwrap_or(&empty_shards);
+            let facs = extract_facility_table(state, shards);
+            if is_mandatory_race_board(&orig, &facs) {
+                Some(build_override_mandatory_race(
+                    &orig,
+                    state,
+                    turn,
+                    burn_clocks,
+                    source_tag,
+                    &reason,
+                ))
+            } else {
+                let avail = available_voluntary_races(state, turn);
+                let picked = avail
+                    .iter()
+                    .find(|r| reply.program_id > 0 && r.program_id == reply.program_id)
+                    .or_else(|| avail.first());
+                picked.map(|r| build_override_race(&orig, r, burn_clocks, source_tag, &reason))
+            }
         }
         "event_choice" => {
             if let AdviceAction::EventChoice { slot, choice_count } = orig.action {
@@ -2429,7 +2612,7 @@ pub fn maybe_review_decision(
     if !should_call || llm_paused {
         if hard_hold_red {
             if let Some(ref p) = pyr {
-                let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint);
+                let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint, cfg.burn_clocks);
                 bump_runtime_counter(true);
                 return CoachResult {
                     advice: fb,
@@ -2482,7 +2665,7 @@ pub fn maybe_review_decision(
                 );
                 if hard_hold_red {
                     if let Some(ref p) = pyr {
-                        let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint);
+                        let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint, cfg.burn_clocks);
                         bump_runtime_counter(true);
                         return CoachResult {
                             advice: fb,
@@ -2515,7 +2698,7 @@ pub fn maybe_review_decision(
             // Even if LLM says follow_sweepy when hard_hold_red is true, NEVER pop Red with <=4 turns left!
             if hard_hold_red && matches!(reply.decision.as_str(), "follow_sweepy" | "wisdom") {
                 if let Some(ref p) = pyr {
-                    let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint);
+                    let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint, cfg.burn_clocks);
                     bump_runtime_counter(true);
                     set_runtime_status("ready", format!("T{turn} Hard-Hold Red ({lat_ms}ms)"), None);
                     return CoachResult {
@@ -2561,7 +2744,7 @@ pub fn maybe_review_decision(
                 set_runtime_status("exhausted", short.clone(), Some(true));
                 if hard_hold_red {
                     if let Some(ref p) = pyr {
-                        let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint);
+                        let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint, cfg.burn_clocks);
                         bump_runtime_counter(true);
                         return CoachResult {
                             advice: fb,
@@ -2578,7 +2761,7 @@ pub fn maybe_review_decision(
             set_runtime_status("error", format!("{src_tag} err: {short_err}"), None);
             if hard_hold_red {
                 if let Some(ref p) = pyr {
-                    let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint);
+                    let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint, cfg.burn_clocks);
                     bump_runtime_counter(true);
                     return CoachResult {
                         advice: fb,
@@ -2592,6 +2775,90 @@ pub fn maybe_review_decision(
             }
         }
     }
+}
+
+// ── Run Pace Checkpoints (T24 Junior End, T37 Summer 1, T48 Classic End, T72 Senior End) ──
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaceCheckpoint {
+    pub checkpoint_turn: i64,
+    pub label: String,
+    pub verdict: String,  // "ahead" | "on_track" | "behind" | "restart"
+    pub headline: String, // e.g. "ON TRACK" | "RESTART RECOMMENDED!"
+    pub detail: String,
+    pub effective_gap: i64,
+}
+
+/// Evaluate career stat pace at T24 (End of Junior), T37 (Start of First Summer),
+/// T48 (End of Classic), and T72 (End of Senior), giving compensating credit when
+/// Power/Guts or other stats are ahead of benchmark.
+pub fn evaluate_run_pace(
+    turn: i64,
+    stats: [(i64, i64); 5],
+    blueprint: &CareerBlueprint,
+) -> Option<PaceCheckpoint> {
+    if turn < 24 {
+        return None;
+    }
+    let (cp_turn, label, tgt_spd, tgt_sta, tgt_wit, base_pg) = if turn < 37 {
+        (24, "End of Junior (T24)", 380, 280, 280, 520)
+    } else if turn < 48 {
+        (37, "Start of Summer 1 (T37)", 600, 400, 400, 700)
+    } else if turn < 72 {
+        (48, "End of Classic (T48)", 900, 600, 600, 1050)
+    } else {
+        let s = (blueprint.target_stats[0] * 92) / 100;
+        let st = (blueprint.target_stats[1] * 92) / 100;
+        let w = (blueprint.target_stats[4] * 92) / 100;
+        let pg = ((blueprint.target_stats[2] + blueprint.target_stats[3]) * 90) / 100;
+        (72, "End of Senior (T72)", s, st, w, pg)
+    };
+
+    let cur_spd = stats[0].0;
+    let cur_sta = stats[1].0;
+    let cur_pow = stats[2].0;
+    let cur_gut = stats[3].0;
+    let cur_wit = stats[4].0;
+
+    let d_spd = cur_spd - tgt_spd;
+    let d_sta = cur_sta - tgt_sta;
+    let d_wit = cur_wit - tgt_wit;
+    let d_pg = (cur_pow + cur_gut) - base_pg;
+
+    let raw_deficit = (-d_spd).max(0) + (-d_sta).max(0) + (-d_wit).max(0);
+    let surplus = d_spd.max(0) + d_sta.max(0) + d_wit.max(0) + d_pg.max(0);
+    // 65% compensating credit from ahead stats so strong Power/Guts/other stats can make up a gap
+    let effective_gap = raw_deficit - (surplus * 65 / 100);
+
+    let (verdict, headline) = if effective_gap <= 0 {
+        ("ahead", format!("PACE AHEAD ({label})"))
+    } else if effective_gap <= 90 {
+        ("on_track", format!("ON TRACK ({label})"))
+    } else if effective_gap <= 200 && !(cur_spd < tgt_spd - 180 && effective_gap > 140) {
+        ("behind", format!("SLIGHTLY BEHIND ({label})"))
+    } else {
+        ("restart", format!("RESTART RECOMMENDED ({label})"))
+    };
+
+    let comp_note = if surplus > 0 && raw_deficit > 0 {
+        format!(" | Comp +{surplus} other")
+    } else if d_pg != 0 {
+        format!(" | Pow+Gut {d_pg:+}")
+    } else {
+        String::new()
+    };
+    let detail = format!(
+        "Spd {cur_spd}/{tgt_spd} · Sta {cur_sta}/{tgt_sta} · Wit {cur_wit}/{tgt_wit}{comp_note}"
+    );
+
+    Some(PaceCheckpoint {
+        checkpoint_turn: cp_turn,
+        label: label.to_string(),
+        verdict: verdict.to_string(),
+        headline,
+        detail,
+        effective_gap,
+    })
 }
 
 // ── Unit Tests ───────────────────────────────────────────────────────────────
@@ -2740,7 +3007,7 @@ mod tests {
         };
         let t1_46 = apply_tier1_rules(&sw_wis, &st46, 46, 5, Some(&pyr46), &cfg);
         assert!(t1_46.hold_red_hint);
-        let fb = fallback_hold_red_move(&sw_wis, &st46, &pyr46, 46, &cfg.blueprint);
+        let fb = fallback_hold_red_move(&sw_wis, &st46, &pyr46, 46, &cfg.blueprint, false);
         assert!(matches!(fb.action, AdviceAction::Training { facility_idx: 1, .. }));
     }
 
@@ -2942,5 +3209,118 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn mandatory_race_board_forbids_outing_and_saves_final_ancestors_date() {
+        // 1) T67 (Kyoto Daishoten mandatory race): all facilities disabled while Sweepy tries to pop Red Wisdom
+        let mut st67 = sample_gm_state(67, 65, true);
+        for cmd in st67["home_info"]["command_info_array"].as_array_mut().unwrap() {
+            cmd["is_enable"] = json!(0);
+        }
+        let pyr67 = parse_gm_pyramid(&st67).unwrap();
+        let cfg = StrategyCoachConfig::default();
+        let sw_wis = AdviceSnap {
+            category: "wisdom".into(),
+            headline: "ACTIVATE GODDESS WISDOM".into(),
+            action: AdviceAction::Wisdom,
+            ..Default::default()
+        };
+        let (_ctx, legal) =
+            build_turn_context_json(&sw_wis, &st67, 67, 5, Some(&pyr67), &cfg, true);
+        assert!(legal.contains(&"race".to_string()));
+        assert!(!legal.contains(&"outing_pal".to_string()));
+        assert!(!legal.contains(&"rest".to_string()));
+
+        // Fallback Hold-Red on mandatory race turn MUST enter Kyoto Daishoten (mandatory: true), NEVER Rest/Outing!
+        let fb = fallback_hold_red_move(&sw_wis, &st67, &pyr67, 67, &cfg.blueprint, false);
+        assert!(matches!(
+            fb.action,
+            AdviceAction::Race {
+                mandatory: true,
+                program_id,
+                ..
+            } if program_id > 0
+        ));
+
+        // 2) T65 (7 turns before T72): do NOT trigger hold_red_hint early!
+        let st65 = sample_gm_state(65, 65, true);
+        let pyr65 = parse_gm_pyramid(&st65);
+        let t1_65 = apply_tier1_rules(&sw_wis, &st65, 65, 5, pyr65.as_ref(), &cfg);
+        assert!(!t1_65.hold_red_hint);
+
+        // 3) Final Ancestors Date (#5) detection on T60: 3 indiv dates + 1 group date done -> 1 remaining!
+        let mut st60 = sample_gm_state(60, 50, false);
+        st60["chara_info"]["evaluation_info_array"] = json!([{
+            "target_id": 6,
+            "training_partner_id": 6,
+            "is_outing": 1,
+            "story_step": 1,
+            "group_outing_info_array": [
+                {"chara_id": 9040, "story_step": 1},
+                {"chara_id": 9041, "story_step": 1},
+                {"chara_id": 9042, "story_step": 1}
+            ]
+        }]);
+        let anc = detect_ancestors_state(&st60);
+        assert_eq!(anc.dates_remaining, Some(1));
+        let sw_pal = AdviceSnap {
+            category: "outing".into(),
+            headline: "PAL / GROUP OUTING".into(),
+            action: AdviceAction::Outing {
+                is_pal: true,
+                select_id: 9040,
+                is_summer: false,
+            },
+            ..Default::default()
+        };
+        let pyr60 = parse_gm_pyramid(&st60);
+        let (fire60, reason60) =
+            should_invoke_llm(&sw_pal, &st60, 60, 5, pyr60.as_ref(), &cfg, false);
+        assert!(fire60);
+        assert_eq!(reason60, "save-final-ancestors-date");
+    }
+
+    #[test]
+    fn run_pace_checkpoints_flag_restarts_and_credit_compensating_stats() {
+        let bp = CareerBlueprint::default();
+
+        // T37 Start of Summer 1: hits 600/400/400 -> ahead/on_track
+        let ok37 = evaluate_run_pace(
+            37,
+            [(610, 1500), (410, 1400), (420, 1500), (300, 1300), (400, 1300)],
+            &bp,
+        )
+        .unwrap();
+        assert_eq!(ok37.checkpoint_turn, 37);
+        assert_eq!(ok37.verdict, "ahead");
+
+        // T37 behind on Stamina (-100) BUT +220 ahead in Power+Guts -> compensated to on_track!
+        let comp37 = evaluate_run_pace(
+            37,
+            [(600, 1500), (300, 1400), (620, 1500), (300, 1300), (400, 1300)],
+            &bp,
+        )
+        .unwrap();
+        assert!(matches!(comp37.verdict.as_str(), "ahead" | "on_track"));
+
+        // T37 way behind across the board -> RESTART RECOMMENDED
+        let bad37 = evaluate_run_pace(
+            37,
+            [(430, 1500), (280, 1400), (340, 1500), (220, 1300), (290, 1300)],
+            &bp,
+        )
+        .unwrap();
+        assert_eq!(bad37.verdict, "restart");
+
+        // T48 End of Classic: 900/600/600 target check
+        let ok48 = evaluate_run_pace(
+            48,
+            [(910, 1500), (610, 1400), (650, 1500), (420, 1300), (600, 1300)],
+            &bp,
+        )
+        .unwrap();
+        assert_eq!(ok48.checkpoint_turn, 48);
+        assert_eq!(ok48.verdict, "ahead");
     }
 }
