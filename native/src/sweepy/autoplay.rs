@@ -1081,18 +1081,38 @@ unsafe fn step_outing(is_pal: bool, select_id: i64, is_summer: bool, btns: &[Liv
                     })
                     .map(|(p, _, _)| *p)
             } else {
-                // Non-GM Pal card (prefer unlocked group/pal card, never solo or completed)
-                annotated
-                    .iter()
-                    .find(|(_, grp, txt)| {
-                        (*grp
-                            || txt.contains("progenitor")
-                            || txt.contains("guide")
-                            || txt.contains("group event")
-                            || txt.contains("support"))
-                            && !txt.contains("event complete")
-                            && !txt.contains("complete all events")
-                            && !txt.contains("trainee")
+                // `select_id == 0` (e.g. Strategy Coach override to PAL / GROUP OUTING):
+                // Check Modal 2 rows FIRST so we NEVER click Modal 1's "group event" card behind Modal 2!
+                //   Tier 1 (Modal 2): incomplete individual Goddess (Darley -> Byerley -> Godolphin)
+                //   Tier 2 (Modal 2): unlocked `*grp` Progenitors & Guides finale row
+                //   Tier 3 (Modal 1): "group event" / Pal card row to open Modal 2
+                let pick_goddess = |name: &str| {
+                    annotated
+                        .iter()
+                        .find(|(_, _, txt)| txt.contains(name) && !txt.contains("event complete"))
+                };
+                pick_goddess("darley")
+                    .or_else(|| pick_goddess("byerley"))
+                    .or_else(|| pick_goddess("godolphin"))
+                    .or_else(|| {
+                        annotated.iter().find(|(_, grp, txt)| {
+                            *grp
+                                && !txt.contains("event complete")
+                                && !txt.contains("complete all events")
+                                && !txt.contains("group event")
+                                && !txt.contains("trainee")
+                        })
+                    })
+                    .or_else(|| {
+                        annotated.iter().find(|(_, _, txt)| {
+                            (txt.contains("group event")
+                                || txt.contains("progenitor")
+                                || txt.contains("guide")
+                                || txt.contains("support"))
+                                && !txt.contains("event complete")
+                                && !txt.contains("complete all events")
+                                && !txt.contains("trainee")
+                        })
                     })
                     .or_else(|| annotated.first())
                     .map(|(p, _, _)| *p)

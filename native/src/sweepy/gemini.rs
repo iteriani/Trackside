@@ -1167,11 +1167,11 @@ pub fn available_voluntary_races(state: &J, turn: i64) -> Vec<AvailableRace> {
     let has_apt_data = turf_apt > 0 || dirt_apt > 0;
 
     let mut graded = Vec::new();
-    let mut open_races = Vec::new();
     for &pid in pids {
         let Some(info) = cat.races.get(&pid) else { continue };
+        // Only expose graded races (G1 / G2 / G3) — skip OP races (low SP/fans & entry dialogs)
         let gr = grade_rank(&info.grade);
-        if gr > 3 {
+        if gr > 2 {
             continue;
         }
         let ground_apt = if info.ground.eq_ignore_ascii_case("Dirt") {
@@ -1191,7 +1191,7 @@ pub fn available_voluntary_races(state: &J, turn: i64) -> Vec<AvailableRace> {
         if has_apt_data && (ground_apt < 6 || dist_apt < 6) {
             continue;
         }
-        let item = AvailableRace {
+        graded.push(AvailableRace {
             program_id: pid,
             name: info.name.clone(),
             grade: info.grade.clone(),
@@ -1199,15 +1199,10 @@ pub fn available_voluntary_races(state: &J, turn: i64) -> Vec<AvailableRace> {
             ground: info.ground.clone(),
             ground_apt,
             dist_apt,
-        };
-        if gr <= 2 {
-            graded.push(item);
-        } else {
-            open_races.push(item);
-        }
+        });
     }
 
-    let mut out = if !graded.is_empty() { graded } else { open_races };
+    let mut out = graded;
     out.sort_by(|a, b| {
         grade_rank(&a.grade)
             .cmp(&grade_rank(&b.grade))
@@ -1845,6 +1840,14 @@ pub fn should_invoke_llm(
         if lagging_highroll {
             return (true, "lagging-stat-highroll");
         }
+        // Protect Speed rainbows from being stolen by Guts or already-ahead Stamina
+        if cur[0] < cfg.blueprint.target_stats[0] - 50 && matches!(facility_idx, 1 | 3) {
+            if let Some(spd_row) = safe_facs.iter().find(|f| f.facility_idx == 0) {
+                if spd_row.total_stat >= 38 && spd_row.fail_pct <= 12 {
+                    return (true, "speed-rainbow-vs-non-speed");
+                }
+            }
+        }
         if let Some(picked) = safe_facs.iter().find(|f| f.facility_idx == facility_idx) {
             let best_val = safe_facs
                 .iter()
@@ -1852,6 +1855,15 @@ pub fn should_invoke_llm(
                 .max()
                 .unwrap_or(0);
             let picked_val = picked.total_stat + picked.sp;
+            // Catch low-value Wit clicks at low/mid energy where Rest (+50 EN) is stronger
+            if facility_idx == 4
+                && vital <= 55
+                && picked_val <= 26
+                && picked.partners <= 1
+                && !picked.has_ancestors
+            {
+                return (true, "weak-wit-vs-rest");
+            }
             if picked_val <= 24
                 && consecutive_races_before(state, turn) < 2
                 && !available_voluntary_races(state, turn).is_empty()
@@ -1888,7 +1900,7 @@ CORE DECISION PHILOSOPHY:
 - Follow `blueprint.user_goal_prompt` as your primary strategic objective, and factor in `upcoming_career_goals` (mandatory goal races consume that turn and grant 2 random-color fragments — plan Red shard locks and energy around back-to-back mandatory races!).
 - Treat Sweepy RL's pick as a strong raw-EV prior. Choose \"follow_sweepy\" on close coinflips or when Sweepy already serves the Career Blueprint well.
 - OVERRIDE Sweepy ONLY when a concrete strategic gain exists:
-  1. CAREER BLUEPRINT STAT STEERING: Steer away from stats already near cap/target toward lagging target stats (e.g. Stamina 1200 for Long S, Speed 1500, Power 1200+, Wit 1200, Guts 800-1000+), especially from Classic Year onward. Check `most_lagging_stat`: when a stat like Wit (often a 1-Wit deck relying on highrolls) is far behind target, prioritize catching strong rainbows / multi-partner highrolls on that stat — NEVER force weak empty clicks on it just to chase the deficit!
+  1. CAREER BLUEPRINT STAT STEERING: Steer away from stats already near cap/target toward lagging target stats (e.g. Stamina 1200 for Long S, Speed 1500, Power 1200+, Wit 1200, Guts 800-1000+), especially from Classic Year onward. Check `most_lagging_stat`: when a stat like Wit (often a 1-Wit deck relying on highrolls) is far behind target, prioritize catching strong rainbows / multi-partner highrolls on that stat — NEVER force weak empty clicks on it just to chase the deficit! PROTECT SPEED: On Long S builds, Stamina rainbows naturally feed Guts (800-1000+), so NEVER skip a strong Speed rainbow (>=40 stats, <=12% fail) for a smaller Guts click while Speed is still below 1450!
   2. GRAND MASTERS RED ANCHORS (when prefer_red_anchors=true):
      - Aim to enter Classic Late Dec (T48 -> WBC), Senior Late Dec (T72 -> Super WBC), and Finale (T78) with a ready RED burst (+35% Race Bonus, +50 Energy, Lv6 facilities).
      - NEVER pop a ready RED burst when turns_until_red_anchor <= 4 (impossible to rebuild 8 fragments!).
@@ -1899,8 +1911,9 @@ CORE DECISION PHILOSOPHY:
      - It is totally fine to be temporarily behind on Red mid-career because T48, T72, and T78 Red anchors naturally supply 3 guaranteed Red levels — NEVER throw away strong trainings or high-EV Blue/Yellow bursts just to force strict symmetry!
      - Use Slot 1 & Slot 5 fragments as a tiebreaker/steer toward `lagging_colors` or Blueprint deficits when training EV is close.
      - Blue Burst buffs training + hints + SP and guarantees Ancestors proc; NEVER pop Blue or Yellow on a race turn!
-  4. ENERGY, PRE-SUMMER PREP & ANCESTORS DATES:
-     - Pre-Summer (T35-36 before Summer 1, T59-60 before Summer 2): Enter Summer healthy (>=75-80 energy unless ready Red burst refills +50). On T36/T60, avoid dropping below ~75 energy via a voluntary race if it would force a Summer Rest on T39/T63 — prefer a Wit click (enters Summer at ~90+ EN & feeds Wit!) or Rest when needed.
+  4. ENERGY, REST vs. LOW-VALUE WIT, PRE-SUMMER PREP & ANCESTORS DATES:
+     - REST vs. LOW-VALUE WIT: At low/mid energy (`vital <= 52`), do NOT settle for a weak 0-1 partner Wit click (<=22 stats, +5 EN) that leaves you stuck at ~45-50 energy with risky fail rates next turn — UNLESS Wit carries a critical needed/2x shard, Ancestors proc, or a ready Red burst refills +50 EN next turn! Prefer a clean \"rest\" (+50 EN, especially if Rest has a good/2x shard!) or Pal Outing to unlock 0% fail on upcoming monster Speed/Stamina rainbows.
+     - Pre-Summer (T35-36 before Summer 1, T59-60 before Summer 2): Enter Summer healthy (>=75-80 energy unless ready Red burst refills +50), EXCEPT never throw away a monster >=55 stat 0% fail Speed/Stamina rainbow on T36/T60 just to Rest! On T36/T60, avoid dropping below ~75 energy via a voluntary race if it would force a Summer Rest — prefer a Wit click or Rest when needed.
      - DO NOT WASTE ENERGY ON PAL OUTINGS (UNLESS NEEDED/2x SHARD): Ancestors Pal Outings restore +35 to +52 Energy! Avoid burning a Pal Outing when energy is already high (`vital >= max_vital - 25`, e.g. >=80/104) just to bump mood 4->5 or on a mediocre board — prefer a matching graded voluntary \"race\" (+50-75 SP + fans) or a safe training/Wit click, and save Pal Outings for <=65-70% energy (or mood <=3). EXCEPTION: Taking a Pal Outing at high energy IS acceptable if `gm_pyramid.other_command_shards.outing` carries a critical needed shard color (locking Slot 1/5, Red anchor, or lagging Goddess milestone) or a 2x (`double: true`) shard on a weak training board!
      - SAVE FINAL ANCESTORS DATE (#5 — PURE PASSION): When `next_pal_is_final_passion_date == true` (only 1 Ancestors date left!) AND `turn <= 64`, DO NOT burn the final Pal Outing early! Prefer Rest, Wit, or a solid training so you save Date #5's guaranteed Pure Passion (+52 Energy, +45 stats, +36 SP) for post-Senior-Summer (T65+, especially when `ancestors_passion_active == false`) to fuel late-game Red/Blue bursts!
      - On <=12% fail strong rainbows, take them; avoid >22% fail unless insane jackpot.
@@ -2983,7 +2996,16 @@ pub fn evaluate_run_pace(
     // 65% compensating credit from ahead stats so strong Power/Guts/other stats can make up a gap
     let effective_gap = raw_deficit - (surplus * 65 / 100);
 
-    let (verdict, headline) = if effective_gap <= 0 {
+    let (verdict, headline) = if cp_turn >= 72 {
+        // Turn 72 is right before Finals — report a Final Pace Summary, never "RESTART RECOMMENDED"
+        if effective_gap <= 40 && worst_anchor_gap < 220 {
+            ("ahead", format!("FINAL PACE STRONG ({label})"))
+        } else if effective_gap <= 220 {
+            ("on_track", format!("FINAL PACE SOLID ({label})"))
+        } else {
+            ("behind", format!("FINAL PACE · {worst_anchor_name} -{worst_anchor_gap} ({label})"))
+        }
+    } else if effective_gap <= 0 {
         if worst_anchor_gap >= 180 {
             ("behind", format!("LAGGING {worst_anchor_name} -{worst_anchor_gap} ({label})"))
         } else {
@@ -3512,5 +3534,19 @@ mod tests {
         .unwrap();
         assert_eq!(wit_lag61.verdict, "behind");
         assert!(wit_lag61.headline.contains("WIT"));
+
+        // T72 never prints "restart" — prints Final Pace summary!
+        let fin72 = evaluate_run_pace(
+            72,
+            [(1307, 1500), (1309, 1400), (1144, 1500), (1004, 1300), (908, 1300)],
+            &bp,
+        )
+        .unwrap();
+        assert_ne!(fin72.verdict, "restart");
+        assert!(fin72.headline.contains("FINAL PACE"));
+
+        // T28 OP-only turn (Sumire Stakes) must NOT expose OP races in available_voluntary_races!
+        let st28 = sample_gm_state(28, 70, false);
+        assert!(available_voluntary_races(&st28, 28).is_empty());
     }
 }
