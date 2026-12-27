@@ -265,12 +265,20 @@ pub fn decode_player_rank(
     let mut runner_idx: Option<usize> = None;
     for row in race_horse_data {
         let Some(obj) = row.as_object() else { continue };
-        let cid = obj.get("single_mode_chara_id").and_then(|v| v.as_i64())?;
-        if cid == single_mode_chara_id {
-            let fo = obj.get("frame_order").and_then(|v| v.as_i64())?;
-            if fo >= 1 {
-                runner_idx = Some((fo - 1) as usize);
-                break;
+        let cid = obj
+            .get("single_mode_chara_id")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let viewer_id = obj
+            .get("viewer_id")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if (single_mode_chara_id > 0 && cid == single_mode_chara_id) || viewer_id > 0 {
+            if let Some(fo) = obj.get("frame_order").and_then(|v| v.as_i64()) {
+                if fo >= 1 {
+                    runner_idx = Some((fo - 1) as usize);
+                    break;
+                }
             }
         }
     }

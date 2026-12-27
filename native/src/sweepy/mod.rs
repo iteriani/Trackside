@@ -1379,6 +1379,16 @@ impl EngineState {
 
         // Mid-race rank prediction
         if let Some(scen_b64) = inc_scen.as_ref().and_then(|v| v.as_str()) {
+            let is_venus_race = inc_vds
+                .and_then(|v| v.get("race_start_info").or_else(|| v.get("race_scenario")))
+                .filter(|v| !v.is_null())
+                .is_some()
+                || self
+                    .state
+                    .get("venus_data_set")
+                    .and_then(|v| v.get("race_start_info"))
+                    .filter(|v| !v.is_null())
+                    .is_some();
             let rsi_full = inc_rsi
                 .as_ref()
                 .or_else(|| self.state.get("race_start_info").filter(|v| v.is_object()))
@@ -1389,45 +1399,57 @@ impl EngineState {
                         .filter(|v| v.is_object())
                 });
             if let Some(horses) = rsi_full.and_then(|r| r.get("race_horse_data")).and_then(|a| a.as_array()) {
-                if sm_cid > 0 {
-                    if let Some(rank) = decode_player_rank(scen_b64, horses, sm_cid) {
-                        self.in_race_rank = rank;
-                        let cfg = get_config();
-                        let (mandatory, target_rank) = self
-                            .last_advised_race
-                            .as_ref()
-                            .map(|r| (r.mandatory, r.target_rank))
-                            .unwrap_or((false, 18));
-                        let clock_limit = if cfg.burn_clocks { 1 } else { target_rank };
-                        let adv = if mandatory && rank > clock_limit {
-                            AdviceSnap {
-                                category: "infirmary".into(),
-                                headline: format!("PREDICTED FINISH: P{rank} — USE ALARM CLOCK!"),
-                                subline: format!("Goal requires P{clock_limit} or better"),
-                                action: AdviceAction::RacePrediction {
-                                    predicted_rank: rank,
-                                    clock_limit,
-                                    alarm_clock: true,
-                                },
-                                ..Default::default()
-                            }
-                        } else {
-                            AdviceSnap {
-                                category: "race".into(),
-                                headline: format!("RACE RUNNING · PREDICTED FINISH: P{rank}"),
-                                subline: "Wait for race to finish and tap through results".into(),
-                                action: AdviceAction::RacePrediction {
-                                    predicted_rank: rank,
-                                    clock_limit,
-                                    alarm_clock: false,
-                                },
-                                ..Default::default()
-                            }
-                        };
-                        self.last_advice_was_skills = false;
-                        set_advice(adv);
-                        return;
+                if let Some(rank) = decode_player_rank(scen_b64, horses, sm_cid) {
+                    self.in_race_rank = rank;
+                    let cfg = get_config();
+                    let (mut mandatory, mut target_rank) = self
+                        .last_advised_race
+                        .as_ref()
+                        .map(|r| (r.mandatory, r.target_rank))
+                        .unwrap_or((false, 18));
+                    // Grand Masters end-of-year / finals races (Growth Race, WBC, SWBC, GM Final)
+                    // are always must-win 1st-place races: pause & hand over to clock if P2+!
+                    if is_venus_race {
+                        mandatory = true;
+                        target_rank = 1;
                     }
+                    let clock_limit = if cfg.burn_clocks { 1 } else { target_rank };
+                    let adv = if mandatory && rank > clock_limit {
+                        let race_tag = if is_venus_race {
+                            "GM Race requires 1st"
+                        } else {
+                            "Goal requires better finish"
+                        };
+                        push_log(format!(
+                            "T{cur_turn}: PREDICTED FINISH: P{rank} — USE ALARM CLOCK! ({race_tag}, goal <= P{clock_limit})"
+                        ));
+                        AdviceSnap {
+                            category: "infirmary".into(),
+                            headline: format!("PREDICTED FINISH: P{rank} — USE ALARM CLOCK!"),
+                            subline: format!("{race_tag} (goal <= P{clock_limit}) — click Try Again or Next manually"),
+                            action: AdviceAction::RacePrediction {
+                                predicted_rank: rank,
+                                clock_limit,
+                                alarm_clock: true,
+                            },
+                            ..Default::default()
+                        }
+                    } else {
+                        AdviceSnap {
+                            category: "race".into(),
+                            headline: format!("RACE RUNNING · PREDICTED FINISH: P{rank}"),
+                            subline: "Wait for race to finish and tap through results".into(),
+                            action: AdviceAction::RacePrediction {
+                                predicted_rank: rank,
+                                clock_limit,
+                                alarm_clock: false,
+                            },
+                            ..Default::default()
+                        }
+                    };
+                    self.last_advice_was_skills = false;
+                    set_advice(adv);
+                    return;
                 }
             }
         }
@@ -2110,12 +2132,14 @@ fn run_decide_worker(
             }
         }
     } else if op == "venus_race_macro" {
+        // Grand Masters scenario races (Growth Race T24, WBC T48, SWBC T72, GM Final)
+        // are always must-win 1st-place races: pause & hand over to clock if we finish P2+.
         if let Ok(mut ar) = shared_advised.lock() {
             *ar = Some(AdvisedRace {
                 turn,
                 program_id: 0,
-                mandatory: burn_clocks,
-                target_rank: if burn_clocks { 1 } else { 18 },
+                mandatory: true,
+                target_rank: 1,
             });
         }
     }
@@ -2811,7 +2835,7 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
     if op == "venus_race_macro" {
         let phase = params.get("phase").and_then(|v| v.as_str()).unwrap_or("entry");
         let style_id = j_i64(params.get("running_style"));
-        let clock_note = if burn_clocks { " · Use Clock if not 1st" } else { "" };
+        let clock_note = " · Clock if not 1st";
         let (headline, subline) = match phase {
             "entry" => (
                 "ENTER GRAND MASTERS RACE".into(),

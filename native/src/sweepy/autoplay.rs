@@ -75,6 +75,9 @@ struct DriverState {
     selected_race_gen: u64,
     style_changed_gen: u64,
     steps_on_state_gen: u32,
+    /// True while driving a Grand Masters scenario race (Growth Race / WBC / SWBC / GM Final)
+    /// so the Result-screen safety net always hands over to the player if we don't finish 1st.
+    in_venus_race: bool,
     /// Cached Transform paths for every `ButtonCommon` seen recently (keyed by pointer).
     path_cache: HashMap<usize, (String, String)>,
     /// Live play-pane buttons seen in the last `BTN_FRESH_MS` (excludes Steam's RightUIRoot!).
@@ -164,6 +167,16 @@ pub fn notify_advice(advice: AdviceSnap, turn: i64, scenario_id: i64, running_st
     let now = now_ms();
     LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
     if let Ok(mut g) = driver().lock() {
+        match &advice.action {
+            AdviceAction::VenusRace { .. } => g.in_venus_race = true,
+            AdviceAction::Training { .. }
+            | AdviceAction::Rest { .. }
+            | AdviceAction::Outing { .. }
+            | AdviceAction::Infirmary
+            | AdviceAction::Wisdom
+            | AdviceAction::Race { .. } => g.in_venus_race = false,
+            _ => {}
+        }
         g.pending = Some(PendingAdvice {
             gen,
             state_gen_at_receipt: sg,
@@ -357,12 +370,12 @@ pub fn pump() {
         return;
     }
 
-    let (pending, live_btns) = match driver().lock() {
+    let (pending, live_btns, in_venus_race) = match driver().lock() {
         Ok(mut g) => {
             g.live_buttons
                 .retain(|_, b| now.saturating_sub(b.last_ms) <= BTN_FRESH_MS);
             let btns: Vec<LiveBtn> = g.live_buttons.values().cloned().collect();
-            (g.pending.clone(), btns)
+            (g.pending.clone(), btns, g.in_venus_race)
         }
         Err(_) => return,
     };
@@ -408,7 +421,7 @@ pub fn pump() {
     }
 
     // 3) Live danger screen checks (error dialogs, alarm clock/continue, skill learning, retire)
-    if let Some(danger) = check_danger_screens(&live_btns) {
+    if let Some(danger) = check_danger_screens(&live_btns, &pend, in_venus_race) {
         set_enabled(false, &danger);
         return;
     }
@@ -426,8 +439,60 @@ pub fn pump() {
     }
 }
 
-fn check_danger_screens(live_btns: &[LiveBtn]) -> Option<String> {
+/// Pure decision helper for the Race Result screen's `ContinueButton` (Alarm Clock / Try Again).
+/// Returns a pause reason whenever autoplay must hand over to the player instead of clicking Next.
+pub(crate) fn race_continue_pause_reason(
+    has_continue_btn: bool,
+    has_next_btn: bool,
+    place: i32,
+    continues_available: i32,
+    action: &AdviceAction,
+    in_venus_race: bool,
+) -> Option<String> {
+    if !has_continue_btn || continues_available == 0 {
+        return None;
+    }
+    // If we won 1st place, `ContinueButton` is just a special result-advance button (never retry).
+    if place == 1 {
+        return None;
+    }
+    let is_gm_race = in_venus_race || matches!(action, AdviceAction::VenusRace { .. });
+    if is_gm_race && place != 1 {
+        let p_txt = if place > 1 { format!("P{place}") } else { "non-1st".into() };
+        return Some(format!(
+            "GM Race {p_txt} — Alarm Clock available (click Try Again / Next manually, F8 to resume)"
+        ));
+    }
+    let failed_goal = match action {
+        AdviceAction::RacePrediction {
+            clock_limit,
+            alarm_clock,
+            ..
+        } => *alarm_clock || (place > 1 && *clock_limit > 0 && place > *clock_limit),
+        AdviceAction::Race {
+            mandatory: true,
+            clock_limit,
+            ..
+        } => place > 1 && *clock_limit > 0 && (place as i64) > *clock_limit,
+        _ => false,
+    };
+    if failed_goal || !has_next_btn {
+        let p_txt = if place > 1 { format!("P{place}") } else { "loss".into() };
+        return Some(format!(
+            "Race {p_txt} — Alarm Clock / Continue available (decide manually, F8 to resume)"
+        ));
+    }
+    None
+}
+
+fn check_danger_screens(
+    live_btns: &[LiveBtn],
+    pend: &PendingAdvice,
+    in_venus_race: bool,
+) -> Option<String> {
     // 1) Check live play-pane button paths for critical modals/screens
+    let mut has_continue_btn = false;
+    let mut has_next_btn = false;
     for b in live_btns {
         let pl = b.path.to_ascii_lowercase();
         if pl.contains("routecontinue")
@@ -435,6 +500,12 @@ fn check_danger_screens(live_btns: &[LiveBtn]) -> Option<String> {
             || pl.contains("scenariofree_racecontinue")
         {
             return Some("Alarm Clock / Continue dialog — decide manually".into());
+        }
+        if b.name == "ContinueButton" {
+            has_continue_btn = true;
+        }
+        if b.name == "NextButton" || b.name == "SingleModeNextButton" {
+            has_next_btn = true;
         }
         if pl.contains("singlemodeskilllearningview") || pl.contains("skilllearningview") {
             return Some("Skill Learning screen open".into());
@@ -444,6 +515,26 @@ fn check_danger_screens(live_btns: &[LiveBtn]) -> Option<String> {
         }
         if pl.contains("dialogerror") || pl.contains("errordialog") {
             return Some("Game error dialog open".into());
+        }
+    }
+    // 1b) Result-screen Alarm Clock ("Try Again" = `ContinueButton`) hand-off for GM races & failed goals
+    if has_continue_btn {
+        #[cfg(feature = "raceread")]
+        let (place, continues) = (
+            crate::race::player_finish_order(),
+            crate::race::continues_available(),
+        );
+        #[cfg(not(feature = "raceread"))]
+        let (place, continues) = (0, -1);
+        if let Some(reason) = race_continue_pause_reason(
+            has_continue_btn,
+            has_next_btn,
+            place,
+            continues,
+            &pend.advice.action,
+            in_venus_race,
+        ) {
+            return Some(reason);
         }
     }
     // 2) Also check DialogManager.get_IsShowErrorDialog() & Continue MonoBehaviours
@@ -2519,6 +2610,41 @@ mod tests {
 
         let finish = format_decision(&json!({"op": "terminal_finish", "params": {}}), &state, false);
         assert!(manual_pause_reason(&finish.action).is_some());
+    }
+
+    #[test]
+    fn race_continue_handover_catches_gm_losses_and_failed_goals() {
+        let gm_action = AdviceAction::VenusRace {
+            phase: "start".into(),
+            running_style: 3,
+        };
+        // Grand Masters Growth/WBC/SWBC/Final P2 with retries left -> MUST pause & hand over!
+        assert!(race_continue_pause_reason(true, true, 2, 3, &gm_action, true).is_some());
+        // Even if AdviceAction already switched to RaceEnd/RacePrediction, `in_venus_race` still catches P2!
+        assert!(race_continue_pause_reason(
+            true,
+            true,
+            2,
+            3,
+            &AdviceAction::RaceEnd { result_rank: 2 },
+            true
+        )
+        .is_some());
+        // Won 1st place -> never pause
+        assert!(race_continue_pause_reason(true, true, 1, 3, &gm_action, true).is_none());
+        // Retries exhausted (`continues == 0`) -> don't pause (avoids Carat purchase prompt)
+        assert!(race_continue_pause_reason(true, true, 2, 0, &gm_action, true).is_none());
+        // Normal career goal (Top 3): P2 passes goal -> don't pause; P4 fails goal -> MUST pause!
+        let top3_goal = AdviceAction::Race {
+            phase: "start".into(),
+            program_id: 1001,
+            race_name: "Arima Kinen".into(),
+            running_style: 3,
+            mandatory: true,
+            clock_limit: 3,
+        };
+        assert!(race_continue_pause_reason(true, true, 2, 3, &top3_goal, false).is_none());
+        assert!(race_continue_pause_reason(true, true, 4, 3, &top3_goal, false).is_some());
     }
 
     #[test]
