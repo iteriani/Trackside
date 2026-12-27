@@ -336,29 +336,29 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                     reask_now();
                 }
 
-                let start_idx = match sc.llm_start_turn {
-                    1 => 2,
-                    25 => 1,
+                let pace_idx = match sc.pacing_mode.as_str() {
+                    "post_summer1" => 1,
+                    "full_run" => 2,
                     _ => 0,
                 };
-                let start_lbl = if sc.llm_start_turn <= 1 {
-                    "Goal Model active from T1 (Full Run):".to_string()
-                } else {
-                    format!("Fast Sweepy RL T1-T{}, Goal Model starts:", sc.llm_start_turn - 1)
+                let pace_hint = match sc.pacing_mode.as_str() {
+                    "post_summer1" => "Pacing: Fast RL T1-T40 · Full Goal Coach T41+",
+                    "full_run" => "Pacing: Goal Coach active from T1 (Full Run)",
+                    _ => "Pacing: T1-24 Fast RL · T25-40 Goddess/Sum1 · T41+ Full",
                 };
-                ui.text_colored(DIM, &start_lbl);
+                ui.text_colored(DIM, pace_hint);
                 if let Some(pick) = chip_choice(
                     ui,
-                    "##sw_coach_start_t",
-                    &["T41 (Post-Sum1)", "T25 (Classic)", "T1 (Full Run)"],
-                    start_idx,
+                    "##sw_coach_pace",
+                    &["3-Phase (Best)", "T41+ Only", "T1 Full"],
+                    pace_idx,
                 ) {
-                    let nxt_t = match pick {
-                        1 => 25,
-                        2 => 1,
-                        _ => 41,
+                    let nxt_p = match pick {
+                        1 => "post_summer1",
+                        2 => "full_run",
+                        _ => "three_phase",
                     };
-                    update_config(|c| c.strategy_coach.llm_start_turn = nxt_t, false, false);
+                    update_config(|c| c.strategy_coach.pacing_mode = nxt_p.into(), false, false);
                     reask_now();
                 }
             }

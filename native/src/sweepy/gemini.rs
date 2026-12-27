@@ -264,10 +264,10 @@ pub fn apply_goal_prompt(bp: &mut CareerBlueprint, raw_prompt: &str) {
 #[serde(default)]
 pub struct StrategyCoachConfig {
     pub enabled: bool,
-    pub backend: String,   // "gemini" | "agy" | "rules"
-    pub gate_mode: String, // "smart" | "always"
-    pub llm_start_turn: i64, // Default: 41 (fast Sweepy RL through First Summer T1..40, Goal LLM from T41+)
-    pub api_key: String,   // Optional override; blank => GEMINI_API_KEY / GOOGLE_API_KEY env var
+    pub backend: String,     // "gemini" | "agy" | "rules"
+    pub gate_mode: String,   // "smart" | "always"
+    pub pacing_mode: String, // "three_phase" (default) | "post_summer1" | "full_run"
+    pub api_key: String,     // Optional override; blank => GEMINI_API_KEY / GOOGLE_API_KEY env var
     pub model: String,
     pub tier1_rules: bool,
     pub blueprint: CareerBlueprint,
@@ -279,7 +279,7 @@ impl Default for StrategyCoachConfig {
             enabled: false,
             backend: "gemini".into(),
             gate_mode: "smart".into(),
-            llm_start_turn: 41,
+            pacing_mode: "three_phase".into(),
             api_key: String::new(),
             model: DEFAULT_GEMINI_MODEL.into(),
             tier1_rules: true,
@@ -301,7 +301,12 @@ pub fn normalize_coach_config(cfg: &mut StrategyCoachConfig) {
     } else {
         "smart".into()
     };
-    cfg.llm_start_turn = cfg.llm_start_turn.clamp(1, 78);
+    let pm = cfg.pacing_mode.trim().to_ascii_lowercase();
+    cfg.pacing_mode = match pm.as_str() {
+        "post_summer1" | "t41" => "post_summer1".into(),
+        "full_run" | "full" | "t1" => "full_run".into(),
+        _ => "three_phase".into(),
+    };
     cfg.api_key = cfg.api_key.trim().to_string();
     cfg.model = cfg.model.trim().to_string();
     if cfg.model.is_empty() {
@@ -1389,9 +1394,6 @@ pub fn should_invoke_llm(
     if cfg.backend == "rules" {
         return (false, "rules-only");
     }
-    if turn > 0 && turn < cfg.llm_start_turn {
-        return (false, "fast-early-phase");
-    }
     if hold_red_hint {
         return (true, "hold-red-check");
     }
@@ -1422,6 +1424,78 @@ pub fn should_invoke_llm(
             }
         }
         _ => return (false, "non-decision-screen"),
+    }
+
+    // Pacing gates (keep early career fast without sacrificing Goddess milestones or Summer 1!)
+    if cfg.pacing_mode == "post_summer1" && turn > 0 && turn < 41 {
+        return (false, "fast-early-phase");
+    }
+    if cfg.pacing_mode == "three_phase" && turn > 0 && turn < 41 {
+        // Phase 1 (Junior Year T1-T24): pure fast Sweepy RL + 0ms Tier-1 guardrails
+        if turn <= 24 {
+            return (false, "phase1-junior-fast-rl");
+        }
+        // Phase 2 (Classic Early + First Summer T25-T40): laser-gated to ~4-6 high-impact turns
+        let vital = j_i64(state.get("chara_info").and_then(|c| c.get("vital")));
+        let empty_shards = BTreeMap::new();
+        let shards = pyr.map(|p| &p.command_shards).unwrap_or(&empty_shards);
+        let facs = extract_facility_table(state, shards);
+
+        // 2a) Pyramid Slot 1 / Slot 5 (protects 3/5/3+ target Goddess colors before half the bursts pass!)
+        if scen_id == 5 {
+            if let Some(p) = pyr {
+                let next_slot = p.bottom_count + 1;
+                if p.ready_burst.is_none() && (next_slot == 1 || next_slot == 5) {
+                    let (_, lagging) = goddess_milestone_info(turn, p.levels);
+                    let bp_gap = (0..3).any(|i| p.levels[i] < cfg.blueprint.target_goddess_levels[i]);
+                    if !lagging.is_empty() || bp_gap {
+                        return (true, "phase2-goddess-slot");
+                    }
+                }
+            }
+        }
+
+        // 2b) Pre-First-Summer energy prep (T35-T36): catch Sweepy draining energy before Summer Lv5
+        if matches!(turn, 35 | 36) && vital < 75 {
+            let red_ready = pyr
+                .map(|p| p.ready_burst.as_deref() == Some("Red") && p.active_goddess.is_none())
+                .unwrap_or(false);
+            if !red_ready {
+                if let AdviceAction::Training { facility_idx, .. } = orig.action {
+                    let drains_energy = facs
+                        .iter()
+                        .find(|f| f.facility_idx == facility_idx)
+                        .map(|f| f.energy < 0)
+                        .unwrap_or(facility_idx != 4);
+                    if drains_energy {
+                        return (true, "phase2-presummer-energy");
+                    }
+                }
+            }
+        }
+
+        // 2c) First Summer Lv5 (T37-T40): steer toward lagging blueprint target stats on strong Lv5 facilities
+        if (37..=40).contains(&turn) {
+            if matches!(orig.action, AdviceAction::Rest { .. }) && vital >= 50 {
+                return (true, "phase2-summer1-lv5");
+            }
+            if let AdviceAction::Training { facility_idx, .. } = orig.action {
+                let cur = current_stats_arr(state);
+                let picked_deficit = (cfg.blueprint.target_stats[facility_idx] - cur[facility_idx]).max(0);
+                let better_target_alt = facs.iter().any(|f| {
+                    f.enabled
+                        && f.facility_idx != facility_idx
+                        && f.fail_pct <= 15
+                        && (f.total_stat + f.sp) >= 40
+                        && (cfg.blueprint.target_stats[f.facility_idx] - cur[f.facility_idx]) >= picked_deficit + 200
+                });
+                if better_target_alt {
+                    return (true, "phase2-summer1-lv5");
+                }
+            }
+        }
+
+        return (false, "phase2-fast-rl");
     }
 
     if cfg.gate_mode == "always" {
@@ -2170,10 +2244,11 @@ pub fn maybe_review_decision(
             }
         }
         if !llm_paused {
-            let msg = if gate_reason == "fast-early-phase" {
-                format!("T{turn} Fast RL (Coach T{}+)", coach.llm_start_turn)
-            } else {
-                format!("T{turn} Sweepy OK ({gate_reason})")
+            let msg = match gate_reason {
+                "phase1-junior-fast-rl" => format!("T{turn} Phase 1 Fast RL (Goddess T25+, Full T41+)"),
+                "phase2-fast-rl" => format!("T{turn} Phase 2 Fast RL (Full Coach T41+)"),
+                "fast-early-phase" => format!("T{turn} Fast RL (Coach T41+)"),
+                _ => format!("T{turn} Sweepy OK ({gate_reason})"),
             };
             set_runtime_status("ready", msg, None);
         }
@@ -2511,11 +2586,8 @@ mod tests {
         let mut cfg = StrategyCoachConfig::default();
         cfg.enabled = true;
         cfg.gate_mode = "smart".into();
-        assert_eq!(cfg.llm_start_turn, 41);
+        assert_eq!(cfg.pacing_mode, "three_phase");
 
-        // Before First Summer ends (T30 < T41): fast Sweepy RL phase skips LLM!
-        let st30 = sample_gm_state(30, 80, false);
-        let pyr30 = parse_gm_pyramid(&st30);
         let sw = AdviceSnap {
             category: "training".into(),
             headline: "TRAIN SPEED".into(),
@@ -2526,12 +2598,44 @@ mod tests {
             },
             ..Default::default()
         };
-        let (fire_early, reason_early) =
-            should_invoke_llm(&sw, &st30, 30, 5, pyr30.as_ref(), &cfg, false);
-        assert!(!fire_early);
-        assert_eq!(reason_early, "fast-early-phase");
 
-        // Post-First-Summer (T42 >= T41): Speed is 1380/1500 (headroom 120 <= 150) while Stamina is 720 vs 1200 target
+        // Phase 1 (Junior T18): pure fast Sweepy RL (0 LLM calls)
+        let st18 = sample_gm_state(18, 60, false);
+        let pyr18 = parse_gm_pyramid(&st18);
+        let (f18, r18) = should_invoke_llm(&sw, &st18, 18, 5, pyr18.as_ref(), &cfg, false);
+        assert!(!f18);
+        assert_eq!(r18, "phase1-junior-fast-rl");
+
+        // Phase 2 (Classic T30, bottom_count=2 so Slot 3 is NOT Slot 1/5, vital=80): fast RL skip!
+        let st30 = sample_gm_state(30, 80, false);
+        let pyr30 = parse_gm_pyramid(&st30);
+        let (f30, r30) = should_invoke_llm(&sw, &st30, 30, 5, pyr30.as_ref(), &cfg, false);
+        assert!(!f30);
+        assert_eq!(r30, "phase2-fast-rl");
+
+        // Phase 2 (Classic T28, Slot 1 open 0/8 with Blue behind 3/5/3 target): fires!
+        let mut st28 = sample_gm_state(28, 80, false);
+        st28["venus_data_set"]["spirit_info_array"] = json!([]);
+        let pyr28 = parse_gm_pyramid(&st28);
+        let (f28, r28) = should_invoke_llm(&sw, &st28, 28, 5, pyr28.as_ref(), &cfg, false);
+        assert!(f28);
+        assert_eq!(r28, "phase2-goddess-slot");
+
+        // Phase 2 (Pre-Summer T36, vital=55, Sweepy draining energy on Speed): fires!
+        let st36 = sample_gm_state(36, 55, false);
+        let pyr36 = parse_gm_pyramid(&st36);
+        let (f36, r36) = should_invoke_llm(&sw, &st36, 36, 5, pyr36.as_ref(), &cfg, false);
+        assert!(f36);
+        assert_eq!(r36, "phase2-presummer-energy");
+
+        // Phase 2 (First Summer T38, Sweepy picks Speed near cap while Stamina Lv5 has +63 stat+SP): fires!
+        let st38 = sample_gm_state(38, 80, false);
+        let pyr38 = parse_gm_pyramid(&st38);
+        let (f38, r38) = should_invoke_llm(&sw, &st38, 38, 5, pyr38.as_ref(), &cfg, false);
+        assert!(f38);
+        assert_eq!(r38, "phase2-summer1-lv5");
+
+        // Phase 3 (Post-First-Summer T42): full smart gate fires blueprint steering!
         let st = sample_gm_state(42, 80, false);
         let pyr = parse_gm_pyramid(&st);
         let (fire, reason) = should_invoke_llm(&sw, &st, 42, 5, pyr.as_ref(), &cfg, false);
