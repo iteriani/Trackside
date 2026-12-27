@@ -39,9 +39,11 @@ static LAST_PROGRESS_MS: AtomicU64 = AtomicU64::new(0);
 static RACE_SKIP_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_DIALOG_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_WISDOM_FLASH_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WISDOM_ABSORB_MS: AtomicU64 = AtomicU64::new(0);
 
 const SETTLE_MS: u64 = 250;
 const DIALOG_CLOSE_SETTLE_MS: u64 = 850;
+const WISDOM_ABSORB_COOLDOWN_MS: u64 = 4_500;
 const LEARN_AFTER_MS: u64 = 5_000;
 const STUCK_PAUSE_MS: u64 = 16_000;
 const BTN_FRESH_MS: u64 = 600;
@@ -670,16 +672,26 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
     //     dialog's OWN enclosing `DialogCommon(Clone)` AND gated on `DialogManager.GetForeFrontDialog()`
     //     so we NEVER click a dialog while another dialog is still closing/pushing on top of it.
     //     CRITICAL:
-    //       1) While the Goddess Wisdom activation Flash (`PartsSingleModeScenarioVenusSpiritTreeFlashPlayer`)
-    //          is playing, WAIT (`return false`) + record `LAST_WISDOM_FLASH_MS` so we also wait
-    //          for its post-flash settle before closing Insight Tree.
-    //       2) For `DialogSingleModeScenarioVenusSpiritAcquired` ("Wisdom Acquired!"), ALWAYS dismiss
-    //          it via `ButtonLeft` ("Close") first — NEVER chain-open `SpiritTree` via `ButtonRight`
-    //          (`PushDialogSequence` with `closePrevDialog`), which leaked `DialogManager`'s camera
-    //          blur & locked the Training footer! Once closed cleanly, `step_wisdom` opens the
-    //          Insight Tree from Home (`PartsSingleModeScenarioVenusMainStablesPanelButton`) cleanly.
+    //       1) Right after clicking `Confirm Absorb Wisdom [ButtonRight]`, Grand Masters plays a
+    //          ~3s absorption cutscene inside `DialogSingleModeScenarioVenusSpiritTree` (protected
+    //          from human clicks by `SteamInputBlock`, while `ButtonLeft.IsLock()` stays `false`!).
+    //          Clicking `Close Insight Tree [ButtonLeft]` prematurely mid-cutscene destroys the
+    //          dialog before the coroutine finishes, permanently leaking `DialogManager`'s camera
+    //          blur & locking `ButtonCommon.IsLock() == true`! Wait a full `WISDOM_ABSORB_COOLDOWN_MS`
+    //          (4.5s) after `Confirm Absorb Wisdom` so the cutscene completes and closes naturally.
+    //       2) While the Goddess Wisdom Flash (`PartsSingleModeScenarioVenusSpiritTreeFlashPlayer`)
+    //          is playing, WAIT (`return false`) + record `LAST_WISDOM_FLASH_MS`.
+    //       3) For `DialogSingleModeScenarioVenusSpiritAcquired` ("Wisdom Acquired!"), ALWAYS dismiss
+    //          it via `ButtonLeft` ("Close") first — NEVER chain-open `SpiritTree` via `ButtonRight`.
+    let now = now_ms();
+    let last_absorb = LAST_WISDOM_ABSORB_MS.load(Ordering::Relaxed);
+    if last_absorb > 0 && now < last_absorb.saturating_add(WISDOM_ABSORB_COOLDOWN_MS) {
+        LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
+        LAST_DIALOG_SEEN_MS.store(now, Ordering::Relaxed);
+        set_status("Waiting for Goddess Wisdom animation...");
+        return false;
+    }
     if bridge::has_venus_flash_playing() {
-        let now = now_ms();
         LAST_DIALOG_SEEN_MS.store(now, Ordering::Relaxed);
         LAST_WISDOM_FLASH_MS.store(now, Ordering::Relaxed);
         return false;
@@ -711,7 +723,6 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
         ),
     ] {
         if has_active_play_dialog_class(cls) {
-            let now = now_ms();
             LAST_DIALOG_SEEN_MS.store(now, Ordering::Relaxed);
             // After Wisdom absorption Flash ends, wait briefly before closing Insight Tree
             // so its post-activation UI refresh & blur state settle cleanly.
@@ -724,6 +735,9 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
             let side = if want_right { DialogSide::Right } else { DialogSide::Left };
             let lbl = if want_right { r_lbl } else { l_lbl };
             if click_dialog_btn_for_class(cls, btns, side, lbl) {
+                if want_right && cls.ends_with("VenusSpiritActivateConfirm") {
+                    LAST_WISDOM_ABSORB_MS.store(now_ms(), Ordering::Relaxed);
+                }
                 set_status(if want_right { r_st } else { l_st });
                 return true;
             }
