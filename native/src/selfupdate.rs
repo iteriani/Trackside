@@ -657,18 +657,18 @@ pub(crate) fn draw_dialog(ui: &hudhook::imgui::Ui) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static REMEMBER: AtomicBool = AtomicBool::new(false);
 
-    // Neutral graphite dialog matching the menu shell; accent follows the active silk theme.
-    const DLG_BG: [f32; 4] = [0.066, 0.076, 0.078, 0.985];
-    const DLG_CHILD: [f32; 4] = [0.044, 0.052, 0.053, 1.0];
-    const DLG_BORDER: [f32; 4] = [1.0, 1.0, 1.0, 0.10];
+    // Night Paddock dialog matching the menu shell; accent follows the active silk theme.
+    const DLG_BG: [f32; 4] = [0.078, 0.086, 0.094, 0.985];
+    const DLG_CHILD: [f32; 4] = [0.063, 0.071, 0.078, 1.0];
+    const DLG_BORDER: [f32; 4] = [1.0, 1.0, 1.0, 0.09];
     let dlg_title = crate::theme::accent();
-    const DLG_SUB: [f32; 4] = [0.55, 0.60, 0.60, 1.0];
-    const DLG_BODY: [f32; 4] = [0.84, 0.88, 0.88, 1.0];
+    const DLG_SUB: [f32; 4] = [0.545, 0.580, 0.620, 1.0];
+    const DLG_BODY: [f32; 4] = [0.902, 0.918, 0.933, 1.0];
     let dlg_ver = crate::theme::accent();
-    const DLG_SECTION: [f32; 4] = [0.68, 0.74, 0.74, 1.0];
-    const DLG_BTN: [f32; 4] = [0.150, 0.178, 0.180, 1.0];
-    const DLG_BTN_HI: [f32; 4] = [0.200, 0.238, 0.240, 1.0];
-    const DLG_BTN_ACT: [f32; 4] = [0.240, 0.280, 0.282, 1.0];
+    const DLG_SECTION: [f32; 4] = [0.72, 0.76, 0.80, 1.0];
+    const DLG_BTN: [f32; 4] = [0.137, 0.157, 0.180, 1.0];
+    const DLG_BTN_HI: [f32; 4] = [0.176, 0.200, 0.227, 1.0];
+    const DLG_BTN_ACT: [f32; 4] = [0.220, 0.250, 0.285, 1.0];
 
     // Keep the style tokens alive for the whole window scope (tuple = dropped together at fn end).
     let _sc = (
@@ -684,9 +684,9 @@ pub(crate) fn draw_dialog(ui: &hudhook::imgui::Ui) {
         ui.push_style_color(StyleColor::FrameBgHovered, DLG_BTN),
     );
     let _sv = (
-        ui.push_style_var(StyleVar::WindowRounding(12.0)),
-        ui.push_style_var(StyleVar::ChildRounding(8.0)),
-        ui.push_style_var(StyleVar::FrameRounding(6.0)),
+        ui.push_style_var(StyleVar::WindowRounding(6.0)),
+        ui.push_style_var(StyleVar::ChildRounding(4.0)),
+        ui.push_style_var(StyleVar::FrameRounding(4.0)),
         ui.push_style_var(StyleVar::WindowPadding([16.0, 16.0])),
     );
 

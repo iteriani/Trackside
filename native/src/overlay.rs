@@ -22,48 +22,52 @@ use crate::ipc;
 // ── Accent family — resolved through the active silk theme (see theme.rs) ──
 // These are functions (not consts) so switching a theme recolours the whole UI at once.
 // The neutral graphite base below stays fixed for readability across all themes.
-// Fixed neutral hairlines (quiet borders on dark graphite surfaces).
-const HAIRLINE: [f32; 4] = [1.0, 1.0, 1.0, 0.08];
-const HAIRLINE_HI: [f32; 4] = [1.0, 1.0, 1.0, 0.16];
+// Night Paddock palette — crisp dark slate surfaces, 1px quiet hairlines, single silk accent.
+const HAIRLINE: [f32; 4] = [1.0, 1.0, 1.0, 0.09];
+const HAIRLINE_HI: [f32; 4] = [1.0, 1.0, 1.0, 0.18];
 
 pub(crate) fn accent() -> [f32; 4] { crate::theme::accent() }
 pub(crate) fn accent_hi() -> [f32; 4] { crate::theme::accent_hi() }
-fn border() -> [f32; 4] { [1.0, 1.0, 1.0, 0.10] }
+fn border() -> [f32; 4] { HAIRLINE }
 fn amber_soft() -> [f32; 4] { crate::theme::accent_a(0.18) } // accent soft (name kept for reuse)
-fn amber_med() -> [f32; 4] { crate::theme::accent_a(0.34) }
+fn amber_med() -> [f32; 4] { crate::theme::accent_a(0.32) }
+#[allow(dead_code)]
 fn card_border() -> [f32; 4] { HAIRLINE } // quiet neutral card outline
-fn badge_bg() -> [f32; 4] { [1.0, 1.0, 1.0, 0.06] } // rounded square behind a section icon
-fn sel_bg() -> [f32; 4] { [1.0, 1.0, 1.0, 0.07] } // selected sidebar row
 #[allow(dead_code)]
-fn grad_l() -> [f32; 4] { crate::theme::grad_l() } // kept for compatibility
+fn badge_bg() -> [f32; 4] { [1.0, 1.0, 1.0, 0.05] }
 #[allow(dead_code)]
-fn grad_r() -> [f32; 4] { crate::theme::grad_r() } // kept for compatibility
+fn sel_bg() -> [f32; 4] { [1.0, 1.0, 1.0, 0.06] }
+#[allow(dead_code)]
+fn grad_l() -> [f32; 4] { crate::theme::grad_l() }
+#[allow(dead_code)]
+fn grad_r() -> [f32; 4] { crate::theme::grad_r() }
 
 // Fixed content palette — pub(crate) so feature panels moved out of overlay can theme with it.
 pub(crate) const PINK: [f32; 4] = [0.86, 0.52, 0.70, 1.0]; // muted rose — race FIGHT/SPURT tags only
-pub(crate) const TEXT: [f32; 4] = [0.90, 0.93, 0.93, 1.0];
-pub(crate) const DIM: [f32; 4] = [0.55, 0.60, 0.60, 1.0]; // cool neutral gray
-pub(crate) const GOLD: [f32; 4] = [0.80, 0.70, 0.52, 1.0]; // race HUD only (leader / highlights)
-pub(crate) const GOOD: [f32; 4] = [0.55, 0.82, 0.66, 1.0];
-pub(crate) const WARN: [f32; 4] = [0.95, 0.74, 0.48, 1.0];
-pub(crate) const BAD: [f32; 4] = [0.92, 0.50, 0.60, 1.0];
-pub(crate) const BLUE: [f32; 4] = [0.58, 0.72, 1.0, 1.0];
+pub(crate) const TEXT: [f32; 4] = [0.902, 0.918, 0.933, 1.0]; // #e6eaee
+pub(crate) const DIM: [f32; 4] = [0.545, 0.580, 0.620, 1.0];  // #8b949e
+pub(crate) const GOLD: [f32; 4] = [0.80, 0.70, 0.52, 1.0];    // race HUD only (leader / highlights)
+pub(crate) const GOOD: [f32; 4] = [0.40, 0.79, 0.52, 1.0];    // #65c985
+pub(crate) const WARN: [f32; 4] = [0.95, 0.74, 0.44, 1.0];
+pub(crate) const BAD: [f32; 4] = [0.92, 0.46, 0.52, 1.0];
+pub(crate) const BLUE: [f32; 4] = [0.45, 0.68, 0.96, 1.0];
 
-const PANEL_BG: [f32; 4] = [0.066, 0.076, 0.078, 0.985]; // page behind the cards (graphite)
-const TITLE_BG: [f32; 4] = [0.090, 0.104, 0.106, 1.0];
-const TITLE_BG_ON: [f32; 4] = [0.120, 0.150, 0.150, 1.0];
-const FRAME_BG: [f32; 4] = [0.140, 0.160, 0.162, 1.0];
-const FRAME_HI: [f32; 4] = [0.185, 0.212, 0.214, 1.0];
-pub(crate) const BTN_BG: [f32; 4] = [0.150, 0.178, 0.180, 1.0];
-pub(crate) const BTN_HI: [f32; 4] = [0.200, 0.238, 0.240, 1.0];
+const PANEL_BG: [f32; 4] = [0.078, 0.086, 0.094, 0.985]; // #141618
+const TITLE_BG: [f32; 4] = [0.063, 0.071, 0.078, 1.0];   // #101214
+const TITLE_BG_ON: [f32; 4] = [0.106, 0.118, 0.133, 1.0];
+const FRAME_BG: [f32; 4] = [0.063, 0.071, 0.078, 1.0];   // #101214
+const FRAME_HI: [f32; 4] = [0.137, 0.157, 0.180, 1.0];   // #23282e
+pub(crate) const BTN_BG: [f32; 4] = [0.137, 0.157, 0.180, 1.0]; // #23282e
+pub(crate) const BTN_HI: [f32; 4] = [0.176, 0.200, 0.227, 1.0]; // #2d333a
 
 // Menu chrome.
-const SIDEBAR_BG: [f32; 4] = [0.044, 0.052, 0.053, 1.0]; // sidebar column (near-neutral dark)
-const CARD_BG: [f32; 4] = [0.115, 0.132, 0.134, 0.97]; // section card (lighter, floats on page)
-const TRACK_BG: [f32; 4] = [0.180, 0.208, 0.210, 1.0]; // slider track
+const SIDEBAR_BG: [f32; 4] = [0.063, 0.071, 0.078, 1.0]; // #101214 (recessed tab bar / footer)
+const CARD_BG: [f32; 4] = [0.106, 0.118, 0.133, 0.98];   // #1b1e22
+const TRACK_BG: [f32; 4] = [0.063, 0.071, 0.078, 1.0];   // #101214
+#[allow(dead_code)]
 const SIDEBAR_W: f32 = 176.0;
-const MENU_W: f32 = 720.0;
-const MENU_H: f32 = 720.0;
+const MENU_W: f32 = 640.0;
+const MENU_H: f32 = 660.0;
 
 /// Global display-scale factor for every overlay window: 1.0 at 1080p, ~2.0 at 4K, clamped. Shared
 /// so ALL windows (menu, Race Director HUD, panels, dialogs) open at a sane size on high-DPI/4K —
@@ -1178,14 +1182,14 @@ impl HeavenOverlay {
         let _c23 = ui.push_style_color(StyleColor::ResizeGripHovered, amber_med());
         let _c24 = ui.push_style_color(StyleColor::ResizeGripActive, accent());
 
-        let _v0 = ui.push_style_var(StyleVar::WindowRounding(12.0));
-        let _v1 = ui.push_style_var(StyleVar::ChildRounding(8.0));
-        let _v2 = ui.push_style_var(StyleVar::FrameRounding(6.0));
-        let _v3 = ui.push_style_var(StyleVar::GrabRounding(6.0));
+        let _v0 = ui.push_style_var(StyleVar::WindowRounding(6.0));
+        let _v1 = ui.push_style_var(StyleVar::ChildRounding(6.0));
+        let _v2 = ui.push_style_var(StyleVar::FrameRounding(4.0));
+        let _v3 = ui.push_style_var(StyleVar::GrabRounding(4.0));
         let _v4 = ui.push_style_var(StyleVar::WindowBorderSize(1.0));
-        let _v5 = ui.push_style_var(StyleVar::WindowPadding([12.0, 12.0]));
+        let _v5 = ui.push_style_var(StyleVar::WindowPadding([0.0, 0.0]));
         let _v6 = ui.push_style_var(StyleVar::FramePadding([8.0, 4.0]));
-        let _v7 = ui.push_style_var(StyleVar::ItemSpacing([8.0, 8.0]));
+        let _v7 = ui.push_style_var(StyleVar::ItemSpacing([8.0, 6.0]));
         let _v8 = ui.push_style_var(StyleVar::ScrollbarRounding(4.0));
         let _v9 = ui.push_style_var(StyleVar::WindowTitleAlign([0.0, 0.5]));
 
@@ -1308,224 +1312,36 @@ impl HeavenOverlay {
             .build(|| {
                 let p0 = ui.window_pos();
                 let wsz = ui.window_size();
-                // UNIFORM zoom: one scale factor from the window width (base = default menu width)
-                // drives EVERYTHING together — text, the sidebar, the nav rows and widget spacing —
-                // so dragging the menu bigger grows the whole thing proportionally, not just text.
-                let s = (wsz[0] / MENU_W).clamp(0.85, 2.5);
+                let s = (wsz[0] / MENU_W).clamp(0.85, 2.2);
                 ui.set_window_font_scale(s);
-                let sbw = SIDEBAR_W * s; // scaled sidebar width (all sidebar layout keys off this)
-                let _sp_is = ui.push_style_var(StyleVar::ItemSpacing([8.0 * s, 8.0 * s]));
+                let _sp_is = ui.push_style_var(StyleVar::ItemSpacing([8.0 * s, 6.0 * s]));
                 let _sp_fp = ui.push_style_var(StyleVar::FramePadding([8.0 * s, 4.0 * s]));
-                let pmax = [p0[0] + wsz[0], p0[1] + wsz[1]];
-                let _ = pmax;
-                // Background image removed for now — plain PANEL_BG window. The tileable
-                // constellation texture (BG_TEX / assets/background.rgba) is still loaded, so
-                // restoring it is just re-adding the add_image + scrim draw here.
-                // Darker sidebar strip on the left (rounded only on the left to match the window).
-                ui.get_window_draw_list()
-                    .add_rect(p0, [p0[0] + sbw, p0[1] + wsz[1]], SIDEBAR_BG)
-                    .filled(true)
-                    .rounding(12.0)
-                    .round_top_right(false)
-                    .round_bot_right(false)
-                    .build();
-                ui.columns(2, "##menu", false);
-                ui.set_column_width(0, sbw);
+                let _ = (icon_font, crest_tex, logo_tex, sil_tex, banner_tex);
 
-                // ── sidebar: clean "Trackside" wordmark (replaces the crest + logo art) ──
-                // The crest/orb/logo/silhouette textures are still loaded but intentionally no
-                // longer drawn (flat rebrand); we render a simple theme-font wordmark instead.
-                #[cfg(feature = "banner")]
-                let _ = (crest_tex, logo_tex, sil_tex);
-                {
-                    let top = 18.0 * s;
-                    // Scale the 18px title font up for a logo-sized wordmark (on top of the
-                    // menu-wide display scale `s`, which we must restore afterwards).
-                    // "Trackside" is longer than the old wordmark, so a smaller scale keeps
-                    // it inside the sidebar width.
-                    let scale = 1.45;
-                    let line_h = 18.0 * scale * s;
-                    let _t = TITLE_FONT.with(|c| c.get()).map(|f| ui.push_font(f));
-                    ui.set_window_font_scale(scale * s);
-                    let label = "Tokei";
-                    let tw = ui.calc_text_size(label)[0];
-                    ui.set_cursor_pos([((sbw - tw) * 0.5).max(10.0), top]);
-                    ui.text_colored(TEXT, label);
-                    ui.set_window_font_scale(s);
-                    // Thin accent underline, matched to the wordmark width — a clean divider.
-                    let uw = tw.min(sbw - 24.0 * s);
-                    let ux = p0[0] + (sbw - uw) * 0.5;
-                    let uy = p0[1] + top + line_h + 5.0 * s;
-                    ui.get_window_draw_list()
-                        .add_line([ux, uy], [ux + uw, uy], crate::theme::accent_a(0.55))
-                        .thickness(1.5)
-                        .build();
-                    ui.set_cursor_pos([10.0 * s, top + line_h + 16.0 * s]);
-                }
-                {
-                    // The selected/hover backgrounds are drawn by hand (animated), so the
-                    // selectable itself stays transparent.
-                    let _hs = ui.push_style_color(StyleColor::Header, [0.0, 0.0, 0.0, 0.0]);
-                    let _hh = ui.push_style_color(StyleColor::HeaderHovered, [0.0, 0.0, 0.0, 0.0]);
-                    let _ha = ui.push_style_color(StyleColor::HeaderActive, [0.0, 0.0, 0.0, 0.0]);
-                    let _fr = ui.push_style_var(StyleVar::FrameRounding(8.0 * s));
-                    let nav_y0 = ui.cursor_pos()[1];
-                    // Distribute the items evenly down the available space (above the silhouette)
-                    // so the column looks ordered, with larger icons and clear separation —
-                    // instead of small icons bunched at the top with empty bar below.
-                    let n_items = tabs.len() as f32;
-                    let bottom_limit = wsz[1] - 34.0 * s; // reserve only the footer line
-                    let nav_avail = (bottom_limit - nav_y0).max(n_items * 46.0 * s);
-                    let nav_pitch = (nav_avail / n_items).clamp(46.0 * s, 56.0 * s);
-                    let nav_half = nav_pitch * 0.5;
-                    // Every sidebar length is a multiple of `s` (the zoom the text uses), so the
-                    // icon plate, tab and label keep their proportions at any menu size. The plate
-                    // is capped to the tab's height minus a 2*s margin: on a short menu the pitch
-                    // bottoms out and the full 46*s plate stuck out of a 40*s tab.
-                    let tab_h = nav_pitch - 6.0 * s;
-                    let bh = (21.0 * s + 2.0 * s).min((tab_h - 4.0 * s) * 0.5); // plate half-size
-                    let icon_k = bh / (23.0 * s); // glyph shrinks with the plate
-                    // Animated active background + solid 3px accent bar that slide toward the
-                    // selected row (~160 ms). Drawn BEFORE the rows so content sits on top.
-                    let active_y = anim_step("nav_bar_y", nav_y0 + (*tab as f32) * nav_pitch, 12.0);
-                    {
-                        let dl = ui.get_window_draw_list();
-                        dl.add_rect(
-                            [p0[0] + 8.0 * s, p0[1] + active_y + 4.0 * s],
-                            [p0[0] + sbw - 8.0 * s, p0[1] + active_y + nav_pitch - 4.0 * s],
-                            sel_bg(),
-                        )
-                        .filled(true)
-                        .rounding(8.0 * s)
-                        .build();
-                        dl.add_rect(
-                            [p0[0] + 8.0 * s, p0[1] + active_y + 4.0 * s],
-                            [p0[0] + sbw - 8.0 * s, p0[1] + active_y + nav_pitch - 4.0 * s],
-                            HAIRLINE,
-                        )
-                        .rounding(8.0 * s)
-                        .thickness(1.0)
-                        .build();
-                        dl.add_rect(
-                            [p0[0] + 4.0 * s, p0[1] + active_y + nav_half - 12.0 * s],
-                            [p0[0] + 7.0 * s, p0[1] + active_y + nav_half + 12.0 * s],
-                            accent(),
-                        )
-                        .filled(true)
-                        .rounding(1.5 * s)
-                        .build();
-                    }
-                    for (i, name) in tabs.iter().enumerate() {
-                        let cy = ui.cursor_pos()[1];
-                        let sel = *tab == i;
-                        // Empty selectable = the clickable pill background (taller row so the
-                        // larger crystal icons breathe).
-                        ui.set_cursor_pos([10.0 * s, cy]);
-                        if ui
-                            .selectable_config(format!("##nav{i}"))
-                            .selected(sel)
-                            .size([sbw - 20.0 * s, tab_h])
-                            .build()
-                        {
-                            *tab = i;
-                        }
-                        let hov = ui.is_item_hovered();
-                        // Eased hover amount (~100 ms ease-out) drives the wash + icon glow.
-                        let hv = anim_step(&format!("nav_h{i}"), if hov { 1.0 } else { 0.0 }, 22.0);
-                        if hv > 0.001 && !sel {
-                            ui.get_window_draw_list()
-                                .add_rect(
-                                    [p0[0] + 8.0 * s, p0[1] + cy + 4.0 * s],
-                                    [p0[0] + sbw - 8.0 * s, p0[1] + cy + nav_pitch - 4.0 * s],
-                                    [1.0, 1.0, 1.0, 0.04 * hv],
-                                )
-                                .filled(true)
-                                .rounding(8.0 * s)
-                                .build();
-                        }
-                        // States: normal, hover, active. Quiet neutral shift; accent stays on active mark.
-                        let nav_dim = [0.66, 0.70, 0.70, 1.0];
-                        let col = if sel { TEXT } else { lerp_col(nav_dim, TEXT, hv) };
-                        let icc = [p0[0] + 35.0 * s, p0[1] + cy + nav_half]; // icon centre
-                        {
-                            let dl = ui.get_window_draw_list();
-                            let badge = if sel {
-                                accent()
-                            } else {
-                                [1.0, 1.0, 1.0, 0.05 + 0.04 * hv]
-                            };
-                            dl.add_rect([icc[0] - bh, icc[1] - bh], [icc[0] + bh, icc[1] + bh], badge)
-                                .filled(true)
-                                .rounding(8.0 * s)
-                                .build();
-                        }
-                        if let Some(f) = icon_font {
-                            let _t = ui.push_font(f);
-                            // Scale the 16px MDL2 glyph up to fill the badge, then centre it
-                            // (on top of the menu-wide display scale `s`, restored after).
-                            ui.set_window_font_scale(1.6 * s * icon_k);
-                            let glyph = cat_icon(name);
-                            let gs = ui.calc_text_size(glyph);
-                            let gcol = if sel {
-                                crate::theme::on_accent() // dark, reads on the bright accent plate
-                            } else {
-                                lerp_col(DIM, TEXT, hv)
-                            };
-                            ui.get_window_draw_list()
-                                .add_text([icc[0] - gs[0] * 0.5, icc[1] - gs[1] * 0.5], gcol, glyph);
-                            ui.set_window_font_scale(s);
-                        }
-                        ui.set_cursor_pos([66.0 * s, cy + nav_half - 9.0 * s]);
-                        if let Some(f) = NAV_FONT.with(|c| c.get()) {
-                            let _t = ui.push_font(f);
-                            ui.text_colored(col, name);
-                        } else {
-                            ui.text_colored(col, name);
-                        }
-                        ui.set_cursor_pos([10.0 * s, cy + nav_pitch]);
-                    }
-                }
+                let stripe_h = 4.0 * s;
+                let hdr_h = 36.0 * s;
+                let footer_h = 24.0 * s;
+                let pad_x = 16.0 * s;
 
-                // Discreet footer pinned to the very bottom of the sidebar.
+                // ── 1. Top 4px silk accent bar + compact header strip ──
                 {
-                    let ft = concat!("v", env!("CARGO_PKG_VERSION"), "   \u{00b7}   Tokei");
-                    let [fw, fh] = ui.calc_text_size(ft);
-                    ui.get_window_draw_list().add_text(
-                        [p0[0] + (sbw - fw) * 0.5, p0[1] + wsz[1] - fh - 4.0 * s],
-                        DIM,
-                        ft,
-                    );
-                }
-
-                // Thin flat divider between the sidebar and the content column.
-                {
-                    let lx = p0[0] + sbw;
                     let dl = ui.get_window_draw_list();
-                    dl.add_line([lx, p0[1] + 16.0 * s], [lx, p0[1] + wsz[1] - 16.0 * s], HAIRLINE)
+                    dl.add_rect(p0, [p0[0] + wsz[0], p0[1] + stripe_h], accent())
+                        .filled(true)
+                        .rounding(6.0)
+                        .round_bot_left(false)
+                        .round_bot_right(false)
+                        .build();
+                    let hy0 = p0[1] + stripe_h;
+                    let hy1 = hy0 + hdr_h;
+                    dl.add_line([p0[0], hy1], [p0[0] + wsz[0], hy1], HAIRLINE)
                         .thickness(1.0)
                         .build();
-                }
+                    drop(dl);
 
-                ui.next_column();
-
-                // ── content column ──
-                let content_w = wsz[0] - sbw - 24.0 * s;
-
-                // Header: flat graphite strip with quiet neutral hairline and live metric chips.
-                {
-                    let sp = ui.cursor_screen_pos();
-                    let bh = 36.0 * s;
-                    let mx = [sp[0] + content_w, sp[1] + bh];
-                    {
-                        let dl = ui.get_window_draw_list();
-                        dl.add_rect(sp, mx, [0.100, 0.114, 0.116, 0.96]).filled(true).rounding(8.0 * s).build();
-                        dl.add_rect(sp, mx, HAIRLINE).rounding(8.0 * s).thickness(1.0).build();
-                        dl.add_circle([sp[0] + 16.0 * s, sp[1] + bh * 0.5], 4.0 * s, GOOD).filled(true).build();
-                    }
-                    let tf = TITLE_FONT.with(|c| c.get());
-                    let hx = sp[0] + 28.0 * s;
-                    let hy = sp[1] + bh * 0.5 - 9.0 * s;
-                    let hw = if let Some(f) = tf {
+                    let hy = hy0 + (hdr_h - ui.text_line_height()) * 0.5;
+                    let hx = p0[0] + pad_x;
+                    let hw = if let Some(f) = TITLE_FONT.with(|c| c.get()) {
                         let _t = ui.push_font(f);
                         ui.get_window_draw_list().add_text([hx, hy], TEXT, "Tokei");
                         ui.calc_text_size("Tokei")[0]
@@ -1533,106 +1349,161 @@ impl HeavenOverlay {
                         ui.get_window_draw_list().add_text([hx, hy], TEXT, "Tokei");
                         ui.calc_text_size("Tokei")[0]
                     };
-                    ui.get_window_draw_list().add_text(
-                        [hx + hw + 8.0 * s, sp[1] + bh * 0.5 - 7.0 * s],
-                        DIM,
-                        concat!("v", env!("CARGO_PKG_VERSION")),
-                    );
-                    // Right edge of the wordmark+version — chips that would cross it are dropped
-                    // (narrow window / large UI scale) so they never overlap the title.
-                    let ver_w = ui.calc_text_size(concat!("v", env!("CARGO_PKG_VERSION")))[0];
-                    let word_right = hx + hw + 8.0 * s + ver_w + 12.0 * s;
+                    let ver_s = concat!("v", env!("CARGO_PKG_VERSION"));
+                    ui.get_window_draw_list().add_text([hx + hw + 8.0 * s, hy], DIM, ver_s);
+                    let word_right = hx + hw + 8.0 * s + ui.calc_text_size(ver_s)[0] + 16.0 * s;
+
+                    // Right-aligned quiet inline telemetry (no pill boxes)
                     let skip_on = crate::skip::is_event_enabled()
                         || crate::skip::is_train_enabled()
                         || crate::skip::is_race_result_enabled();
                     let vf = VALUE_FONT.with(|c| c.get());
-                    // (label, value, active)
-                    let chips: [(&str, String, bool); 3] = [
-                        ("FPS", format!("{fps_now}"), false),
-                        ("Speed", format!("{:.1}x", *ui_tempo_val), (*ui_tempo_val - 1.0).abs() >= 0.05),
-                        ("Skip", (if skip_on { "On" } else { "Off" }).to_string(), skip_on),
+                    let stats: [(&str, String, [f32; 4]); 3] = [
+                        ("FPS", format!("{fps_now}"), TEXT),
+                        (
+                            "Speed",
+                            format!("{:.1}x", *ui_tempo_val),
+                            if (*ui_tempo_val - 1.0).abs() >= 0.05 { accent_hi() } else { TEXT },
+                        ),
+                        (
+                            "Skip",
+                            (if skip_on { "On" } else { "Off" }).to_string(),
+                            if skip_on { GOOD } else { DIM },
+                        ),
                     ];
-                    let (cpad, lbl_gap, gap, chip_h) = (8.0 * s, 6.0 * s, 8.0 * s, 24.0 * s);
-                    let chip_y = sp[1] + (bh - chip_h) * 0.5;
-                    let val_w = |s: &str| -> f32 {
+                    let val_w = |txt: &str| -> f32 {
                         if let Some(f) = vf {
                             let _t = ui.push_font(f);
-                            return ui.calc_text_size(s)[0];
+                            return ui.calc_text_size(txt)[0];
                         }
-                        ui.calc_text_size(s)[0]
+                        ui.calc_text_size(txt)[0]
                     };
                     let dl = ui.get_window_draw_list();
-                    let mut rx = mx[0] - 8.0 * s;
-                    for (lbl, vv, act) in chips.iter().rev() {
+                    let mut rx = p0[0] + wsz[0] - pad_x;
+                    for (lbl, vv, vcol) in stats.iter().rev() {
                         let lw = ui.calc_text_size(lbl)[0];
                         let vw = val_w(vv);
-                        let cwid = cpad * 2.0 + lw + lbl_gap + vw;
-                        let cx0 = rx - cwid;
-                        let cx1 = rx;
-                        // Would cross into the wordmark → drop this and the remaining (further-left) chips.
-                        if cx0 < word_right {
+                        let item_w = lw + 5.0 * s + vw;
+                        let x0 = rx - item_w;
+                        if x0 < word_right {
                             break;
                         }
-                        dl.add_rect([cx0, chip_y], [cx1, chip_y + chip_h], [0.135, 0.150, 0.152, 0.90])
-                            .filled(true)
-                            .rounding(6.0 * s)
-                            .build();
-                        dl.add_rect(
-                            [cx0, chip_y],
-                            [cx1, chip_y + chip_h],
-                            [1.0, 1.0, 1.0, if *act { 0.16 } else { 0.08 }],
-                        )
-                        .rounding(6.0 * s)
-                        .thickness(1.0)
-                        .build();
-                        let ly = chip_y + chip_h * 0.5 - 7.0 * s;
-                        dl.add_text([cx0 + cpad, ly], DIM, lbl);
-                        let vcol = if *act { GOOD } else { TEXT };
+                        dl.add_text([x0, hy], DIM, lbl);
                         if let Some(f) = vf {
                             let _t = ui.push_font(f);
-                            dl.add_text([cx0 + cpad + lw + lbl_gap, ly], vcol, vv);
+                            dl.add_text([x0 + lw + 5.0 * s, hy], *vcol, vv);
                         } else {
-                            dl.add_text([cx0 + cpad + lw + lbl_gap, ly], vcol, vv);
+                            dl.add_text([x0 + lw + 5.0 * s, hy], *vcol, vv);
                         }
-                        rx = cx0 - gap;
+                        rx = x0 - 14.0 * s;
                     }
-                    drop(dl);
-                    ui.set_cursor_screen_pos([sp[0], sp[1] + bh + 10.0 * s]);
                 }
 
-                // Header banner image removed — start the page with a small top spacer so the
-                // first card doesn't butt against the panel edge. (banner_tex is still loaded but
-                // intentionally not drawn.)
-                #[cfg(feature = "banner")]
-                let _ = banner_tex;
-                ui.dummy([0.0, 6.0 * s]);
+                // ── 2. Recessed horizontal tab bar with sliding 2px accent underline ──
+                let tab_bar_y0 = p0[1] + stripe_h + hdr_h;
+                let tab_row_h = 30.0 * s;
+                let tab_pad_x = 10.0 * s;
+                let mut tab_rows_y = tab_bar_y0;
+                let mut tab_positions: Vec<([f32; 2], f32, f32)> = Vec::with_capacity(tabs.len());
+                {
+                    let mut cx = p0[0] + pad_x;
+                    let right_lim = p0[0] + wsz[0] - pad_x;
+                    for name in tabs.iter() {
+                        let tw = ui.calc_text_size(name)[0] + tab_pad_x * 2.0;
+                        if cx > p0[0] + pad_x && cx + tw > right_lim {
+                            cx = p0[0] + pad_x;
+                            tab_rows_y += tab_row_h;
+                        }
+                        tab_positions.push(([cx, tab_rows_y], tw, tab_row_h));
+                        cx += tw + 2.0 * s;
+                    }
+                }
+                let tab_bar_y1 = tab_rows_y + tab_row_h;
+                {
+                    let dl = ui.get_window_draw_list();
+                    dl.add_rect([p0[0], tab_bar_y0], [p0[0] + wsz[0], tab_bar_y1], SIDEBAR_BG)
+                        .filled(true)
+                        .build();
+                    dl.add_line([p0[0], tab_bar_y1], [p0[0] + wsz[0], tab_bar_y1], HAIRLINE)
+                        .thickness(1.0)
+                        .build();
+                }
 
+                // Animated sliding underline target for the active tab
+                let (mut tgt_x, mut tgt_y, mut tgt_w) = (p0[0] + pad_x, tab_bar_y1 - 2.0 * s, 40.0 * s);
+                for (i, name) in tabs.iter().enumerate() {
+                    let (tp, tw, th) = tab_positions[i];
+                    let sel = *tab == i;
+                    ui.set_cursor_screen_pos(tp);
+                    if ui.invisible_button(format!("##toptab{i}"), [tw, th]) {
+                        *tab = i;
+                    }
+                    let hov = ui.is_item_hovered();
+                    let hv = anim_step(&format!("thov{i}"), if hov { 1.0 } else { 0.0 }, 20.0);
+                    let dl = ui.get_window_draw_list();
+                    if hv > 0.01 && !sel {
+                        dl.add_rect(tp, [tp[0] + tw, tp[1] + th], [1.0, 1.0, 1.0, 0.04 * hv])
+                            .filled(true)
+                            .build();
+                    }
+                    let tcol = if sel { TEXT } else { lerp_col(DIM, TEXT, hv) };
+                    let ts = ui.calc_text_size(name);
+                    let tx = tp[0] + (tw - ts[0]) * 0.5;
+                    let ty = tp[1] + (th - ts[1]) * 0.5 - 1.0 * s;
+                    if let Some(f) = NAV_FONT.with(|c| c.get()) {
+                        let _t = ui.push_font(f);
+                        dl.add_text([tx, ty], tcol, name);
+                    } else {
+                        dl.add_text([tx, ty], tcol, name);
+                    }
+                    if sel {
+                        tgt_x = tp[0];
+                        tgt_y = tp[1] + th - 2.0 * s;
+                        tgt_w = tw;
+                    }
+                }
+                {
+                    let ix = anim_step("tab_ind_x", tgt_x - p0[0], 18.0);
+                    let iw = anim_step("tab_ind_w", tgt_w, 18.0);
+                    let iy = anim_step("tab_ind_y", tgt_y - p0[1], 18.0);
+                    ui.get_window_draw_list()
+                        .add_rect(
+                            [p0[0] + ix, p0[1] + iy],
+                            [p0[0] + ix + iw, p0[1] + iy + 2.0 * s],
+                            accent(),
+                        )
+                        .filled(true)
+                        .build();
+                }
+
+                // ── 3. Content area with smooth fade + rise transition ──
+                let page_top = [p0[0], tab_bar_y1 + 1.0];
+                let content_w = wsz[0] - pad_x * 2.0;
+                let page_h = (wsz[1] - (tab_bar_y1 - p0[1]) - footer_h - 1.0).max(80.0);
+                let fade = anim_step("tab_fade", 1.0, 16.0);
+                let rise = (1.0 - fade) * 6.0 * s;
+
+                ui.set_cursor_screen_pos([p0[0] + pad_x, tab_bar_y1 + 1.0]);
                 let _cardbg = ui.push_style_color(StyleColor::ChildBg, [0.0, 0.0, 0.0, 0.0]);
-                let _cardpad = ui.push_style_var(StyleVar::WindowPadding([2.0, 6.0]));
-                let page_top = ui.cursor_screen_pos();
+                let _cardpad = ui.push_style_var(StyleVar::WindowPadding([0.0, 12.0 * s]));
                 ui.child_window("##page")
-                    .size([content_w, 0.0])
+                    .size([content_w, page_h])
                     .build(|| {
-                    // Card width = the child's usable width (already excludes any scrollbar).
+                    if rise > 0.1 {
+                        ui.dummy([0.0, rise]);
+                    }
                     let cw = ui.content_region_avail()[0] - 2.0;
-                    // Unified menu: BOTH styles render from crate::menu_model::model() — one
-                    // source of truth, so premium and classic can't drift. Premium visuals
-                    // (cards, pills, fonts, glass icons) are unchanged; only the control LIST is
-                    // shared. Bespoke blocks are Ctrl::Custom, drawn by the hand-written arms.
                     let sel_name = tabs[*tab];
                     for mt in menu.iter().filter(|t| t.name == sel_name) {
                         let n_sec = mt.sections.len();
                         for (si, sec) in mt.sections.iter().enumerate() {
                             let first = si == 0;
                             let last = si + 1 == n_sec;
-                            let title_up = sec.title.to_uppercase();
                             let glyph = sec.icon.to_string();
                             card(ui, cw, sec.title, first, last, |cw| {
                                 use crate::menu_model::{Ctrl, Custom};
-                                // Wrap ALL text in this card at the INNER right edge (not the
-                                // window edge) so prose keeps the same margin as the widgets.
                                 let _wrap = ui.push_text_wrap_pos_with_pos(ui.cursor_pos()[0] + cw);
-                                section(ui, icon_font, &glyph, &title_up, cw);
+                                section(ui, None, &glyph, sec.title, cw);
                                 if !sec.blurb.is_empty() {
                                     ui.text_colored(DIM, sec.blurb);
                                 }
@@ -1962,23 +1833,38 @@ impl HeavenOverlay {
                         }
                     }
                 });
-                // Content fade-in on tab switch: a backdrop-coloured scrim over the page that
-                // fades from opaque → clear (~140 ms). Works over the hand-drawn cards too
-                // (a global imgui alpha wouldn't touch the draw-list content).
-                {
-                    let fade = anim_step("tab_fade", 1.0, 16.0);
-                    if fade < 0.999 {
-                        ui.get_window_draw_list()
-                            .add_rect(
-                                page_top,
-                                [p0[0] + wsz[0] - 8.0, p0[1] + wsz[1] - 8.0],
-                                [PANEL_BG[0], PANEL_BG[1], PANEL_BG[2], (1.0 - fade) * 0.9],
-                            )
-                            .filled(true)
-                            .build();
-                    }
+                // Content fade-in scrim during tab switch
+                if fade < 0.999 {
+                    ui.get_window_draw_list()
+                        .add_rect(
+                            page_top,
+                            [p0[0] + wsz[0], p0[1] + wsz[1] - footer_h],
+                            [PANEL_BG[0], PANEL_BG[1], PANEL_BG[2], (1.0 - fade) * 0.85],
+                        )
+                        .filled(true)
+                        .build();
                 }
-                ui.columns(1, "##end", false);
+
+                // ── 4. Compact footer strip ──
+                {
+                    let fy0 = p0[1] + wsz[1] - footer_h;
+                    let dl = ui.get_window_draw_list();
+                    dl.add_rect([p0[0], fy0], [p0[0] + wsz[0], p0[1] + wsz[1]], SIDEBAR_BG)
+                        .filled(true)
+                        .rounding(6.0)
+                        .round_top_left(false)
+                        .round_top_right(false)
+                        .build();
+                    dl.add_line([p0[0], fy0], [p0[0] + wsz[0], fy0], HAIRLINE)
+                        .thickness(1.0)
+                        .build();
+                    let fy = fy0 + (footer_h - ui.text_line_height()) * 0.5;
+                    let left = format!("{} to toggle", MENU_KEYS[menu_key_idx()].0);
+                    let right = "trackside.dll \u{00b7} API v2";
+                    dl.add_text([p0[0] + pad_x, fy], DIM, &left);
+                    let rw = ui.calc_text_size(right)[0];
+                    dl.add_text([p0[0] + wsz[0] - pad_x - rw, fy], DIM, right);
+                }
                 persist_window(ui, "menu"); // remember a user-resized menu size forever
             });
     }
@@ -2480,7 +2366,7 @@ thread_local! {
 /// as a single streamlined card. `first`/`last` mark the ends of the current tab's list.
 /// Section frame. The body is indented `CARD_PAD` on the left and receives the INNER width so it
 /// can leave the same margin on the right - it used to get the full width and ran to the edge.
-const CARD_PAD: f32 = 20.0;
+const CARD_PAD: f32 = 16.0;
 fn card<F: FnOnce(f32)>(ui: &Ui, w: f32, key: &'static str, first: bool, last: bool, body: F) {
     let k = zk(ui);
     let start = ui.cursor_screen_pos();
@@ -2488,14 +2374,10 @@ fn card<F: FnOnce(f32)>(ui: &Ui, w: f32, key: &'static str, first: bool, last: b
     let end = [start[0] + w, start[1] + cached];
     {
         let dl = ui.get_window_draw_list();
-        // Single continuous surface: adjacent sections share a flat edge; only the outer
-        // top/bottom corners are rounded so it looks like one card, not a stack of boxes.
-        // GOTCHA: clearing ALL four corner flags yields flags==0, which imgui reads as
-        // "default = round everything" — so middle sections must skip rounding entirely.
         if first || last {
             dl.add_rect(start, end, CARD_BG)
                 .filled(true)
-                .rounding(12.0 * k)
+                .rounding(6.0 * k)
                 .round_top_left(first)
                 .round_top_right(first)
                 .round_bot_left(last)
@@ -2504,7 +2386,6 @@ fn card<F: FnOnce(f32)>(ui: &Ui, w: f32, key: &'static str, first: bool, last: b
         } else {
             dl.add_rect(start, end, CARD_BG).filled(true).build();
         }
-        // Basic divider between sections (drawn at the top edge, skipped above the first).
         if !first {
             dl.add_line(
                 [start[0] + 16.0 * k, start[1]],
@@ -2514,15 +2395,14 @@ fn card<F: FnOnce(f32)>(ui: &Ui, w: f32, key: &'static str, first: bool, last: b
             .thickness(1.0)
             .build();
         }
-    } // release the draw list before the body draws its own widgets
-    ui.set_cursor_screen_pos([start[0] + CARD_PAD * k, start[1] + 16.0 * k]);
+    }
+    ui.set_cursor_screen_pos([start[0] + CARD_PAD * k, start[1] + 14.0 * k]);
     let inner = w - CARD_PAD * k * 2.0;
     ui.group(|| body(inner));
-    let measured = (ui.item_rect_max()[1] - start[1]) + 16.0 * k;
+    let measured = (ui.item_rect_max()[1] - start[1]) + 14.0 * k;
     CARD_H.with(|m| {
         m.borrow_mut().insert(key, measured);
     });
-    // Flush stacking — no gap between sections — for the seamless single-panel look.
     ui.set_cursor_screen_pos([start[0], start[1] + cached.max(measured)]);
 }
 
@@ -2537,71 +2417,61 @@ pub(crate) fn zk(ui: &Ui) -> f32 {
     if base > 0.0 { ui.current_font_size() / base } else { 1.0 }
 }
 
-/// A section header: muted icon badge + title + quiet neutral hairline.
-fn section(ui: &Ui, icon_font: Option<imgui::FontId>, glyph: &str, title: &str, w: f32) {
+/// Section header: clean sentence-case accent title + 1px hairline divider.
+fn section(ui: &Ui, _icon_font: Option<imgui::FontId>, _glyph: &str, title: &str, w: f32) {
     let k = zk(ui);
-    if let Some(f) = icon_font {
-        let p = ui.cursor_screen_pos();
-        let b = 24.0 * k;
-        ui.get_window_draw_list()
-            .add_rect([p[0], p[1] - 2.0 * k], [p[0] + b, p[1] - 2.0 * k + b], badge_bg())
-            .filled(true)
-            .rounding(6.0 * k)
-            .build();
-        ui.set_cursor_screen_pos([p[0] + 4.0 * k, p[1] + 2.0 * k]);
-        {
-            let _t = ui.push_font(f);
-            ui.text_colored(DIM, glyph);
-        }
-        ui.set_cursor_screen_pos([p[0] + b + 8.0 * k, p[1] + 2.0 * k]);
-    }
     if let Some(tf) = TITLE_FONT.with(|c| c.get()) {
         let _t = ui.push_font(tf);
-        ui.text_colored(TEXT, title);
+        ui.text_colored(accent_hi(), title);
     } else {
-        ui.text_colored(TEXT, title);
+        ui.text_colored(accent_hi(), title);
     }
-    ui.new_line();
     let aw = w.min(ui.content_region_avail()[0]);
     let p = ui.cursor_screen_pos();
     ui.get_window_draw_list()
         .add_line([p[0], p[1] + 2.0 * k], [p[0] + aw, p[1] + 2.0 * k], HAIRLINE)
         .thickness(1.0)
         .build();
-    ui.dummy([0.0, 8.0 * k]);
+    ui.dummy([0.0, 6.0 * k]);
 }
 
-/// Flat pill toggle: dark graphite track (OFF) cross-fading to accent (ON), clean white knob.
+/// Crisp Night Paddock checkbox (18x18, 4px radius, drawn checkmark).
 fn pill_toggle(ui: &Ui, id: &str, on: bool) -> bool {
     let k = zk(ui);
-    let (w, h, rad) = (44.0 * k, 24.0 * k, 12.0 * k);
+    let sz = 18.0 * k;
     let p = ui.cursor_screen_pos();
-    let clicked = ui.invisible_button(id, [w, h]);
+    let clicked = ui.invisible_button(id, [sz, sz]);
     let hov = ui.is_item_hovered();
-    let t = anim_step(&format!("tg{id}"), if on { 1.0 } else { 0.0 }, 19.0);
-    let hv = anim_step(&format!("tgh{id}"), if hov { 1.0 } else { 0.0 }, 16.0);
+    let t = anim_step(&format!("tg{id}"), if on { 1.0 } else { 0.0 }, 20.0);
     let dl = ui.get_window_draw_list();
-    let cy = p[1] + h * 0.5;
 
-    let body = lerp_col([0.16, 0.18, 0.185, 1.0], accent(), t);
-    dl.add_rect(p, [p[0] + w, p[1] + h], body).filled(true).rounding(rad).build();
-
-    let border = lerp_col(
-        lerp_col(HAIRLINE, HAIRLINE_HI, hv),
+    let fill = lerp_col(FRAME_BG, accent(), t);
+    let brd = lerp_col(
+        if hov { HAIRLINE_HI } else { [1.0, 1.0, 1.0, 0.22] },
         accent(),
         t,
     );
-    dl.add_rect(p, [p[0] + w, p[1] + h], border).rounding(rad).thickness(1.0).build();
-
-    let r = 9.0 * k;
-    let travel = w - 2.0 * (r + 3.0 * k);
-    let kx = p[0] + (r + 3.0 * k) + t * travel;
-    dl.add_circle([kx, cy + 1.0 * k], r, [0.0, 0.0, 0.0, 0.22]).filled(true).build();
-    dl.add_circle([kx, cy], r, [0.96, 0.97, 0.97, 1.0]).filled(true).build();
+    dl.add_rect(p, [p[0] + sz, p[1] + sz], fill)
+        .filled(true)
+        .rounding(4.0 * k)
+        .build();
+    dl.add_rect(p, [p[0] + sz, p[1] + sz], brd)
+        .rounding(4.0 * k)
+        .thickness(1.0)
+        .build();
+    if t > 0.15 {
+        let mut ink = crate::theme::on_accent();
+        ink[3] = t;
+        let a = [p[0] + sz * 0.24, p[1] + sz * 0.54];
+        let b = [p[0] + sz * 0.44, p[1] + sz * 0.74];
+        let c = [p[0] + sz * 0.78, p[1] + sz * 0.28];
+        dl.add_line(a, b, ink).thickness(2.0 * k).build();
+        dl.add_line(b, c, ink).thickness(2.0 * k).build();
+    }
     clicked
 }
 
-/// A label row with a pill toggle right-aligned at `row_w`. Returns true if clicked.
+/// A label row with a checkbox right-aligned at `row_w`. Returns true if clicked.
 pub(crate) fn toggle_row(ui: &Ui, id: &str, label: &str, on: bool, row_w: f32) -> bool {
     toggle_row_help(ui, id, label, on, row_w, None)
 }
@@ -2614,16 +2484,16 @@ pub(crate) fn toggle_row_help(ui: &Ui, id: &str, label: &str, on: bool, row_w: f
         ui.same_line_with_spacing(0.0, 6.0 * k);
         help_icon(ui, t);
     }
-    ui.same_line_with_pos(row_w - 44.0 * k);
+    ui.same_line_with_pos(row_w - 18.0 * k);
     let cp = ui.cursor_screen_pos();
-    ui.set_cursor_screen_pos([cp[0], cp[1] - 2.0 * k]);
+    ui.set_cursor_screen_pos([cp[0], cp[1]]);
     pill_toggle(ui, id, on)
 }
 
-/// Flat accent slider drawn at the cursor. Mutates `val` while dragged; returns true on change.
+/// Slim flat slider (4px track, square-rounded thumb with accent border).
 pub(crate) fn pink_slider_f32(ui: &Ui, id: &str, min: f32, max: f32, val: &mut f32, w: f32) -> bool {
     let k = zk(ui);
-    let h = 20.0 * k;
+    let h = 18.0 * k;
     let p = ui.cursor_screen_pos();
     ui.invisible_button(id, [w, h]);
     let active = ui.is_item_active();
@@ -2643,19 +2513,25 @@ pub(crate) fn pink_slider_f32(ui: &Ui, id: &str, min: f32, max: f32, val: &mut f
     let cy = p[1] + h * 0.5;
     let fx = p[0] + w * t;
     let dl = ui.get_window_draw_list();
-    dl.add_rect([p[0], cy - 3.0 * k], [p[0] + w, cy + 3.0 * k], TRACK_BG)
+    dl.add_rect([p[0], cy - 2.0 * k], [p[0] + w, cy + 2.0 * k], TRACK_BG)
+        .filled(true)
+        .rounding(2.0 * k)
+        .build();
+    if fx > p[0] + 1.0 {
+        dl.add_rect([p[0], cy - 2.0 * k], [fx, cy + 2.0 * k], accent())
+            .filled(true)
+            .rounding(2.0 * k)
+            .build();
+    }
+    let half = (6.0 + 0.5 * hv) * k;
+    dl.add_rect([fx - half, cy - half], [fx + half, cy + half], TEXT)
         .filled(true)
         .rounding(3.0 * k)
         .build();
-    if fx > p[0] + 1.0 {
-        dl.add_rect([p[0], cy - 3.0 * k], [fx, cy + 3.0 * k], accent())
-            .filled(true)
-            .rounding(3.0 * k)
-            .build();
-    }
-    let kr = (7.0 + 1.0 * hv) * k;
-    dl.add_circle([fx, cy], kr, [0.96, 0.97, 0.97, 1.0]).filled(true).build();
-    dl.add_circle([fx, cy], kr, [0.0, 0.0, 0.0, 0.35]).thickness(1.0).build();
+    dl.add_rect([fx - half, cy - half], [fx + half, cy + half], accent())
+        .rounding(3.0 * k)
+        .thickness(1.5 * k)
+        .build();
     changed
 }
 
@@ -2702,7 +2578,7 @@ fn hint_beside(ui: &Ui, col: [f32; 4], text: &str, h: f32) {
 
 pub(crate) fn btn(ui: &Ui, id: &str, label: &str) -> bool {
     let k = zk(ui);
-    let (pad, h) = (16.0 * k, 32.0 * k);
+    let (pad, h) = (12.0 * k, 28.0 * k);
     let ts = ui.calc_text_size(label);
     let w = ts[0] + pad * 2.0;
     let p = ui.cursor_screen_pos();
@@ -2711,10 +2587,10 @@ pub(crate) fn btn(ui: &Ui, id: &str, label: &str) -> bool {
     let dl = ui.get_window_draw_list();
     dl.add_rect(p, [p[0] + w, p[1] + h], if hov { BTN_HI } else { BTN_BG })
         .filled(true)
-        .rounding(8.0 * k)
+        .rounding(4.0 * k)
         .build();
-    dl.add_rect(p, [p[0] + w, p[1] + h], if hov { HAIRLINE_HI } else { [1.0, 1.0, 1.0, 0.10] })
-        .rounding(8.0 * k)
+    dl.add_rect(p, [p[0] + w, p[1] + h], if hov { HAIRLINE_HI } else { HAIRLINE })
+        .rounding(4.0 * k)
         .thickness(1.0)
         .build();
     dl.add_text([p[0] + pad, p[1] + (h - ts[1]) * 0.5], TEXT, label);
@@ -2723,14 +2599,14 @@ pub(crate) fn btn(ui: &Ui, id: &str, label: &str) -> bool {
 
 /// Primary (filled accent) button, auto-sized. For a highlighted primary action.
 pub(crate) fn btn_primary(ui: &Ui, id: &str, label: &str) -> bool {
-    btn_primary_sized(ui, id, label, 32.0 * zk(ui))
+    btn_primary_sized(ui, id, label, 28.0 * zk(ui))
 }
 
 /// [`btn_primary`] at an explicit height — pass `ui.frame_height()` to sit flush beside
 /// combos/inputs on the same row.
 pub(crate) fn btn_primary_sized(ui: &Ui, id: &str, label: &str, h: f32) -> bool {
     let k = zk(ui);
-    let pad = if h < 30.0 * k { 12.0 * k } else { 16.0 * k };
+    let pad = 12.0 * k;
     let ts = ui.calc_text_size(label);
     let w = ts[0] + pad * 2.0;
     let p = ui.cursor_screen_pos();
@@ -2738,7 +2614,7 @@ pub(crate) fn btn_primary_sized(ui: &Ui, id: &str, label: &str, h: f32) -> bool 
     let hov = ui.is_item_hovered();
     let fill = if hov { accent_hi() } else { accent() };
     let dl = ui.get_window_draw_list();
-    dl.add_rect(p, [p[0] + w, p[1] + h], fill).filled(true).rounding((h * 0.25).min(8.0 * k)).build();
+    dl.add_rect(p, [p[0] + w, p[1] + h], fill).filled(true).rounding(4.0 * k).build();
     dl.add_text([p[0] + pad, p[1] + (h - ts[1]) * 0.5], crate::theme::on_accent(), label);
     clicked
 }
@@ -2749,15 +2625,15 @@ pub(crate) fn btn_primary_enabled(ui: &Ui, id: &str, label: &str, enabled: bool)
         return btn_primary(ui, id, label);
     }
     let k = zk(ui);
-    let (pad, h) = (16.0 * k, 32.0 * k);
+    let (pad, h) = (12.0 * k, 28.0 * k);
     let ts = ui.calc_text_size(label);
     let w = ts[0] + pad * 2.0;
     let p = ui.cursor_screen_pos();
     ui.invisible_button(id, [w, h]);
     let dl = ui.get_window_draw_list();
-    dl.add_rect(p, [p[0] + w, p[1] + h], [1.0, 1.0, 1.0, 0.06])
+    dl.add_rect(p, [p[0] + w, p[1] + h], [1.0, 1.0, 1.0, 0.05])
         .filled(true)
-        .rounding(8.0 * k)
+        .rounding(4.0 * k)
         .build();
     dl.add_text([p[0] + pad, p[1] + (h - ts[1]) * 0.5], DIM, label);
     false
@@ -2780,11 +2656,11 @@ fn pink_slider_i32(ui: &Ui, id: &str, min: i32, max: i32, val: &mut i32, w: f32)
 /// Push the glass-window style used by the info panels. Tokens must outlive the window.
 pub(crate) fn panel_style(ui: &Ui) -> impl Sized + '_ {
     (
-        ui.push_style_color(StyleColor::WindowBg, [0.055, 0.064, 0.066, 0.97]),
-        ui.push_style_color(StyleColor::Border, [1.0, 1.0, 1.0, 0.10]),
-        ui.push_style_var(StyleVar::WindowRounding(12.0)),
+        ui.push_style_color(StyleColor::WindowBg, PANEL_BG),
+        ui.push_style_color(StyleColor::Border, HAIRLINE),
+        ui.push_style_var(StyleVar::WindowRounding(6.0)),
         ui.push_style_var(StyleVar::WindowBorderSize(1.0)),
-        ui.push_style_var(StyleVar::WindowPadding([16.0, 12.0])),
+        ui.push_style_var(StyleVar::WindowPadding([12.0, 12.0])),
     )
 }
 
@@ -4382,6 +4258,16 @@ fn draw_plugin_huds(ui: &Ui) {
                 // so always_auto_resize can't trigger a runaway zoom loop.
                 let s = d;
                 ui.set_window_font_scale(s);
+                let wp = ui.window_pos();
+                let ww = ui.window_size()[0];
+                // 3px Night Paddock top silk stripe
+                ui.get_window_draw_list()
+                    .add_rect(wp, [wp[0] + ww, wp[1] + 3.0 * s], accent())
+                    .filled(true)
+                    .rounding(6.0)
+                    .round_bot_left(false)
+                    .round_bot_right(false)
+                    .build();
                 let cw = ui.content_region_avail()[0].max(160.0 * s);
                 panel_title(ui, &hud.title);
                 ui.dummy([0.0, 4.0 * s]);
@@ -4448,7 +4334,7 @@ fn draw_plugin_huds(ui: &Ui) {
                                     let fill = if hov { accent_hi() } else { accent() };
                                     dl.add_rect(bp, [bp[0] + bw, bp[1] + bh], fill)
                                         .filled(true)
-                                        .rounding(6.0 * s)
+                                        .rounding(4.0 * s)
                                         .build();
                                     dl.add_text(
                                         [bp[0] + bpad, bp[1] + (bh - ts[1]) * 0.5],
@@ -4457,13 +4343,13 @@ fn draw_plugin_huds(ui: &Ui) {
                                     );
                                 } else {
                                     let fill = if hov { BTN_HI } else { BTN_BG };
-                                    let brd = if hov { HAIRLINE_HI } else { [1.0, 1.0, 1.0, 0.10] };
+                                    let brd = if hov { HAIRLINE_HI } else { HAIRLINE };
                                     dl.add_rect(bp, [bp[0] + bw, bp[1] + bh], fill)
                                         .filled(true)
-                                        .rounding(6.0 * s)
+                                        .rounding(4.0 * s)
                                         .build();
                                     dl.add_rect(bp, [bp[0] + bw, bp[1] + bh], brd)
-                                        .rounding(6.0 * s)
+                                        .rounding(4.0 * s)
                                         .thickness(1.0)
                                         .build();
                                     dl.add_text(
