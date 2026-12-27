@@ -78,19 +78,19 @@ pub struct BlueprintPresetMeta {
 pub const BLUEPRINT_PRESETS: &[BlueprintPresetMeta] = &[
     BlueprintPresetMeta {
         slug: "cm24_long_s",
-        label: "CM24 Long S Ace (1500/1200/1200/900/1200 · 3/5/3+)",
+        label: "CM24 Long S Ace (1500/1200/1200/900/1200 · R5/B3+/Y3)",
     },
     BlueprintPresetMeta {
         slug: "cm_med_ace",
-        label: "CM Medium S Ace (1500/950/1250/950/1200 · 4/4/3)",
+        label: "CM Medium S Ace (1500/950/1250/950/1200 · R5/B3+/Y3)",
     },
     BlueprintPresetMeta {
         slug: "cm_mile_ace",
-        label: "CM Sprint/Mile S Ace (1500/650/1300/1100/1200 · 3/5/3)",
+        label: "CM Sprint/Mile S Ace (1500/650/1300/1100/1200 · R5/B3+/Y3)",
     },
     BlueprintPresetMeta {
         slug: "score_balanced",
-        label: "GM Balanced Scoremax (1500/1000/1200/1000/1200 · 3/5/3)",
+        label: "GM Balanced Scoremax (1500/1000/1200/1000/1200 · R5/B3+/Y3)",
     },
 ];
 
@@ -99,42 +99,42 @@ pub fn blueprint_preset(slug: &str) -> CareerBlueprint {
         "cm_med_ace" => CareerBlueprint {
             preset_slug: "cm_med_ace".into(),
             name: "CM Medium S Ace (2000-2400m)".into(),
-            goal_prompt: "CM Medium S ace: 1500/950/1250/950/1200, 4/4/3+ goddesses (Wisdom of the Sun), Red bursts on T48/T72/T78.".into(),
+            goal_prompt: "CM Medium S ace: 1500/950/1250/950/1200, 5/3/3+ goddesses (R:5 B:3+ Y:3; 1/1/1 Y1 -> 2/2/2 Y2 -> 5/3/3+ end), Red bursts on T48/T72/T78.".into(),
             target_stats: [1500, 950, 1250, 950, 1200],
             target_distance: "Medium S".into(),
-            target_goddess_levels: [4, 4, 3],
+            target_goddess_levels: [5, 3, 3],
             prefer_red_anchors: true,
-            custom_notes: "Medium S CM ace: max Speed 1500, Power 1250+, Wit 1200, Stamina 900-1000, Guts 900-1000. Target 4/4/3+ Goddess levels (Wisdom of the Sun) and Red bursts on T48/T72/T78.".into(),
+            custom_notes: "Medium S CM ace: max Speed 1500, Power 1250+, Wit 1200, Stamina 900-1000, Guts 900-1000. Target 1/1/1 Y1 -> 2/2/2 Y2 -> R:5 B:3+ Y:3 and Red bursts on T48/T72/T78.".into(),
         },
         "cm_mile_ace" => CareerBlueprint {
             preset_slug: "cm_mile_ace".into(),
             name: "CM Sprint/Mile S Ace (1200-1600m)".into(),
-            goal_prompt: "CM Sprint/Mile S ace: 1500/650/1300/1100/1200, 3/5/3+ goddesses (Blue Lv5 for SP/hints), Red bursts on T48/T72/T78.".into(),
+            goal_prompt: "CM Sprint/Mile S ace: 1500/650/1300/1100/1200, 5/3/3+ goddesses (R:5 B:3+ Y:3; 1/1/1 Y1 -> 2/2/2 Y2 -> 5/3/3+ end), Red bursts on T48/T72/T78.".into(),
             target_stats: [1500, 650, 1300, 1100, 1200],
             target_distance: "Mile S".into(),
-            target_goddess_levels: [3, 5, 3],
+            target_goddess_levels: [5, 3, 3],
             prefer_red_anchors: true,
-            custom_notes: "Sprint/Mile S CM ace: max Speed 1500, Power 1300, Wit 1200, high Guts 1100+, minimal Stamina (~650). Push Blue Lv5 for SP/hints and Red bursts on T48/T72/T78.".into(),
+            custom_notes: "Sprint/Mile S CM ace: max Speed 1500, Power 1300, Wit 1200, high Guts 1100+, minimal Stamina (~650). Target 1/1/1 Y1 -> 2/2/2 Y2 -> R:5 B:3+ Y:3 and Red bursts on T48/T72/T78.".into(),
         },
         "score_balanced" => CareerBlueprint {
             preset_slug: "score_balanced".into(),
             name: "GM Balanced Scoremax".into(),
-            goal_prompt: "Grand Masters scoremax: 1500/1000/1200/1000/1200, 3/5/3+ goddesses, Red bursts on T48/T72/T78.".into(),
+            goal_prompt: "Grand Masters scoremax: 1500/1000/1200/1000/1200, 5/3/3+ goddesses (R:5 B:3+ Y:3), Red bursts on T48/T72/T78.".into(),
             target_stats: [1500, 1000, 1200, 1000, 1200],
             target_distance: "Any".into(),
-            target_goddess_levels: [3, 5, 3],
+            target_goddess_levels: [5, 3, 3],
             prefer_red_anchors: true,
-            custom_notes: "High-rating Grand Masters run: push stats efficiently toward caps, hit 1/1/1 -> 2/2/2 -> 3/5/3+ Goddess milestones, and time Red bursts for T48/T72/T78.".into(),
+            custom_notes: "High-rating Grand Masters run: push stats efficiently toward caps, hit 1/1/1 Y1 -> 2/2/2 Y2 -> R:5 B:3+ Y:3 Goddess milestones, and time Red bursts for T48/T72/T78.".into(),
         },
         _ => CareerBlueprint {
             preset_slug: "cm24_long_s".into(),
             name: "CM24 Long S Ace (Satono Diamond)".into(),
-            goal_prompt: "Satono Diamond CM24 Long S ace: 1500/1200/1200/900/1200, 3/5/3+ goddesses (prioritize Blue Lv5 for SP/hints), Red bursts on T48/T72/T78.".into(),
+            goal_prompt: "Satono Diamond CM24 Long S ace: 1500/1200/1200/900/1200, 5/3/3+ goddesses (R:5 B:3+ Y:3; balanced 1/1/1 Y1 -> 2/2/2 Y2 -> 5/3/3+ end), Red bursts on T48/T72/T78.".into(),
             target_stats: [1500, 1200, 1200, 900, 1200],
             target_distance: "Long S".into(),
-            target_goddess_levels: [3, 5, 3],
+            target_goddess_levels: [5, 3, 3],
             prefer_red_anchors: true,
-            custom_notes: "CM24 Long S Ace (Satono Diamond): prioritize Stamina 1200 + Speed 1500 + Power 1200+ + Wit 1200 + Guts 800-1000+. Aim for 3/5/3+ Goddess levels (Blue Lv5 SP/hints) and Red bursts on T48/T72/T78.".into(),
+            custom_notes: "CM24 Long S Ace (Satono Diamond): prioritize Stamina 1200 + Speed 1500 + Power 1200+ + Wit 1200 + Guts 800-1000+. Aim for balanced 1/1/1 Y1 -> 2/2/2 Y2 -> R:5 B:3+ Y:3 Goddess levels and Red bursts on T48/T72/T78.".into(),
         },
     }
 }
@@ -1687,14 +1687,19 @@ pub fn should_invoke_llm(
         _ => return (false, "non-decision-screen"),
     }
 
-    // Always catch Sweepy trying to burn the final Ancestors Date (#5, Pure Passion) before Senior Summer ends!
+    // Always catch Sweepy trying to burn the final Ancestors Date (#5, Pure Passion) before Senior Summer ends,
+    // OR wasting a Pal Outing (+35~52 Energy recovery) when energy is already nearly full!
     let anc_state = detect_ancestors_state(state);
-    if turn > 0
-        && turn <= 64
-        && anc_state.dates_remaining == Some(1)
-        && matches!(orig.action, AdviceAction::Outing { is_pal: true, .. })
-    {
-        return (true, "save-final-ancestors-date");
+    let chara_v = state.get("chara_info");
+    let vital_now = j_i64(chara_v.and_then(|c| c.get("vital")));
+    let max_vital_now = j_i64(chara_v.and_then(|c| c.get("max_vital"))).max(100);
+    if matches!(orig.action, AdviceAction::Outing { is_pal: true, .. }) {
+        if turn > 0 && turn <= 64 && anc_state.dates_remaining == Some(1) {
+            return (true, "save-final-ancestors-date");
+        }
+        if turn >= 25 && vital_now >= max_vital_now - 25 {
+            return (true, "high-energy-pal-waste");
+        }
     }
 
     // Pacing gates (keep early career fast without sacrificing Goddess milestones or Summer 1!)
@@ -1873,16 +1878,18 @@ CORE DECISION PHILOSOPHY:
      - Aim to enter Classic Late Dec (T48 -> WBC), Senior Late Dec (T72 -> Super WBC), and Finale (T78) with a ready RED burst (+35% Race Bonus, +50 Energy, Lv6 facilities).
      - NEVER pop a ready RED burst when turns_until_red_anchor <= 4 (impossible to rebuild 8 fragments!).
      - Lock Slot 1 / Slot 5 RED in T43-47, T65-71, T73-77 when a decent Red training exists, without throwing away monster +30 stat+SP rainbows.
-  3. GODDESS LEVEL TARGETS (e.g. 3/5/3+):
-     - Hit milestones 1/1/1 by T24, 2/2/2 by T48, 3/3/3 by T72, then push the Blueprint's target color (e.g. Blue Lv5 for SP & hints).
-     - Use Slot 1 & Slot 5 fragments to steer toward lagging/target colors instead of over-stacking an already-capped color.
+  3. GODDESS LEVEL BALANCING & TARGETS (Y1 1/1/1 -> Y2 2/2/2 -> End R:5 / B:3+ / Y:3):
+     - CRITICAL MILESTONE ORDER: Hit balanced 1/1/1 by end of Year 1 (T24), balanced 2/2/2 by end of Year 2 (T48), and 3/3/3 by T72 BEFORE stacking any single color to Lv4-5! Do NOT reach R:2/B:5/Y:2 while Red or Yellow is stuck at Lv2!
+     - Once balanced milestones are met, push the Blueprint's target goddess levels (typically R:5 / B:3+ / Y:3 for max Red bursts & Wisdom of the Sun).
+     - Use Slot 1 & Slot 5 fragments to steer toward `lagging_colors` / Blueprint deficits instead of over-stacking an already-satisfied color.
      - Blue Burst buffs training + hints + SP and guarantees Ancestors proc; NEVER pop Blue or Yellow on a race turn!
-  4. ENERGY, PRE-SUMMER PREP & FINAL ANCESTORS DATE (#5):
+  4. ENERGY, PRE-SUMMER PREP & ANCESTORS DATES:
      - Pre-Summer (T35-36 before Summer 1, T59-60 before Summer 2): Enter Summer healthy (>=75 energy unless ready Red burst refills +50).
+     - DO NOT WASTE ENERGY ON PAL OUTINGS: Ancestors Pal Outings restore +35 to +52 Energy! NEVER burn a Pal Outing when energy is already high (`vital >= max_vital - 25`, e.g. >=80/104) just to bump mood 4->5 or on a mediocre board — wasting 35-50 Energy is huge! Instead, take a matching graded voluntary \"race\" (for +50-75 SP + fans) or a safe training/Wit click, and save Pal Outings for when energy is <=65-70% (or mood <=3) so you actually use the energy refill!
      - SAVE FINAL ANCESTORS DATE (#5 — PURE PASSION): When `next_pal_is_final_passion_date == true` (only 1 Ancestors date left!) AND `turn <= 64`, DO NOT burn the final Pal Outing early! Prefer Rest, Wit, or a solid training so you save Date #5's guaranteed Pure Passion (+52 Energy, +45 stats, +36 SP) for post-Senior-Summer (T65+, especially when `ancestors_passion_active == false`) to fuel late-game Red/Blue bursts!
      - On <=12% fail strong rainbows, take them; avoid >22% fail unless insane jackpot.
   5. EVENTS & GODDESS FRAGMENT CHOICES:
-     - On `A Change of Pace with the Goddesses`: Choice #1 = +1 RED Fragment (+SP), Choice #2 = +1 BLUE Fragment (+Spd), Choice #3 = +1 YELLOW Fragment (+Sta) whenever pyramid <8/8 & no burst active! NEVER pick Choice #3 just for +4 Stamina when Blue is behind your Blueprint target (e.g. 3/5/3+) — pick Choice #2 (+1 BLUE Fragment) to steer toward Blue Lv5! When pyramid is already 8/8 or a burst is active, 0 fragments are added so pick by pure stat/SP value.
+     - On `A Change of Pace with the Goddesses`: Choice #1 = +1 RED Fragment (+SP), Choice #2 = +1 BLUE Fragment (+Spd), Choice #3 = +1 YELLOW Fragment (+Sta) whenever pyramid <8/8 & no burst active! Steer toward `lagging_colors` (1/1/1 Y1 -> 2/2/2 Y2 -> 3/3/3) and then your Blueprint's target color (e.g. Red Lv5 / Blue 3+ / Yellow 3) — NEVER blindly pick Choice #3 for +4 Stamina or Choice #2 for an already-capped Blue Lv5! When pyramid is already 8/8 or a burst is active, 0 fragments are added so pick by pure stat/SP value.
      - Otherwise pick the option that best fits the Blueprint (energy when low, SP on Senior New Year, target skills).
   6. DEAD TRAINING vs. VOLUNTARY RACE: If all trainings are weak/empty (e.g. an empty Wit click with <=22 total stats, 0 partners, or >5% fail risk on a weak click) AND `available_races` has a matching graded race (G1 > G2 > G3) — ESPECIALLY when holding a full 8/8 Red Burst before T48/T72 (Red refills +50 Energy next turn!) or needing fans/SP — STRONGLY prefer overriding to \"race\" (pick the highest-grade matching `program_id`, G1 first then G2/G3). Racing has 0% training fail risk! Avoid entering a voluntary race if it would cause 3 consecutive normal races (fatigue risk).
 
@@ -2790,8 +2797,8 @@ pub struct PaceCheckpoint {
 }
 
 /// Evaluate career stat pace at T24 (End of Junior), T37 (Start of First Summer),
-/// T48 (End of Classic), and T72 (End of Senior), giving compensating credit when
-/// Power/Guts or other stats are ahead of benchmark.
+/// T48 (End of Classic), T61 (Start of Second Summer: 1200/800/800+/x/800), and T72 (End of Senior),
+/// giving compensating credit when other stats are ahead of benchmark.
 pub fn evaluate_run_pace(
     turn: i64,
     stats: [(i64, i64); 5],
@@ -2800,33 +2807,53 @@ pub fn evaluate_run_pace(
     if turn < 24 {
         return None;
     }
-    let (cp_turn, label, tgt_spd, tgt_sta, tgt_wit, base_pg) = if turn < 37 {
-        (24, "End of Junior (T24)", 380, 280, 280, 520)
-    } else if turn < 48 {
-        (37, "Start of Summer 1 (T37)", 600, 400, 400, 700)
-    } else if turn < 72 {
-        (48, "End of Classic (T48)", 900, 600, 600, 1050)
-    } else {
-        let s = (blueprint.target_stats[0] * 92) / 100;
-        let st = (blueprint.target_stats[1] * 92) / 100;
-        let w = (blueprint.target_stats[4] * 92) / 100;
-        let pg = ((blueprint.target_stats[2] + blueprint.target_stats[3]) * 90) / 100;
-        (72, "End of Senior (T72)", s, st, w, pg)
-    };
-
     let cur_spd = stats[0].0;
     let cur_sta = stats[1].0;
     let cur_pow = stats[2].0;
     let cur_gut = stats[3].0;
     let cur_wit = stats[4].0;
 
+    // Optional explicit Power anchor (used at T61 Summer 2: 1200/800/800+/x/800 and T72)
+    let (cp_turn, label, tgt_spd, tgt_sta, tgt_pow_opt, tgt_wit, base_other) = if turn < 37 {
+        (24, "End of Junior (T24)", 380, 280, None, 280, 520)
+    } else if turn < 48 {
+        (37, "Start of Summer 1 (T37)", 600, 400, None, 400, 700)
+    } else if turn < 61 {
+        (48, "End of Classic (T48)", 900, 600, None, 600, 1050)
+    } else if turn < 72 {
+        (61, "Start of Summer 2 (T61)", 1200, 800, Some(800), 800, 550)
+    } else {
+        let s = (blueprint.target_stats[0] * 92) / 100;
+        let st = (blueprint.target_stats[1] * 92) / 100;
+        let p = (blueprint.target_stats[2] * 90) / 100;
+        let w = (blueprint.target_stats[4] * 92) / 100;
+        let g = (blueprint.target_stats[3] * 85) / 100;
+        (72, "End of Senior (T72)", s, st, Some(p), w, g)
+    };
+
     let d_spd = cur_spd - tgt_spd;
     let d_sta = cur_sta - tgt_sta;
     let d_wit = cur_wit - tgt_wit;
-    let d_pg = (cur_pow + cur_gut) - base_pg;
 
-    let raw_deficit = (-d_spd).max(0) + (-d_sta).max(0) + (-d_wit).max(0);
-    let surplus = d_spd.max(0) + d_sta.max(0) + d_wit.max(0) + d_pg.max(0);
+    let (raw_deficit, surplus, other_delta, detail_core) = if let Some(tgt_pow) = tgt_pow_opt {
+        let d_pow = cur_pow - tgt_pow;
+        let d_gut = cur_gut - base_other;
+        let def = (-d_spd).max(0) + (-d_sta).max(0) + (-d_pow).max(0) + (-d_wit).max(0);
+        let sur = d_spd.max(0) + d_sta.max(0) + d_pow.max(0) + d_wit.max(0) + d_gut.max(0);
+        let core = format!(
+            "Spd {cur_spd}/{tgt_spd} · Sta {cur_sta}/{tgt_sta} · Pow {cur_pow}/{tgt_pow} · Wit {cur_wit}/{tgt_wit}"
+        );
+        (def, sur, d_gut, core)
+    } else {
+        let d_pg = (cur_pow + cur_gut) - base_other;
+        let def = (-d_spd).max(0) + (-d_sta).max(0) + (-d_wit).max(0);
+        let sur = d_spd.max(0) + d_sta.max(0) + d_wit.max(0) + d_pg.max(0);
+        let core = format!(
+            "Spd {cur_spd}/{tgt_spd} · Sta {cur_sta}/{tgt_sta} · Wit {cur_wit}/{tgt_wit}"
+        );
+        (def, sur, d_pg, core)
+    };
+
     // 65% compensating credit from ahead stats so strong Power/Guts/other stats can make up a gap
     let effective_gap = raw_deficit - (surplus * 65 / 100);
 
@@ -2842,14 +2869,13 @@ pub fn evaluate_run_pace(
 
     let comp_note = if surplus > 0 && raw_deficit > 0 {
         format!(" | Comp +{surplus} other")
-    } else if d_pg != 0 {
-        format!(" | Pow+Gut {d_pg:+}")
+    } else if other_delta != 0 {
+        let lbl = if tgt_pow_opt.is_some() { "Gut" } else { "Pow+Gut" };
+        format!(" | {lbl} {other_delta:+}")
     } else {
         String::new()
     };
-    let detail = format!(
-        "Spd {cur_spd}/{tgt_spd} · Sta {cur_sta}/{tgt_sta} · Wit {cur_wit}/{tgt_wit}{comp_note}"
-    );
+    let detail = format!("{detail_core}{comp_note}");
 
     Some(PaceCheckpoint {
         checkpoint_turn: cp_turn,
@@ -3322,5 +3348,25 @@ mod tests {
         .unwrap();
         assert_eq!(ok48.checkpoint_turn, 48);
         assert_eq!(ok48.verdict, "ahead");
+
+        // T61 Start of Summer 2: 1200/800/800+/x/800 target check
+        let ok61 = evaluate_run_pace(
+            61,
+            [(1210, 1500), (810, 1400), (840, 1500), (560, 1300), (805, 1300)],
+            &bp,
+        )
+        .unwrap();
+        assert_eq!(ok61.checkpoint_turn, 61);
+        assert_eq!(ok61.verdict, "ahead");
+        assert!(ok61.detail.contains("Pow 840/800"));
+
+        let bad61 = evaluate_run_pace(
+            61,
+            [(980, 1500), (650, 1400), (640, 1500), (500, 1300), (620, 1300)],
+            &bp,
+        )
+        .unwrap();
+        assert_eq!(bad61.checkpoint_turn, 61);
+        assert_eq!(bad61.verdict, "restart");
     }
 }

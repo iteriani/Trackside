@@ -173,7 +173,7 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
     if toggle_row(
         ui,
         "##sw_ap_pace",
-        "Auto-pause Autoplay if Restart Recommended (T24/T37/T48)",
+        "Auto-pause Autoplay if Restart Recommended (T24/T37/T48/T61)",
         cfg.pause_on_restart_pace,
         w,
     ) {

@@ -1341,8 +1341,8 @@ impl EngineState {
             }
         }
 
-        // Log Run Pace Checkpoint once at each milestone (T24, T37, T48, T72) & optionally auto-pause on Restart
-        if matches!(cur_turn, 24 | 37 | 48 | 72) && self.last_logged_pace_cp < cur_turn {
+        // Log Run Pace Checkpoint once at each milestone (T24, T37, T48, T61, T72) & optionally auto-pause on Restart
+        if matches!(cur_turn, 24 | 37 | 48 | 61 | 72) && self.last_logged_pace_cp < cur_turn {
             let cp_opt = ui_lock()
                 .lock()
                 .ok()
