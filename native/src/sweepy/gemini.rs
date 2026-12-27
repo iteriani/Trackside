@@ -1023,6 +1023,128 @@ fn aptitude_letter(val: i64) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct AvailableRace {
+    pub program_id: i64,
+    pub name: String,
+    pub grade: String,
+    pub distance: i64,
+    pub ground: String,
+    pub ground_apt: i64,
+    pub dist_apt: i64,
+}
+
+fn grade_rank(g: &str) -> u8 {
+    match g {
+        "G1" => 0,
+        "G2" => 1,
+        "G3" => 2,
+        "OP" => 3,
+        _ => 4,
+    }
+}
+
+pub fn consecutive_races_before(state: &J, turn: i64) -> usize {
+    if turn <= 1 {
+        return 0;
+    }
+    let Some(arr) = state.get("race_history").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    let mut ran_turns: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for row in arr {
+        let t = j_i64(row.get("turn"));
+        if t > 0 {
+            ran_turns.insert(t);
+        }
+    }
+    let mut count = 0usize;
+    let mut cur = turn - 1;
+    while cur >= 1 && ran_turns.contains(&cur) {
+        count += 1;
+        cur -= 1;
+    }
+    count
+}
+
+/// Find graded voluntary races available on `turn` that fit the trainee's live surface & distance
+/// aptitudes (Turf/Dirt >= B and Distance >= B), sorted G1 > G2 > G3 > OP then best aptitude.
+pub fn available_voluntary_races(state: &J, turn: i64) -> Vec<AvailableRace> {
+    if turn < 13 || turn > 72 || is_summer_turn(turn) {
+        return Vec::new();
+    }
+    if let Some(race_row) = find_command_row(state, 401) {
+        if let Some(en) = race_row.get("is_enable").and_then(|v| v.as_i64()) {
+            if en == 0 {
+                return Vec::new();
+            }
+        }
+    }
+    let cat = catalog();
+    let Some(pids) = cat.valid_turn_programs.get(&turn) else {
+        return Vec::new();
+    };
+    let chara = state.get("chara_info");
+    let turf_apt = j_i64(chara.and_then(|c| c.get("proper_ground_turf")));
+    let dirt_apt = j_i64(chara.and_then(|c| c.get("proper_ground_dirt")));
+    let short_apt = j_i64(chara.and_then(|c| c.get("proper_distance_short")));
+    let mile_apt = j_i64(chara.and_then(|c| c.get("proper_distance_mile")));
+    let med_apt = j_i64(chara.and_then(|c| c.get("proper_distance_middle")));
+    let long_apt = j_i64(chara.and_then(|c| c.get("proper_distance_long")));
+    let has_apt_data = turf_apt > 0 || dirt_apt > 0;
+
+    let mut graded = Vec::new();
+    let mut open_races = Vec::new();
+    for &pid in pids {
+        let Some(info) = cat.races.get(&pid) else { continue };
+        let gr = grade_rank(&info.grade);
+        if gr > 3 {
+            continue;
+        }
+        let ground_apt = if info.ground.eq_ignore_ascii_case("Dirt") {
+            dirt_apt
+        } else {
+            turf_apt
+        };
+        let dist_apt = if info.distance <= 1400 {
+            short_apt
+        } else if info.distance <= 1800 {
+            mile_apt
+        } else if info.distance <= 2400 {
+            med_apt
+        } else {
+            long_apt
+        };
+        if has_apt_data && (ground_apt < 6 || dist_apt < 6) {
+            continue;
+        }
+        let item = AvailableRace {
+            program_id: pid,
+            name: info.name.clone(),
+            grade: info.grade.clone(),
+            distance: info.distance,
+            ground: info.ground.clone(),
+            ground_apt,
+            dist_apt,
+        };
+        if gr <= 2 {
+            graded.push(item);
+        } else {
+            open_races.push(item);
+        }
+    }
+
+    let mut out = if !graded.is_empty() { graded } else { open_races };
+    out.sort_by(|a, b| {
+        grade_rank(&a.grade)
+            .cmp(&grade_rank(&b.grade))
+            .then_with(|| (b.ground_apt + b.dist_apt).cmp(&(a.ground_apt + a.dist_apt)))
+            .then_with(|| a.program_id.cmp(&b.program_id))
+    });
+    out.truncate(5);
+    out
+}
+
 fn is_summer_turn(turn: i64) -> bool {
     matches!(turn, 37..=40 | 61..=64)
 }
@@ -1206,6 +1328,30 @@ fn build_override_event(
         subline: format!("[{tag}] {reason} | Sweepy: {}", orig.headline),
         highlight_choice_slot: Some(slot),
         action: AdviceAction::EventChoice { slot, choice_count },
+        ..Default::default()
+    }
+}
+
+fn build_override_race(
+    orig: &AdviceSnap,
+    race: &AvailableRace,
+    burn_clocks: bool,
+    tag: &str,
+    reason: &str,
+) -> AdviceSnap {
+    let meta = format!("{} · {}m · {}", race.grade, race.distance, race.ground);
+    AdviceSnap {
+        category: "race".into(),
+        headline: format!("ENTER RACE: {} [COACH]", race.name),
+        subline: format!("[{tag}] {reason} | {meta} | Sweepy: {}", orig.headline),
+        action: AdviceAction::Race {
+            phase: "entry".into(),
+            program_id: race.program_id,
+            race_name: race.name.clone(),
+            running_style: 0,
+            mandatory: false,
+            clock_limit: if burn_clocks { 1 } else { 18 },
+        },
         ..Default::default()
     }
 }
@@ -1561,6 +1707,12 @@ pub fn should_invoke_llm(
                 .max()
                 .unwrap_or(0);
             let picked_val = picked.total_stat + picked.sp;
+            if picked_val <= 24
+                && consecutive_races_before(state, turn) < 2
+                && !available_voluntary_races(state, turn).is_empty()
+            {
+                return (true, "weak-training-vs-race");
+            }
             if facility_idx == 4 && vital >= 85 && (best_val - picked_val) >= 10 {
                 return (true, "high-energy-wit-check");
             }
@@ -1604,11 +1756,13 @@ CORE DECISION PHILOSOPHY:
      - Enter Summer healthy (>=75 energy unless ready Red burst refills +50). Prefer Ancestors Pal Outing or Wit over Rest when available.
      - On <=12% fail strong rainbows, take them; avoid >22% fail unless insane jackpot.
   5. EVENTS: Pick the option that best fits the Blueprint (energy when low, SP on Senior New Year, target skills, avoid dead fragment colors when pyramid is 8/8 or active).
+  6. DEAD TRAINING vs. VOLUNTARY RACE: If all trainings are weak/empty (e.g. an empty Wit click with <=22 total stats, 0 partners, or >5% fail risk on a weak click) AND `available_races` has a matching graded race (G1 > G2 > G3) — ESPECIALLY when holding a full 8/8 Red Burst before T48/T72 (Red refills +50 Energy next turn!) or needing fans/SP — STRONGLY prefer overriding to \"race\" (pick the highest-grade matching `program_id`, G1 first then G2/G3). Racing has 0% training fail risk! Avoid entering a voluntary race if it would cause 3 consecutive normal races (fatigue risk).
 
 LEGALITY RULES:
 - Return ONLY a single JSON object matching the schema.
 - \"decision\" MUST be one of the values listed in `legal_decisions`!
 - Set \"choice_slot\" (1..N) ONLY when \"decision\" == \"event_choice\", otherwise 0.
+- Set \"program_id\" from `available_races` ONLY when \"decision\" == \"race\" (or 0 to auto-pick the top-ranked race).
 - Keep \"reason\" concise (<= 85 characters).";
 
 pub fn build_turn_context_json(
@@ -1638,6 +1792,12 @@ pub fn build_turn_context_json(
 
     let is_event = matches!(orig.action, AdviceAction::EventChoice { .. });
     let is_mand_race = matches!(orig.action, AdviceAction::Race { mandatory: true, .. });
+    let consec_races = consecutive_races_before(state, turn);
+    let avail_races = if !is_event && !is_mand_race {
+        available_voluntary_races(state, turn)
+    } else {
+        Vec::new()
+    };
     let mut legal: Vec<String> = vec!["follow_sweepy".into()];
 
     if is_event {
@@ -1672,6 +1832,9 @@ pub fn build_turn_context_json(
                 .unwrap_or(false);
             if inf_enabled {
                 legal.push("infirmary".into());
+            }
+            if !avail_races.is_empty() && consec_races < 2 {
+                legal.push("race".into());
             }
         }
         if pyr.map(|p| p.ready_burst.is_some() && p.active_goddess.is_none()).unwrap_or(false) {
@@ -1847,8 +2010,26 @@ pub fn build_turn_context_json(
         });
     }
 
+    let avail_races_json: Vec<J> = avail_races
+        .iter()
+        .map(|r| {
+            json!({
+                "program_id": r.program_id,
+                "name": r.name,
+                "grade": r.grade,
+                "distance": r.distance,
+                "ground": r.ground,
+                "aptitude": format!("{}/{}", aptitude_letter(r.ground_apt), aptitude_letter(r.dist_apt)),
+            })
+        })
+        .collect();
+
     if !is_event {
         ctx["facilities"] = J::Array(fac_json);
+        if !avail_races_json.is_empty() {
+            ctx["available_races"] = J::Array(avail_races_json);
+            ctx["turn_state"]["consecutive_races"] = json!(consec_races);
+        }
     } else if let Some(ev) = state
         .get("unchecked_event_array")
         .and_then(|v| v.as_array())
@@ -1900,6 +2081,7 @@ pub fn build_turn_context_json(
 pub struct CoachJsonReply {
     pub decision: String,
     pub choice_slot: i32,
+    pub program_id: i64,
     pub reason: String,
 }
 
@@ -1933,6 +2115,10 @@ pub fn parse_coach_json_text(raw: &str) -> Option<CoachJsonReply> {
         .get("choice_slot")
         .and_then(|v| v.as_i64())
         .unwrap_or(0) as i32;
+    let program_id = obj
+        .get("program_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     let reason: String = obj
         .get("reason")
         .and_then(|v| v.as_str())
@@ -1945,6 +2131,7 @@ pub fn parse_coach_json_text(raw: &str) -> Option<CoachJsonReply> {
     Some(CoachJsonReply {
         decision,
         choice_slot,
+        program_id,
         reason,
     })
 }
@@ -1956,6 +2143,7 @@ pub fn apply_validated_reply(
     state: &J,
     turn: i64,
     pyr: Option<&GmPyramid>,
+    burn_clocks: bool,
     source_tag: &str,
 ) -> (AdviceSnap, bool, String) {
     let reason = if reply.reason.is_empty() {
@@ -2003,6 +2191,14 @@ pub fn apply_validated_reply(
         "wisdom" => {
             let ready = pyr.and_then(|p| p.ready_burst.as_deref()).unwrap_or("Goddess");
             Some(build_override_wisdom(&orig, ready, source_tag, &reason))
+        }
+        "race" => {
+            let avail = available_voluntary_races(state, turn);
+            let picked = avail
+                .iter()
+                .find(|r| reply.program_id > 0 && r.program_id == reply.program_id)
+                .or_else(|| avail.first());
+            picked.map(|r| build_override_race(&orig, r, burn_clocks, source_tag, &reason))
         }
         "event_choice" => {
             if let AdviceAction::EventChoice { slot, choice_count } = orig.action {
@@ -2075,6 +2271,7 @@ fn call_gemini_rest(
                     "enum": legal,
                 },
                 "choice_slot": { "type": "INTEGER" },
+                "program_id": { "type": "INTEGER" },
                 "reason": { "type": "STRING" }
             },
             "required": ["decision", "reason"]
@@ -2143,11 +2340,11 @@ fn call_agy_cli(
         "{COACH_SYSTEM_PROMPT}\n\
 CRITICAL CONSTRAINTS:\n\
 - Do NOT call any tools, do NOT read or edit files, do NOT run commands.\n\
-- Reply ONLY with a raw JSON object: {{\"decision\": \"...\", \"choice_slot\": 0, \"reason\": \"...\"}}\n\n\
+- Reply ONLY with a raw JSON object: {{\"decision\": \"...\", \"choice_slot\": 0, \"program_id\": 0, \"reason\": \"...\"}}\n\n\
 TURN STATE:\n{turn_str}"
     );
     let followup_prompt = format!(
-        "Next turn in this career (no tools; reply ONLY with raw JSON {{\"decision\", \"choice_slot\", \"reason\"}}):\n{turn_str}"
+        "Next turn in this career (no tools; reply ONLY with raw JSON {{\"decision\", \"choice_slot\", \"program_id\", \"reason\"}}):\n{turn_str}"
     );
 
     let mut guard = agy_lock().lock().map_err(|_| "agy lock poisoned".to_string())?;
@@ -2327,8 +2524,16 @@ pub fn maybe_review_decision(
                     };
                 }
             }
-            let (final_adv, did_override, log_note) =
-                apply_validated_reply(orig, &reply, &legal, state, turn, pyr.as_ref(), src_tag);
+            let (final_adv, did_override, log_note) = apply_validated_reply(
+                orig,
+                &reply,
+                &legal,
+                state,
+                turn,
+                pyr.as_ref(),
+                cfg.burn_clocks,
+                src_tag,
+            );
             bump_runtime_counter(did_override);
             let st_txt = if did_override {
                 format!("T{turn} {src_tag} override ({lat_ms}ms)")
@@ -2564,7 +2769,7 @@ mod tests {
 
         // Valid override applies cleanly
         let (out, changed, _) =
-            apply_validated_reply(sw.clone(), &rep, &legal, &st, 42, pyr.as_ref(), "Gemini");
+            apply_validated_reply(sw.clone(), &rep, &legal, &st, 42, pyr.as_ref(), false, "Gemini");
         assert!(changed);
         assert!(matches!(out.action, AdviceAction::Training { facility_idx: 1, .. }));
         assert!(out.headline.contains("[COACH]"));
@@ -2573,10 +2778,11 @@ mod tests {
         let illegal_rep = CoachJsonReply {
             decision: "wisdom".into(),
             choice_slot: 0,
+            program_id: 0,
             reason: "Hallucinated wisdom".into(),
         };
         let (fb, changed2, _) =
-            apply_validated_reply(sw.clone(), &illegal_rep, &legal, &st, 42, pyr.as_ref(), "Gemini");
+            apply_validated_reply(sw.clone(), &illegal_rep, &legal, &st, 42, pyr.as_ref(), false, "Gemini");
         assert!(!changed2);
         assert_eq!(fb.action, sw.action);
     }
@@ -2686,5 +2892,55 @@ mod tests {
         assert_eq!(goals.len(), 10);
         assert!(goals.iter().any(|g| g.turn == 44)); // Kikuka Sho
         assert!(goals.iter().any(|g| g.turn == 72)); // Arima Kinen
+    }
+
+    #[test]
+    fn voluntary_race_override_picks_top_matching_graded_race_over_empty_wit() {
+        // Turn 47 (Classic Early Dec): Satono Diamond (Turf A, Long S, Dirt G) holding ready Red for T48!
+        let mut st47 = sample_gm_state(47, 50, true);
+        st47["chara_info"]["proper_ground_turf"] = json!(7);
+        st47["chara_info"]["proper_ground_dirt"] = json!(1);
+        st47["chara_info"]["proper_distance_middle"] = json!(7);
+        st47["chara_info"]["proper_distance_long"] = json!(8);
+        let pyr47 = parse_gm_pyramid(&st47);
+        let cfg = StrategyCoachConfig::default();
+
+        let empty_wit = AdviceSnap {
+            category: "training".into(),
+            headline: "TRAIN WIT".into(),
+            action: AdviceAction::Training {
+                facility_idx: 4,
+                command_id: 106,
+                is_summer: false,
+            },
+            ..Default::default()
+        };
+        let (ctx, legal) =
+            build_turn_context_json(&empty_wit, &st47, 47, 5, pyr47.as_ref(), &cfg, false);
+        assert!(legal.contains(&"race".to_string()));
+        let races = ctx["available_races"].as_array().expect("available_races");
+        assert!(!races.is_empty());
+        // Champions Cup (Dirt G1) must be excluded; top matching race is G2 Stayers Stakes (pid=91, 3600m Turf)
+        assert_eq!(races[0]["program_id"], json!(91));
+        assert_eq!(races[0]["grade"], json!("G2"));
+
+        // Model returns "race" with program_id=0 -> auto-picks top matching graded race (pid=91)
+        let rep = CoachJsonReply {
+            decision: "race".into(),
+            choice_slot: 0,
+            program_id: 0,
+            reason: "Dead Wit click while holding Red — run G2 Stayers Stakes for SP/fans".into(),
+        };
+        let (out, changed, _) =
+            apply_validated_reply(empty_wit, &rep, &legal, &st47, 47, pyr47.as_ref(), false, "AGY");
+        assert!(changed);
+        assert!(matches!(
+            out.action,
+            AdviceAction::Race {
+                program_id: 91,
+                mandatory: false,
+                ..
+            }
+        ));
     }
 }
