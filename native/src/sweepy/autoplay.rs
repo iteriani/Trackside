@@ -992,8 +992,9 @@ unsafe fn step_outing(is_pal: bool, select_id: i64, is_summer: bool, btns: &[Liv
                 // Tier 1 (Modal 2): exact incomplete individual Goddess match (Darley / Godolphin / Byerley).
                 //   Skip rows marked "Event Complete!" so Dates 4 & 5 (where Sweepy still sends 9040)
                 //   fall through to the unlocked "Progenitors and Guides" group finale row!
-                // Tier 2 (Modal 2): unlocked "Progenitors and Guides" finale row (`grp=true` / "progenitor"),
-                //   checked BEFORE Tier 3 so we don't accidentally click Modal 1's "group event" row behind Modal 2.
+                // Tier 2 (Modal 2): unlocked "Progenitors and Guides" finale row — MUST require `*grp`
+                //   (`get_IsGroupAll == true`) and NOT match Modal 1's "group event ... progenitors"
+                //   row behind Modal 2 (which has `grp=false` and would re-open Modal 2 in a loop!).
                 // Tier 3 (Modal 1): click "group event" row to open Modal 2 — NEVER fall through to Solo trainee!
                 annotated
                     .iter()
@@ -1002,15 +1003,17 @@ unsafe fn step_outing(is_pal: bool, select_id: i64, is_summer: bool, btns: &[Liv
                     })
                     .or_else(|| {
                         annotated.iter().find(|(_, grp, txt)| {
-                            (*grp || txt.contains("progenitor") || txt.contains("guide"))
+                            *grp
                                 && !txt.contains("event complete")
                                 && !txt.contains("complete all events")
+                                && !txt.contains("group event")
                                 && !txt.contains("trainee")
                         })
                     })
                     .or_else(|| {
                         annotated.iter().find(|(_, _, txt)| {
                             (txt.contains("group event")
+                                || txt.contains("progenitor")
                                 || txt.contains("goddess")
                                 || txt.contains("three"))
                                 && !txt.contains("event complete")
