@@ -266,6 +266,7 @@ pub struct StrategyCoachConfig {
     pub enabled: bool,
     pub backend: String,   // "gemini" | "agy" | "rules"
     pub gate_mode: String, // "smart" | "always"
+    pub llm_start_turn: i64, // Default: 41 (fast Sweepy RL through First Summer T1..40, Goal LLM from T41+)
     pub api_key: String,   // Optional override; blank => GEMINI_API_KEY / GOOGLE_API_KEY env var
     pub model: String,
     pub tier1_rules: bool,
@@ -278,6 +279,7 @@ impl Default for StrategyCoachConfig {
             enabled: false,
             backend: "gemini".into(),
             gate_mode: "smart".into(),
+            llm_start_turn: 41,
             api_key: String::new(),
             model: DEFAULT_GEMINI_MODEL.into(),
             tier1_rules: true,
@@ -299,6 +301,7 @@ pub fn normalize_coach_config(cfg: &mut StrategyCoachConfig) {
     } else {
         "smart".into()
     };
+    cfg.llm_start_turn = cfg.llm_start_turn.clamp(1, 78);
     cfg.api_key = cfg.api_key.trim().to_string();
     cfg.model = cfg.model.trim().to_string();
     if cfg.model.is_empty() {
@@ -1386,6 +1389,9 @@ pub fn should_invoke_llm(
     if cfg.backend == "rules" {
         return (false, "rules-only");
     }
+    if turn > 0 && turn < cfg.llm_start_turn {
+        return (false, "fast-early-phase");
+    }
     if hold_red_hint {
         return (true, "hold-red-check");
     }
@@ -2164,11 +2170,12 @@ pub fn maybe_review_decision(
             }
         }
         if !llm_paused {
-            set_runtime_status(
-                "ready",
-                format!("T{turn} Sweepy OK ({gate_reason})"),
-                None,
-            );
+            let msg = if gate_reason == "fast-early-phase" {
+                format!("T{turn} Fast RL (Coach T{}+)", coach.llm_start_turn)
+            } else {
+                format!("T{turn} Sweepy OK ({gate_reason})")
+            };
+            set_runtime_status("ready", msg, None);
         }
         return CoachResult {
             advice: orig,
@@ -2504,10 +2511,11 @@ mod tests {
         let mut cfg = StrategyCoachConfig::default();
         cfg.enabled = true;
         cfg.gate_mode = "smart".into();
+        assert_eq!(cfg.llm_start_turn, 41);
 
-        // Speed is 1380/1500 (headroom 120 <= 150) while Stamina is 720 vs 1200 target (deficit 480 >= 250)
-        let st = sample_gm_state(30, 80, false);
-        let pyr = parse_gm_pyramid(&st);
+        // Before First Summer ends (T30 < T41): fast Sweepy RL phase skips LLM!
+        let st30 = sample_gm_state(30, 80, false);
+        let pyr30 = parse_gm_pyramid(&st30);
         let sw = AdviceSnap {
             category: "training".into(),
             headline: "TRAIN SPEED".into(),
@@ -2518,7 +2526,15 @@ mod tests {
             },
             ..Default::default()
         };
-        let (fire, reason) = should_invoke_llm(&sw, &st, 30, 5, pyr.as_ref(), &cfg, false);
+        let (fire_early, reason_early) =
+            should_invoke_llm(&sw, &st30, 30, 5, pyr30.as_ref(), &cfg, false);
+        assert!(!fire_early);
+        assert_eq!(reason_early, "fast-early-phase");
+
+        // Post-First-Summer (T42 >= T41): Speed is 1380/1500 (headroom 120 <= 150) while Stamina is 720 vs 1200 target
+        let st = sample_gm_state(42, 80, false);
+        let pyr = parse_gm_pyramid(&st);
+        let (fire, reason) = should_invoke_llm(&sw, &st, 42, 5, pyr.as_ref(), &cfg, false);
         assert!(fire);
         assert_eq!(reason, "blueprint-stat-steering");
 

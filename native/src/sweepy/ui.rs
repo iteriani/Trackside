@@ -335,6 +335,32 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                     update_config(|c| c.strategy_coach.gate_mode = nxt_g.into(), false, false);
                     reask_now();
                 }
+
+                let start_idx = match sc.llm_start_turn {
+                    1 => 2,
+                    25 => 1,
+                    _ => 0,
+                };
+                let start_lbl = if sc.llm_start_turn <= 1 {
+                    "Goal Model active from T1 (Full Run):".to_string()
+                } else {
+                    format!("Fast Sweepy RL T1-T{}, Goal Model starts:", sc.llm_start_turn - 1)
+                };
+                ui.text_colored(DIM, &start_lbl);
+                if let Some(pick) = chip_choice(
+                    ui,
+                    "##sw_coach_start_t",
+                    &["T41 (Post-Sum1)", "T25 (Classic)", "T1 (Full Run)"],
+                    start_idx,
+                ) {
+                    let nxt_t = match pick {
+                        1 => 25,
+                        2 => 1,
+                        _ => 41,
+                    };
+                    update_config(|c| c.strategy_coach.llm_start_turn = nxt_t, false, false);
+                    reask_now();
+                }
             }
 
             if toggle_row(
