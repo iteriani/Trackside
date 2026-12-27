@@ -1614,6 +1614,35 @@ fn fallback_hold_red_move(
     build_override_training(orig, best.facility_idx, is_sum, state, "GM Rule", &reason)
 }
 
+fn extract_bad_conditions(state: &J) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let Some(arr) = state
+        .get("chara_info")
+        .and_then(|c| c.get("chara_effect_id_array"))
+        .and_then(|v| v.as_array())
+    else {
+        return out;
+    };
+    for x in arr {
+        let name = match j_i64(Some(x)) {
+            1 => Some("Night Owl"),
+            2 => Some("Slacker"),
+            3 => Some("Skin Outbreak"),
+            4 => Some("Slow Metabolism"),
+            5 => Some("Migraine"),
+            6 => Some("Practice Poor"),
+            12 => Some("Under the Weather"),
+            _ => None,
+        };
+        if let Some(n) = name {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
 fn current_stats_arr(state: &J) -> [i64; 5] {
     let c = state.get("chara_info");
     [
@@ -1697,7 +1726,13 @@ pub fn should_invoke_llm(
         }
     }
 
-    // Pacing gates (keep early career fast without sacrificing Goddess milestones or Summer 1!)
+    // Always wake coach when trainee has an active bad condition (e.g. Practice Poor from Taishin's
+    // "Don't Say It", Night Owl, Migraine, Slacker, Slow Metabolism) so it can pop Blue Goddess or Infirmary!
+    if turn >= 13 && !extract_bad_conditions(state).is_empty() {
+        return (true, "bad-condition-check");
+    }
+
+    // Pacing gates (keep early career fast without sacrificing Goddess milestones, custom holds, or Summer 1!)
     if cfg.pacing_mode == "post_summer1" && turn > 0 && turn < 41 {
         return (false, "fast-early-phase");
     }
@@ -1706,14 +1741,35 @@ pub fn should_invoke_llm(
         if turn <= 24 {
             return (false, "phase1-junior-fast-rl");
         }
-        // Phase 2 (Classic Early + First Summer T25-T40): laser-gated to ~4-6 high-impact turns
+        // Phase 2 (Classic Early + First Summer T25-T40): laser-gated to high-impact Goddess & Summer turns
         let vital = j_i64(state.get("chara_info").and_then(|c| c.get("vital")));
         let empty_shards = BTreeMap::new();
         let shards = pyr.map(|p| &p.command_shards).unwrap_or(&empty_shards);
         let facs = extract_facility_table(state, shards);
 
-        // 2a) Pyramid Slot 1 / Slot 5 (protects 3/5/3+ target Goddess colors before half the bursts pass!)
+        // 2a) Goddess burst ready / Wisdom activation OR Pyramid Slot 1 / Slot 5
+        //     Ensures custom user holds (e.g. hold Blue for Classic Early Oct T43 / Early Apr) &
+        //     target Goddess colors are honored BEFORE Sweepy blindly pops or locks a burst!
         if scen_id == 5 {
+            if matches!(orig.action, AdviceAction::Wisdom)
+                || pyr
+                    .map(|p| p.ready_burst.is_some() && p.active_goddess.is_none())
+                    .unwrap_or(false)
+            {
+                return (true, "phase2-goddess-burst-check");
+            }
+            if matches!(orig.action, AdviceAction::EventChoice { .. }) {
+                let sid = state
+                    .get("unchecked_event_array")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .map(|e| j_i64(e.get("story_id")))
+                    .unwrap_or(0);
+                let ev_name = if sid > 0 { catalog().story_name(sid) } else { String::new() };
+                if ev_name.to_ascii_lowercase().contains("change of pace") {
+                    return (true, "phase2-goddess-event");
+                }
+            }
             if let Some(p) = pyr {
                 let next_slot = p.bottom_count + 1;
                 if p.ready_burst.is_none() && (next_slot == 1 || next_slot == 5) {
@@ -1796,13 +1852,19 @@ pub fn should_invoke_llm(
             if (43..=48).contains(&turn) || (65..=78).contains(&turn) {
                 return (true, "red-anchor-window");
             }
-            if p.ready_burst.is_some() || p.active_goddess.as_deref() == Some("Blue") {
+            if p.ready_burst.is_some()
+                || p.active_goddess.as_deref() == Some("Blue")
+                || matches!(orig.action, AdviceAction::Wisdom)
+            {
                 return (true, "goddess-burst-leverage");
             }
             let next_slot = p.bottom_count + 1;
             let (_, lagging) = goddess_milestone_info(turn, p.levels);
             let blueprint_gap = (0..3).any(|i| p.levels[i] < cfg.blueprint.target_goddess_levels[i]);
-            if (next_slot == 1 || next_slot == 5) && (!lagging.is_empty() || blueprint_gap) {
+            let has_custom_prompt = !cfg.blueprint.goal_prompt.trim().is_empty();
+            if (next_slot == 1 || next_slot == 5)
+                && (!lagging.is_empty() || blueprint_gap || has_custom_prompt)
+            {
                 return (true, "pyramid-anchor-slot");
             }
         }
@@ -1897,9 +1959,14 @@ You are a goal-conditioned expert strategy coach for Umamusume: Pretty Derby (Gr
 You receive the exact decrypted live turn state, the player's Career Ace Blueprint (target stats, distance, target Goddess levels, Red anchor rules, custom notes), and Sweepy RL's baseline pick.
 
 CORE DECISION PHILOSOPHY:
-- Follow `blueprint.user_goal_prompt` as your primary strategic objective, and factor in `upcoming_career_goals` (mandatory goal races consume that turn and grant 2 random-color fragments — plan Red shard locks and energy around back-to-back mandatory races!).
+- Follow `blueprint.user_goal_prompt` as your primary strategic objective, and factor in `upcoming_career_goals` (mandatory goal races consume that turn and grant 2 random-color fragments — plan Goddess locks and energy around back-to-back mandatory races!).
 - Treat Sweepy RL's pick as a strong raw-EV prior. Choose \"follow_sweepy\" on close coinflips or when Sweepy already serves the Career Blueprint well.
 - OVERRIDE Sweepy ONLY when a concrete strategic gain exists:
+  0. CUSTOM USER DIRECTIVES — HIGHEST PRIORITY (OVERRIDES DEFAULT RULES 2-3):
+     - ALWAYS obey explicit trainee-specific timing rules, secret events, or goal race directives in `blueprint.user_goal_prompt`! For example, if the user asks to save/hold a specific Goddess color (e.g. BLUE for an upcoming mood-down / Practice Poor event, or RED for a specific goal/secret race in a named month/turn), treat that turn as a MANDATORY custom anchor!
+     - Calendar-to-Turn reference (Early=odd, Late=even): Classic Jan=T25/26, Feb=T27/28, Mar=T29/30, Apr=T31/32, May=T33/34, Jun=T35/36, Jul=T37/38, Aug=T39/40, Sep=T41/42, Oct=T43/44, Nov=T45/46, Dec=T47/48; Senior Jan=T49/50, Feb=T51/52, Mar=T53/54, Apr=T55/56, May=T57/58, Jun=T59/60, Jul=T61/62, Aug=T63/64, Sep=T65/66, Oct=T67/68, Nov=T69/70, Dec=T71/72.
+     - Starting ~5-8 turns BEFORE a user-requested Goddess event or race: actively steer Slot 1 & Slot 5 (and `A Change of Pace` event choices) toward the requested color. Once that requested Goddess is ready (8/8), HOLD it (override `ACTIVATE GODDESS WISDOM` to a safe training/rest/outing/race!) until the requested turn arrives, then POP it!
+     - BAD CONDITIONS (`turn_state.bad_conditions` non-empty, e.g. `Practice Poor`, `Night Owl`, `Migraine`, `Slacker`, `Slow Metabolism`): Blue Goddess Wisdom cures ALL bad conditions AND boosts Mood + training! Pop ready Blue immediately if a bad condition is active; otherwise consider \"infirmary\" (or Pal Outing for mood) before risking failed trainings.
   1. CAREER BLUEPRINT STAT STEERING: Steer away from stats already near cap/target toward lagging target stats (e.g. Stamina 1200 for Long S, Speed 1500, Power 1200+, Wit 1200, Guts 800-1000+), especially from Classic Year onward. Check `most_lagging_stat`: when a stat like Wit (often a 1-Wit deck relying on highrolls) is far behind target, prioritize catching strong rainbows / multi-partner highrolls on that stat — NEVER force weak empty clicks on it just to chase the deficit! PROTECT SPEED: On Long S builds, Stamina rainbows naturally feed Guts (800-1000+), so NEVER skip a strong Speed rainbow (>=40 stats, <=12% fail) for a smaller Guts click while Speed is still below 1450!
   2. GRAND MASTERS RED ANCHORS (when prefer_red_anchors=true):
      - Aim to enter Classic Late Dec (T48 -> WBC), Senior Late Dec (T72 -> Super WBC), and Finale (T78) with a ready RED burst (+35% Race Bonus, +50 Energy, Lv6 facilities).
@@ -2142,6 +2209,7 @@ pub fn build_turn_context_json(
             "upcoming_career_goals": upcoming_goals,
             "energy": format!("{vital}/{max_vital}"),
             "mood": mood,
+            "bad_conditions": extract_bad_conditions(state),
             "sp": sp,
             "fans": fans,
             "aptitudes": aptitudes,
@@ -2902,8 +2970,15 @@ pub fn format_board_audit_line(state: &J, turn: i64, scen_id: i64) -> Option<Str
         format!(" | Races:{}", top.join(", "))
     };
 
+    let bad_conds = extract_bad_conditions(state);
+    let cond_part = if bad_conds.is_empty() {
+        String::new()
+    } else {
+        format!(" Cond:{}", bad_conds.join(","))
+    };
+
     Some(format!(
-        "[sweepy-board] T{turn} HP:{vital}/{max_vital} M:{mood} SP:{sp} | Stats:{}/{}/{}/{}/{}{gm_part} | {}{race_part}",
+        "[sweepy-board] T{turn} HP:{vital}/{max_vital} M:{mood}{cond_part} SP:{sp} | Stats:{}/{}/{}/{}/{}{gm_part} | {}{race_part}",
         cur[0],
         cur[1],
         cur[2],
@@ -3548,5 +3623,41 @@ mod tests {
         // T28 OP-only turn (Sumire Stakes) must NOT expose OP races in available_voluntary_races!
         let st28 = sample_gm_state(28, 70, false);
         assert!(available_voluntary_races(&st28, 28).is_empty());
+
+        // Bad condition detection (Practice Poor = 6, Night Owl = 1; Fast Learner = 7 ignored)
+        let st_poor = json!({
+            "chara_info": {
+                "turn": 43,
+                "vital": 60,
+                "max_vital": 100,
+                "chara_effect_id_array": [6, 7, 102]
+            }
+        });
+        assert_eq!(extract_bad_conditions(&st_poor), vec!["Practice Poor"]);
+        let mut cfg_p2 = StrategyCoachConfig::default();
+        cfg_p2.backend = "agy".into();
+        cfg_p2.pacing_mode = "three_phase".into();
+        let train_pick = AdviceSnap {
+            action: AdviceAction::Training {
+                facility_idx: 0,
+                command_id: 101,
+                is_summer: false,
+            },
+            ..Default::default()
+        };
+        let (wake_cond, why_cond) =
+            should_invoke_llm(&train_pick, &st_poor, 32, 5, None, &cfg_p2, false);
+        assert!(wake_cond && why_cond == "bad-condition-check");
+
+        // Phase 2 (T25-T40) MUST wake coach when Sweepy wants to pop Wisdom so custom Goddess holds are respected!
+        let wisdom_pick = AdviceSnap {
+            action: AdviceAction::Wisdom,
+            ..Default::default()
+        };
+        let st38 = sample_gm_state(38, 70, true);
+        let pyr38 = parse_gm_pyramid(&st38);
+        let (wake_w, why_w) =
+            should_invoke_llm(&wisdom_pick, &st38, 38, 5, pyr38.as_ref(), &cfg_p2, false);
+        assert!(wake_w && why_w == "phase2-goddess-burst-check");
     }
 }

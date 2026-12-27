@@ -488,6 +488,11 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                 st.gem_notes_initialized = true;
             }
             ui.text_colored(GOLD, "Career Goal Prompt (stats, goddesses, strategy):");
+            let prompt_dirty = st.gem_notes_buf.trim() != bp.goal_prompt.trim();
+            if prompt_dirty {
+                ui.same_line();
+                ui.text_colored(WARN, "* Unsaved — click Apply!");
+            }
             ui.input_text_multiline(
                 "##sw_bp_prompt",
                 &mut st.gem_notes_buf,
