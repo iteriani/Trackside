@@ -245,6 +245,25 @@ fn http_request(
     }
 }
 
+/// Plain (non-gzip) HTTPS JSON POST helper reused by the Gemini Strategy Coach.
+pub(crate) fn post_json_plain(
+    url: &str,
+    extra_headers: &str,
+    body: &J,
+    timeout_ms: i32,
+) -> Result<(u16, Vec<u8>), BrainError> {
+    let raw = serde_json::to_vec(body).map_err(|e| BrainError::msg(format!("json encode: {e}")))?;
+    let mut headers = String::from("Content-Type: application/json\r\nAccept: application/json\r\n");
+    if !extra_headers.is_empty() {
+        headers.push_str(extra_headers);
+        if !headers.ends_with("\r\n") {
+            headers.push_str("\r\n");
+        }
+    }
+    let resp = http_request("POST", url, &headers, Some(&raw), timeout_ms)?;
+    Ok((resp.status, resp.body))
+}
+
 fn gzip_compress(raw: &[u8]) -> Result<Vec<u8>, BrainError> {
     let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3 + 64), Compression::default());
     enc.write_all(raw).map_err(|e| BrainError::msg(format!("gzip encode: {e}")))?;

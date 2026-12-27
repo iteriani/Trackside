@@ -10,6 +10,7 @@
 pub mod autoplay;
 pub mod catalog;
 pub mod client;
+pub mod gemini;
 pub mod stripper;
 pub mod ui;
 
@@ -112,6 +113,7 @@ pub struct SweepyConfig {
     pub mode: String, // "scoremaxxer" | "parent_farmer"
     pub force_schedule_in_scoremaxxer: bool,
     pub parent_config: ParentConfig,
+    pub strategy_coach: gemini::StrategyCoachConfig,
     pub autoplay_dry_run: bool,
     pub autoplay_delay_ms: u64,
 }
@@ -139,6 +141,7 @@ impl Default for SweepyConfig {
             mode: "scoremaxxer".into(),
             force_schedule_in_scoremaxxer: false,
             parent_config: ParentConfig::default(),
+            strategy_coach: gemini::StrategyCoachConfig::default(),
             autoplay_dry_run: false,
             autoplay_delay_ms: 650,
         }
@@ -294,6 +297,7 @@ fn load_config() -> SweepyConfig {
         "scoremaxxer".into()
     };
     cfg.parent_config = normalize_parent_config(&cfg.parent_config);
+    gemini::normalize_coach_config(&mut cfg.strategy_coach);
     cfg.autoplay_delay_ms = cfg.autoplay_delay_ms.clamp(250, 3000);
     cfg
 }
@@ -537,6 +541,7 @@ pub fn update_config<F: FnOnce(&mut SweepyConfig)>(f: F, reset_session: bool, re
     if let Ok(mut c) = config_lock().lock() {
         f(&mut c);
         c.parent_config = normalize_parent_config(&c.parent_config);
+        gemini::normalize_coach_config(&mut c.strategy_coach);
         c.autoplay_delay_ms = c.autoplay_delay_ms.clamp(250, 3000);
         c.api_key = c.api_key.trim().to_string();
         c.api_url = c.api_url.trim().trim_end_matches('/').to_string();
@@ -691,7 +696,7 @@ fn scenario_label(id: i64) -> &'static str {
     }
 }
 
-fn goddess_label(id: i64) -> &'static str {
+pub(crate) fn goddess_label(id: i64) -> &'static str {
     match id {
         9040 => "Darley Arabian (Red)",
         9041 => "Godolphin Barb (Blue)",
@@ -722,7 +727,7 @@ fn cmd_facility_idx(cmd_id: i64) -> Option<usize> {
     }
 }
 
-fn j_i64(v: Option<&J>) -> i64 {
+pub(crate) fn j_i64(v: Option<&J>) -> i64 {
     v.and_then(|x| {
         x.as_i64()
             .or_else(|| x.as_u64().map(|u| u as i64))
@@ -731,7 +736,7 @@ fn j_i64(v: Option<&J>) -> i64 {
     .unwrap_or(0)
 }
 
-fn event_choices(ev: &J) -> Vec<&J> {
+pub(crate) fn event_choices(ev: &J) -> Vec<&J> {
     if let Some(arr) = ev
         .get("event_contents_info")
         .and_then(|c| c.get("choice_array"))
@@ -891,12 +896,14 @@ impl EngineState {
         self.last_advised_race = None;
         self.last_fingerprint = None;
         self.resume_pending = true;
+        gemini::reset_session();
     }
 
     fn reset_session(&mut self) {
         if let Some(c) = &self.active_cancel {
             c.store(true, Ordering::Relaxed);
         }
+        gemini::reset_session();
         self.resume_pending = true;
         self.last_fingerprint = None;
         self.pending_drained_stories.clear();
@@ -2054,6 +2061,21 @@ fn run_decide_worker(
         turn,
         &cfg_now,
     );
+    let coach_res = gemini::maybe_review_decision(
+        adv,
+        &state_snapshot,
+        turn,
+        scen_id,
+        &cfg_now,
+        &cancel,
+    );
+    if is_stale() {
+        return;
+    }
+    let adv = coach_res.advice;
+    if let Some(coach_note) = coach_res.note {
+        push_log(format!("T{turn}: {coach_note}"));
+    }
     if let AdviceAction::Race {
         program_id: pid,
         mandatory,
@@ -2164,7 +2186,7 @@ pub(crate) fn apply_scoremaxxer_schedule_override(
 
 // ── Human-Readable Decision Formatter ────────────────────────────────────────
 
-fn find_command_row<'a>(state: &'a J, cmd_id: i64) -> Option<&'a J> {
+pub(crate) fn find_command_row<'a>(state: &'a J, cmd_id: i64) -> Option<&'a J> {
     for k in ["home_info", "live_data_set", "venus_data_set"] {
         if let Some(arr) = state.get(k).and_then(|b| b.get("command_info_array")).and_then(|a| a.as_array()) {
             for row in arr {
@@ -2184,7 +2206,7 @@ fn find_command_row<'a>(state: &'a J, cmd_id: i64) -> Option<&'a J> {
     None
 }
 
-fn summarize_training_row(row: Option<&J>) -> String {
+pub(crate) fn summarize_training_row(row: Option<&J>) -> String {
     let Some(row) = row else { return String::new() };
     let mut parts = Vec::new();
     let mut sp = 0i64;

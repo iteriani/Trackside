@@ -12,6 +12,7 @@ use crate::overlay::{
 };
 use crate::sweepy::autoplay;
 use crate::sweepy::catalog::catalog;
+use crate::sweepy::gemini;
 use crate::sweepy::{
     check_brain, get_config, get_ui_snapshot, is_hud_open, reask_now, request_free_key,
     reset_session, update_config, PARENT_FILTER_FULL_MASKS, PARENT_FILTER_ROW_WIDTHS,
@@ -21,6 +22,13 @@ use crate::sweepy::{
 struct MenuUiState {
     key_buf: String,
     key_initialized: bool,
+    gem_key_buf: String,
+    gem_key_initialized: bool,
+    gem_model_buf: String,
+    gem_model_initialized: bool,
+    gem_notes_buf: String,
+    gem_notes_initialized: bool,
+    show_blueprint: bool,
     skill_search: String,
     event_search: String,
     event_tab: usize, // 0=Deck, 1=Locked, 2=All
@@ -235,6 +243,316 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
         st.key_buf.clear();
         st.key_initialized = false;
         request_free_key();
+    }
+
+    // ── Strategy Coach (Hybrid RL Baseline + Goal-Conditioned Decision Model) ──
+    {
+        let sc = &cfg.strategy_coach;
+        ui.dummy([0.0, 8.0]);
+        ui.separator();
+        ui.dummy([0.0, 4.0]);
+        {
+            let _f = opt_semibold(ui, false);
+            ui.text_colored(BLUE, "Strategy Coach (Hybrid RL + Goal-Conditioned Model)");
+        }
+        ui.same_line();
+        help_icon(
+            ui,
+            "Uses Sweepy RL as the fast baseline prior and overrides on high-leverage turns to hit your Career Ace Blueprint (target stats, 3/5/3+ Goddess levels, and Red end-of-year anchors). Falls back safely to Sweepy on any API error.",
+        );
+
+        let rt = gemini::get_runtime_status();
+        let rt_col = match rt.state.as_str() {
+            "ready" => GOOD,
+            "working" => WARN,
+            "exhausted" | "error" => BAD,
+            _ => DIM,
+        };
+        let rt_summary = if sc.enabled {
+            format!("{} (overrides: {}, agrees: {})", rt.detail, rt.overrides, rt.agrees)
+        } else {
+            "Disabled (Sweepy RL only)".into()
+        };
+        status_dot(ui, rt_col, &rt_summary);
+
+        if toggle_row(
+            ui,
+            "##sw_coach_en",
+            "Enable Strategy Coach (RL prior + goal override)",
+            sc.enabled,
+            w,
+        ) {
+            let nxt = !sc.enabled;
+            gemini::clear_llm_pause();
+            update_config(|c| c.strategy_coach.enabled = nxt, false, false);
+            reask_now();
+        }
+
+        if sc.enabled {
+            let b_idx = match sc.backend.as_str() {
+                "agy" => 1,
+                "rules" => 2,
+                _ => 0,
+            };
+            if let Some(pick) = chip_choice(
+                ui,
+                "##sw_coach_backend",
+                &["Gemini API", "AGY CLI", "Rules Only"],
+                b_idx,
+            ) {
+                let (nxt_b, def_m) = match pick {
+                    1 => ("agy", gemini::DEFAULT_AGY_MODEL),
+                    2 => ("rules", sc.model.as_str()),
+                    _ => ("gemini", gemini::DEFAULT_GEMINI_MODEL),
+                };
+                let def_m = def_m.to_string();
+                st.gem_model_buf = def_m.clone();
+                st.gem_model_initialized = true;
+                gemini::clear_llm_pause();
+                gemini::reset_session();
+                update_config(
+                    |c| {
+                        c.strategy_coach.backend = nxt_b.into();
+                        if nxt_b != "rules" {
+                            c.strategy_coach.model = def_m;
+                        }
+                    },
+                    false,
+                    false,
+                );
+                reask_now();
+            }
+
+            if sc.backend != "rules" {
+                let g_idx = if sc.gate_mode == "always" { 1 } else { 0 };
+                if let Some(pick) = chip_choice(
+                    ui,
+                    "##sw_coach_gate",
+                    &["Smart Gate (High-Leverage)", "Every Home Turn"],
+                    g_idx,
+                ) {
+                    let nxt_g = if pick == 1 { "always" } else { "smart" };
+                    update_config(|c| c.strategy_coach.gate_mode = nxt_g.into(), false, false);
+                    reask_now();
+                }
+            }
+
+            if toggle_row(
+                ui,
+                "##sw_coach_t1",
+                "Tier-1 GM Guardrails (Red T48/T72/T78, NY SP, Extra +5E)",
+                sc.tier1_rules,
+                w,
+            ) {
+                let nxt = !sc.tier1_rules;
+                update_config(|c| c.strategy_coach.tier1_rules = nxt, false, false);
+                reask_now();
+            }
+
+            if sc.backend != "rules" {
+                if !st.gem_model_initialized {
+                    st.gem_model_buf = sc.model.clone();
+                    st.gem_model_initialized = true;
+                }
+                let presets: &[&str] = if sc.backend == "agy" {
+                    &["gemini-4-hydrogen-low", "gemini-4-carbon-low"]
+                } else {
+                    &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"]
+                };
+                ui.text_colored(DIM, "Model:");
+                for (mi, &mp) in presets.iter().enumerate() {
+                    if mi > 0 {
+                        ui.same_line();
+                    }
+                    let active = sc.model == mp;
+                    let lbl = if active { format!("* {mp}##swcm_{mi}") } else { format!("{mp}##swcm_{mi}") };
+                    if ui.small_button(&lbl) {
+                        st.gem_model_buf = mp.to_string();
+                        gemini::clear_llm_pause();
+                        gemini::reset_session();
+                        let m_str = mp.to_string();
+                        update_config(|c| c.strategy_coach.model = m_str, false, false);
+                    }
+                }
+                let mw = (w - 88.0).max(140.0);
+                ui.set_next_item_width(mw);
+                ui.input_text("##sw_gem_model", &mut st.gem_model_buf)
+                    .hint("Custom model name")
+                    .build();
+                ui.same_line();
+                if btn(ui, "##sw_save_gm", "Set") {
+                    let m = st.gem_model_buf.trim().to_string();
+                    gemini::clear_llm_pause();
+                    gemini::reset_session();
+                    update_config(|c| c.strategy_coach.model = m, false, false);
+                }
+
+                if sc.backend == "gemini" {
+                    if !st.gem_key_initialized {
+                        st.gem_key_buf = sc.api_key.clone();
+                        st.gem_key_initialized = true;
+                    }
+                    let env_ok = gemini::has_env_gemini_key();
+                    let key_lbl = if !sc.api_key.is_empty() {
+                        "Gemini API Key (using custom saved key):"
+                    } else if env_ok {
+                        "Gemini API Key (using GEMINI_API_KEY env var):"
+                    } else {
+                        "Gemini API Key (set GEMINI_API_KEY env or paste below):"
+                    };
+                    ui.text_colored(if env_ok || !sc.api_key.is_empty() { GOOD } else { WARN }, key_lbl);
+                    ui.set_next_item_width((w - 138.0).max(120.0));
+                    ui.input_text("##sw_gem_key", &mut st.gem_key_buf)
+                        .password(true)
+                        .hint("Blank = use GEMINI_API_KEY env")
+                        .build();
+                    ui.same_line();
+                    if btn(ui, "##sw_save_gkey", "Save") {
+                        let k = st.gem_key_buf.trim().to_string();
+                        gemini::clear_llm_pause();
+                        update_config(|c| c.strategy_coach.api_key = k, false, false);
+                    }
+                    ui.same_line();
+                    if btn(ui, "##sw_retry_g", "Retry") {
+                        gemini::clear_llm_pause();
+                        reask_now();
+                    }
+                } else {
+                    let agy_ok = gemini::find_agy_binary().is_some();
+                    ui.text_colored(
+                        if agy_ok { GOOD } else { BAD },
+                        if agy_ok {
+                            "AGY CLI detected (persistent local stream-json session)"
+                        } else {
+                            "AGY CLI not found in PATH or %LOCALAPPDATA%\\agy\\bin"
+                        },
+                    );
+                }
+            }
+
+            // Prompt-first Career Goal Box + Quick Presets + Optional Sliders
+            ui.dummy([0.0, 4.0]);
+            let bp = &sc.blueprint;
+            if !st.gem_notes_initialized {
+                st.gem_notes_buf = if !bp.goal_prompt.is_empty() {
+                    bp.goal_prompt.clone()
+                } else {
+                    bp.custom_notes.clone()
+                };
+                st.gem_notes_initialized = true;
+            }
+            ui.text_colored(GOLD, "Career Goal Prompt (stats, goddesses, strategy):");
+            ui.input_text_multiline(
+                "##sw_bp_prompt",
+                &mut st.gem_notes_buf,
+                [(w - 12.0).max(200.0), 58.0 * dpi(ui)],
+            )
+            .build();
+            if btn_primary(ui, "##sw_apply_prompt", "Apply Goal Prompt") {
+                let raw = st.gem_notes_buf.clone();
+                update_config(
+                    |c| gemini::apply_goal_prompt(&mut c.strategy_coach.blueprint, &raw),
+                    false,
+                    false,
+                );
+                reask_now();
+            }
+            ui.same_line();
+            let bp_lbl = gemini::BLUEPRINT_PRESETS
+                .iter()
+                .find(|p| p.slug == bp.preset_slug)
+                .map(|p| p.label)
+                .unwrap_or("Quick Presets...");
+            ui.set_next_item_width((w - 155.0).max(120.0));
+            if let Some(_tok) = ui.begin_combo("##sw_bp_preset", bp_lbl) {
+                for p in gemini::BLUEPRINT_PRESETS {
+                    let sel = p.slug == bp.preset_slug;
+                    if ui.selectable_config(p.label).selected(sel).build() {
+                        let next_bp = gemini::blueprint_preset(p.slug);
+                        st.gem_notes_buf = next_bp.goal_prompt.clone();
+                        st.gem_notes_initialized = true;
+                        update_config(|c| c.strategy_coach.blueprint = next_bp, false, false);
+                        reask_now();
+                    }
+                }
+            }
+
+            let auto_goals = cat.career_goals_for_card(snap.telemetry.card_id);
+            let goals_tag = if !auto_goals.is_empty() {
+                format!(" · Auto career goals: {}", auto_goals.len())
+            } else {
+                String::new()
+            };
+            text_wrapped_colored(
+                ui,
+                DIM,
+                &format!(
+                    "Parsed -> {}/{}/{}/{}/{} · Goddesses {}/{}/{} · {}{goals_tag}",
+                    bp.target_stats[0],
+                    bp.target_stats[1],
+                    bp.target_stats[2],
+                    bp.target_stats[3],
+                    bp.target_stats[4],
+                    bp.target_goddess_levels[0],
+                    bp.target_goddess_levels[1],
+                    bp.target_goddess_levels[2],
+                    bp.target_distance,
+                ),
+            );
+            if btn(
+                ui,
+                "##sw_tog_bp",
+                if st.show_blueprint { "Hide Advanced Sliders" } else { "Advanced Sliders" },
+            ) {
+                st.show_blueprint = !st.show_blueprint;
+            }
+
+            if st.show_blueprint {
+                ui.dummy([0.0, 4.0]);
+                let stat_names = ["Target SPD", "Target STA", "Target POW", "Target GUT", "Target WIT"];
+                for i in 0..5 {
+                    let mut val = bp.target_stats[i] as i32;
+                    ui.set_next_item_width((w - 110.0).max(140.0));
+                    if ui.slider_config(&format!("{}##sw_bp_st_{i}", stat_names[i]), 400, 1600).build(&mut val) {
+                        let rounded = ((val + 25) / 50 * 50) as i64;
+                        update_config(
+                            |c| {
+                                c.strategy_coach.blueprint.target_stats[i] = rounded;
+                                c.strategy_coach.blueprint.preset_slug = "custom".into();
+                            },
+                            false,
+                            false,
+                        );
+                    }
+                }
+                let g_names = ["Goddess Red", "Goddess Blue", "Goddess Yellow"];
+                for i in 0..3 {
+                    let mut val = bp.target_goddess_levels[i] as i32;
+                    ui.set_next_item_width((w - 130.0).max(120.0));
+                    if ui.slider_config(&format!("{}##sw_bp_g_{i}", g_names[i]), 1, 5).build(&mut val) {
+                        let v64 = val as i64;
+                        update_config(
+                            |c| {
+                                c.strategy_coach.blueprint.target_goddess_levels[i] = v64;
+                                c.strategy_coach.blueprint.preset_slug = "custom".into();
+                            },
+                            false,
+                            false,
+                        );
+                    }
+                }
+                if toggle_row(
+                    ui,
+                    "##sw_bp_red_anch",
+                    "Prefer Red End-of-Year Anchors (T48 / T72 / T78)",
+                    bp.prefer_red_anchors,
+                    w,
+                ) {
+                    let nxt = !bp.prefer_red_anchors;
+                    update_config(|c| c.strategy_coach.blueprint.prefer_red_anchors = nxt, false, false);
+                }
+            }
+        }
     }
 
     // Race Schedule Preset selector (shown in Parent Farmer mode OR when Force Schedule is on in Scoremaxxer)
@@ -691,6 +1009,32 @@ pub(crate) fn draw_hud_window(ui: &Ui) {
                     );
                 }
 
+                if cfg.strategy_coach.enabled {
+                    let bp = &cfg.strategy_coach.blueprint;
+                    let rt = gemini::get_runtime_status();
+                    let c_col = match rt.state.as_str() {
+                        "exhausted" | "error" => BAD,
+                        "working" => WARN,
+                        _ => BLUE,
+                    };
+                    ui.text_colored(
+                        c_col,
+                        &format!(
+                            "Coach [{}]: {}/{}/{}/{}/{} · G {}/{}/{} · {}",
+                            cfg.strategy_coach.backend.to_uppercase(),
+                            bp.target_stats[0],
+                            bp.target_stats[1],
+                            bp.target_stats[2],
+                            bp.target_stats[3],
+                            bp.target_stats[4],
+                            bp.target_goddess_levels[0],
+                            bp.target_goddess_levels[1],
+                            bp.target_goddess_levels[2],
+                            rt.detail,
+                        ),
+                    );
+                }
+
                 // Compact 5-facility gains strip
                 ui.dummy([0.0, 3.0]);
                 let labels = ["SPD", "STA", "POW", "GUT", "WIT"];
@@ -788,6 +1132,27 @@ pub(crate) fn draw_hud_window(ui: &Ui) {
                 if ui.small_button(&sc_lbl) {
                     let nxt = !cfg.force_schedule_in_scoremaxxer;
                     update_config(|c| c.force_schedule_in_scoremaxxer = nxt, false, false);
+                    reask_now();
+                }
+            }
+            ui.same_line();
+            {
+                let coach_on = cfg.strategy_coach.enabled;
+                let c_lbl = if coach_on {
+                    format!("Coach:{}##sw_q_coach", cfg.strategy_coach.backend.to_uppercase())
+                } else {
+                    "Coach:OFF##sw_q_coach".into()
+                };
+                let c_col = if coach_on {
+                    [0.24, 0.22, 0.52, 1.0]
+                } else {
+                    [0.20, 0.22, 0.26, 1.0]
+                };
+                let _c = ui.push_style_color(StyleColor::Button, c_col);
+                if ui.small_button(&c_lbl) {
+                    let nxt = !coach_on;
+                    gemini::clear_llm_pause();
+                    update_config(|c| c.strategy_coach.enabled = nxt, false, false);
                     reask_now();
                 }
             }

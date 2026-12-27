@@ -14,6 +14,16 @@ const SKILL_CATALOG_JSON: &str = include_str!("../../../data/sweepy_skill_catalo
 const CHARA_NAMES_JSON: &str = include_str!("../../../data/sweepy_chara_names.json");
 const RACES_JSON: &str = include_str!("../../../data/sweepy_races.json");
 const SQUARES_JSON: &str = include_str!("../../../data/sweepy_squares.json");
+const CAREER_GOALS_JSON: &str = include_str!("../../../data/sweepy_career_goals.json");
+
+#[derive(Debug, Clone)]
+pub struct CareerGoalEntry {
+    pub turn: i64,
+    pub kind: i64,    // 1=mandatory race, 2=grade placement count, 3=fans
+    pub cond_id: i64, // program_id (kind=1) or grade (kind=2)
+    pub req1: i64,    // placement target (kind=1/2) or fan count (kind=3)
+    pub req2: i64,    // race count (kind=2)
+}
 
 #[derive(Debug, Clone)]
 pub struct RaceInfo {
@@ -100,6 +110,7 @@ pub struct SweepyCatalog {
     pub parent_events: HashMap<String, ParentEventMeta>,
     pub parent_overrides: HashMap<String, ParentEventMeta>,
     pub override_sids: HashSet<String>,
+    pub career_goals: HashMap<i64, Vec<CareerGoalEntry>>,
 }
 
 fn parse_event_meta(v: &J) -> Option<ParentEventMeta> {
@@ -334,6 +345,38 @@ pub fn catalog() -> &'static SweepyCatalog {
             }
         }
 
+        let mut career_goals: HashMap<i64, Vec<CareerGoalEntry>> = HashMap::new();
+        if let Ok(J::Object(cg_map)) = serde_json::from_str::<J>(CAREER_GOALS_JSON) {
+            for (k, v) in cg_map {
+                let Ok(cid) = k.parse::<i64>() else { continue };
+                let Some(arr) = v.as_array() else { continue };
+                let mut list = Vec::new();
+                for row in arr {
+                    let Some(r) = row.as_array() else { continue };
+                    if r.len() < 5 {
+                        continue;
+                    }
+                    let turn = r[0].as_i64().unwrap_or(0);
+                    let kind = r[1].as_i64().unwrap_or(0);
+                    let cond_id = r[2].as_i64().unwrap_or(0);
+                    let req1 = r[3].as_i64().unwrap_or(0);
+                    let req2 = r[4].as_i64().unwrap_or(0);
+                    if turn > 0 && kind > 0 {
+                        list.push(CareerGoalEntry {
+                            turn,
+                            kind,
+                            cond_id,
+                            req1,
+                            req2,
+                        });
+                    }
+                }
+                if !list.is_empty() {
+                    career_goals.insert(cid, list);
+                }
+            }
+        }
+
         SweepyCatalog {
             chara_names,
             races,
@@ -349,6 +392,7 @@ pub fn catalog() -> &'static SweepyCatalog {
             parent_events,
             parent_overrides,
             override_sids,
+            career_goals,
         }
     })
 }
@@ -402,6 +446,65 @@ impl SweepyCatalog {
             }
         }
         format!("Event #{story_id}")
+    }
+
+    pub fn career_goals_for_card(&self, card_id: i64) -> &[CareerGoalEntry] {
+        if card_id <= 0 {
+            return &[];
+        }
+        let chara_id = if card_id >= 10000 { card_id / 100 } else { card_id };
+        if let Some(v) = self.career_goals.get(&chara_id) {
+            return v.as_slice();
+        }
+        if let Some(v) = self.career_goals.get(&card_id) {
+            return v.as_slice();
+        }
+        &[]
+    }
+
+    pub fn describe_career_goal(&self, g: &CareerGoalEntry) -> String {
+        match g.kind {
+            1 => {
+                let info = self.race_info(g.cond_id);
+                let mut meta = Vec::new();
+                if !info.grade.is_empty() {
+                    meta.push(info.grade);
+                }
+                if info.distance > 0 {
+                    meta.push(format!("{}m", info.distance));
+                }
+                if !info.ground.is_empty() {
+                    meta.push(info.ground);
+                }
+                let req = match g.req1 {
+                    0 => "Run".to_string(),
+                    1 => "1st".to_string(),
+                    n => format!("Top {n}"),
+                };
+                if meta.is_empty() {
+                    format!("{} ({req})", info.name)
+                } else {
+                    format!("{} ({}, {req})", info.name, meta.join(" "))
+                }
+            }
+            2 => {
+                let grade = match g.cond_id {
+                    100 => "G1",
+                    200 => "G2+",
+                    300 => "G3+",
+                    400 => "OP+",
+                    _ => "graded",
+                };
+                let place = if g.req1 <= 1 {
+                    "Win".to_string()
+                } else {
+                    format!("Top {}", g.req1)
+                };
+                format!("{place} in {} {grade} race(s)", g.req2.max(1))
+            }
+            3 => format!("Reach {} fans", g.req1),
+            _ => format!("Career goal #{}", g.cond_id),
+        }
     }
 
     pub fn lookup_event_for_story(&self, story_id: i64, support_ids: &[i64]) -> Option<&ParentEventMeta> {

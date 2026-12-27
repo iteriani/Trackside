@@ -1,0 +1,2570 @@
+//! Hybrid Goal-Conditioned Strategy Coach (Sweepy RL Baseline + Gemini / AGY Decision Override).
+//!
+//! Layers a goal-conditioned strategic decision model on top of Sweepy's fast RL baseline:
+//!   - Tier 1 (0ms deterministic GM guardrails): Senior New Year SP, Extra Training +5 Energy,
+//!     Pop ready Red Burst before T48/T72/T78, Hard Hold Red when <=4 turns before an anchor.
+//!   - Tier 2 (Decision Model — Gemini REST API or persistent local `agy` CLI):
+//!     Receives the lossless decrypted turn state, Grand Masters pyramid & per-facility shard
+//!     colors, exact stat deficits vs. the user's Career Ace Blueprint (e.g. CM24 Long S Ace:
+//!     1500/1200/1200/900/1200 + 3/5/3+ Goddess levels), and Sweepy RL's baseline pick.
+//!     Returns a strict JSON enum (`follow_sweepy` or a validated legal override + short reason).
+//!
+//! Safety guarantees:
+//!   - Defaults OFF until explicitly enabled.
+//!   - Every override is strictly validated against legal actions on the current turn.
+//!   - Any timeout, HTTP error, quota exhaustion (402/429), or invalid JSON falls back cleanly
+//!     to Sweepy RL so Autoplay never stalls.
+//!   - Raw API keys are NEVER logged or printed.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as J};
+
+use crate::sweepy::catalog::catalog;
+use crate::sweepy::client;
+use crate::sweepy::{
+    event_choices, find_command_row, goddess_label, j_i64, summarize_training_row, AdviceAction,
+    AdviceSnap, SweepyConfig,
+};
+
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+pub const DEFAULT_AGY_MODEL: &str = "gemini-4-hydrogen-low";
+
+const ANCESTORS_SUPPORT_CARD_ID: i64 = 30137;
+const ANCESTORS_PASSION_EFFECT_ID: i64 = 102;
+const RED_ANCHOR_TURNS: [i64; 3] = [48, 72, 78];
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const GEMINI_TIMEOUT_MS: i32 = 15_000;
+const AGY_TIMEOUT_SECS: u64 = 25;
+const AGY_MAX_TURNS: usize = 24;
+
+// ── Persisted Config (`StrategyCoachConfig` inside `trackside-sweepy.json`) ──
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CareerBlueprint {
+    pub preset_slug: String,
+    pub name: String,
+    pub goal_prompt: String,             // Natural-language goal prompt (auto-parsed + sent verbatim)
+    pub target_stats: [i64; 5],          // [Spd, Sta, Pow, Gut, Wit]
+    pub target_distance: String,         // e.g. "Long S", "Medium S", "Mile S"
+    pub target_goddess_levels: [i64; 3], // [Red, Blue, Yellow] e.g. [3, 5, 3]
+    pub prefer_red_anchors: bool,        // Pop/Hold Red for T48 (WBC), T72 (SWBC), T78 (GM Final)
+    pub custom_notes: String,
+}
+
+impl Default for CareerBlueprint {
+    fn default() -> Self {
+        blueprint_preset("cm24_long_s")
+    }
+}
+
+pub struct BlueprintPresetMeta {
+    pub slug: &'static str,
+    pub label: &'static str,
+}
+
+pub const BLUEPRINT_PRESETS: &[BlueprintPresetMeta] = &[
+    BlueprintPresetMeta {
+        slug: "cm24_long_s",
+        label: "CM24 Long S Ace (1500/1200/1200/900/1200 · 3/5/3+)",
+    },
+    BlueprintPresetMeta {
+        slug: "cm_med_ace",
+        label: "CM Medium S Ace (1500/950/1250/950/1200 · 4/4/3)",
+    },
+    BlueprintPresetMeta {
+        slug: "cm_mile_ace",
+        label: "CM Sprint/Mile S Ace (1500/650/1300/1100/1200 · 3/5/3)",
+    },
+    BlueprintPresetMeta {
+        slug: "score_balanced",
+        label: "GM Balanced Scoremax (1500/1000/1200/1000/1200 · 3/5/3)",
+    },
+];
+
+pub fn blueprint_preset(slug: &str) -> CareerBlueprint {
+    match slug {
+        "cm_med_ace" => CareerBlueprint {
+            preset_slug: "cm_med_ace".into(),
+            name: "CM Medium S Ace (2000-2400m)".into(),
+            goal_prompt: "CM Medium S ace: 1500/950/1250/950/1200, 4/4/3+ goddesses (Wisdom of the Sun), Red bursts on T48/T72/T78.".into(),
+            target_stats: [1500, 950, 1250, 950, 1200],
+            target_distance: "Medium S".into(),
+            target_goddess_levels: [4, 4, 3],
+            prefer_red_anchors: true,
+            custom_notes: "Medium S CM ace: max Speed 1500, Power 1250+, Wit 1200, Stamina 900-1000, Guts 900-1000. Target 4/4/3+ Goddess levels (Wisdom of the Sun) and Red bursts on T48/T72/T78.".into(),
+        },
+        "cm_mile_ace" => CareerBlueprint {
+            preset_slug: "cm_mile_ace".into(),
+            name: "CM Sprint/Mile S Ace (1200-1600m)".into(),
+            goal_prompt: "CM Sprint/Mile S ace: 1500/650/1300/1100/1200, 3/5/3+ goddesses (Blue Lv5 for SP/hints), Red bursts on T48/T72/T78.".into(),
+            target_stats: [1500, 650, 1300, 1100, 1200],
+            target_distance: "Mile S".into(),
+            target_goddess_levels: [3, 5, 3],
+            prefer_red_anchors: true,
+            custom_notes: "Sprint/Mile S CM ace: max Speed 1500, Power 1300, Wit 1200, high Guts 1100+, minimal Stamina (~650). Push Blue Lv5 for SP/hints and Red bursts on T48/T72/T78.".into(),
+        },
+        "score_balanced" => CareerBlueprint {
+            preset_slug: "score_balanced".into(),
+            name: "GM Balanced Scoremax".into(),
+            goal_prompt: "Grand Masters scoremax: 1500/1000/1200/1000/1200, 3/5/3+ goddesses, Red bursts on T48/T72/T78.".into(),
+            target_stats: [1500, 1000, 1200, 1000, 1200],
+            target_distance: "Any".into(),
+            target_goddess_levels: [3, 5, 3],
+            prefer_red_anchors: true,
+            custom_notes: "High-rating Grand Masters run: push stats efficiently toward caps, hit 1/1/1 -> 2/2/2 -> 3/5/3+ Goddess milestones, and time Red bursts for T48/T72/T78.".into(),
+        },
+        _ => CareerBlueprint {
+            preset_slug: "cm24_long_s".into(),
+            name: "CM24 Long S Ace (Satono Diamond)".into(),
+            goal_prompt: "Satono Diamond CM24 Long S ace: 1500/1200/1200/900/1200, 3/5/3+ goddesses (prioritize Blue Lv5 for SP/hints), Red bursts on T48/T72/T78.".into(),
+            target_stats: [1500, 1200, 1200, 900, 1200],
+            target_distance: "Long S".into(),
+            target_goddess_levels: [3, 5, 3],
+            prefer_red_anchors: true,
+            custom_notes: "CM24 Long S Ace (Satono Diamond): prioritize Stamina 1200 + Speed 1500 + Power 1200+ + Wit 1200 + Guts 800-1000+. Aim for 3/5/3+ Goddess levels (Blue Lv5 SP/hints) and Red bursts on T48/T72/T78.".into(),
+        },
+    }
+}
+
+/// Parse a numeric stat token like `1500`, `1500~`, `1200+`, or a range `800-1000+` -> target int.
+fn parse_stat_num_token(raw: &str) -> Option<i64> {
+    let cleaned = raw.trim_matches(|c: char| !c.is_ascii_digit() && c != '-');
+    if cleaned.is_empty() {
+        return None;
+    }
+    let part = cleaned.rsplit('-').next().unwrap_or(cleaned);
+    let val = part.parse::<i64>().ok()?;
+    if (300..=1800).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn parse_goddess_num_token(raw: &str) -> Option<i64> {
+    let cleaned = raw.trim_matches(|c: char| !c.is_ascii_digit());
+    let val = cleaned.parse::<i64>().ok()?;
+    if (0..=6).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Parse a natural-language Career Goal Prompt (e.g. `"Satono Diamond 1500/1200/1200/1000/1200 3/5/3+ Long S"`
+/// or `"1500~ spd, 1200 stam, 1200+ pwr, 800-1000+ guts, 1200 wit"`) into structured blueprint targets
+/// while preserving the full verbatim prompt for the decision model.
+pub fn apply_goal_prompt(bp: &mut CareerBlueprint, raw_prompt: &str) {
+    let prompt = raw_prompt.trim();
+    bp.goal_prompt = prompt.to_string();
+    bp.custom_notes = prompt.to_string();
+    bp.preset_slug = "custom".into();
+    if prompt.is_empty() {
+        return;
+    }
+
+    let words: Vec<&str> = prompt
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']'))
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    // 1) Look for 5-stat slash tuple (e.g. `1500/1200/1200/1000/1200`) and 3-goddess tuple (e.g. `3/5/3+`)
+    let mut found_5tuple = false;
+    for w in &words {
+        if !w.contains('/') {
+            continue;
+        }
+        let parts: Vec<&str> = w.split('/').collect();
+        if parts.len() == 5 {
+            let parsed: Vec<i64> = parts.iter().filter_map(|p| parse_stat_num_token(p)).collect();
+            if parsed.len() == 5 {
+                for i in 0..5 {
+                    bp.target_stats[i] = parsed[i];
+                }
+                found_5tuple = true;
+            }
+        } else if parts.len() == 3 {
+            let parsed: Vec<i64> = parts.iter().filter_map(|p| parse_goddess_num_token(p)).collect();
+            if parsed.len() == 3 {
+                for i in 0..3 {
+                    bp.target_goddess_levels[i] = parsed[i];
+                }
+            }
+        }
+    }
+
+    // 2) Also parse named stat tokens like `1500~ spd`, `1200 stam`, `pwr 1200+`, `800-1000+ guts`, `1200 wit`
+    if !found_5tuple {
+        for (idx, w) in words.iter().enumerate() {
+            let low = w.trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_ascii_lowercase();
+            let stat_idx = match low.as_str() {
+                "spd" | "speed" => Some(0usize),
+                "sta" | "stam" | "stamina" => Some(1),
+                "pow" | "pwr" | "power" => Some(2),
+                "gut" | "guts" => Some(3),
+                "wit" | "wiz" | "wisdom" => Some(4),
+                _ => None,
+            };
+            if let Some(si) = stat_idx {
+                let val = idx
+                    .checked_sub(1)
+                    .and_then(|p| parse_stat_num_token(words[p]))
+                    .or_else(|| words.get(idx + 1).and_then(|n| parse_stat_num_token(n)));
+                if let Some(v) = val {
+                    bp.target_stats[si] = v;
+                }
+            }
+        }
+    }
+
+    // 3) Distance / surface hint
+    let low_all = prompt.to_ascii_lowercase();
+    if low_all.contains("long") {
+        bp.target_distance = "Long S".into();
+    } else if low_all.contains("medium") || low_all.contains("med ") || low_all.ends_with(" med") {
+        bp.target_distance = "Medium S".into();
+    } else if low_all.contains("mile") {
+        bp.target_distance = "Mile S".into();
+    } else if low_all.contains("sprint") || low_all.contains("short") {
+        bp.target_distance = "Sprint S".into();
+    } else if low_all.contains("dirt") {
+        bp.target_distance = "Dirt".into();
+    }
+
+    // 4) Red anchor preference
+    if low_all.contains("no red") || low_all.contains("ignore red") || low_all.contains("skip red") {
+        bp.prefer_red_anchors = false;
+    } else if low_all.contains("red") || low_all.contains("t48") || low_all.contains("t72") || low_all.contains("end of year") {
+        bp.prefer_red_anchors = true;
+    }
+
+    // Short readable name from first 40 chars
+    let short_name: String = prompt.chars().take(42).collect();
+    bp.name = if prompt.chars().count() > 42 {
+        format!("{short_name}...")
+    } else {
+        short_name
+    };
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StrategyCoachConfig {
+    pub enabled: bool,
+    pub backend: String,   // "gemini" | "agy" | "rules"
+    pub gate_mode: String, // "smart" | "always"
+    pub api_key: String,   // Optional override; blank => GEMINI_API_KEY / GOOGLE_API_KEY env var
+    pub model: String,
+    pub tier1_rules: bool,
+    pub blueprint: CareerBlueprint,
+}
+
+impl Default for StrategyCoachConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: "gemini".into(),
+            gate_mode: "smart".into(),
+            api_key: String::new(),
+            model: DEFAULT_GEMINI_MODEL.into(),
+            tier1_rules: true,
+            blueprint: CareerBlueprint::default(),
+        }
+    }
+}
+
+pub fn normalize_coach_config(cfg: &mut StrategyCoachConfig) {
+    let b = cfg.backend.trim().to_ascii_lowercase();
+    cfg.backend = match b.as_str() {
+        "agy" | "antigravity" => "agy".into(),
+        "rules" | "rules_only" => "rules".into(),
+        _ => "gemini".into(),
+    };
+    let g = cfg.gate_mode.trim().to_ascii_lowercase();
+    cfg.gate_mode = if g == "always" || g == "every" {
+        "always".into()
+    } else {
+        "smart".into()
+    };
+    cfg.api_key = cfg.api_key.trim().to_string();
+    cfg.model = cfg.model.trim().to_string();
+    if cfg.model.is_empty() {
+        cfg.model = if cfg.backend == "agy" {
+            DEFAULT_AGY_MODEL.into()
+        } else {
+            DEFAULT_GEMINI_MODEL.into()
+        };
+    }
+    for s in &mut cfg.blueprint.target_stats {
+        *s = (*s).clamp(300, 1800);
+    }
+    for l in &mut cfg.blueprint.target_goddess_levels {
+        *l = (*l).clamp(0, 6);
+    }
+}
+
+// ── Runtime Coach Status & Key Detection ─────────────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct CoachRuntimeStatus {
+    pub state: String,   // "off" | "ready" | "working" | "exhausted" | "error"
+    pub detail: String,
+    pub llm_paused: bool,
+    pub overrides: u32,
+    pub agrees: u32,
+}
+
+impl Default for CoachRuntimeStatus {
+    fn default() -> Self {
+        Self {
+            state: "off".into(),
+            detail: "Disabled".into(),
+            llm_paused: false,
+            overrides: 0,
+            agrees: 0,
+        }
+    }
+}
+
+static RUNTIME_STATUS: OnceLock<Mutex<CoachRuntimeStatus>> = OnceLock::new();
+
+fn status_lock() -> &'static Mutex<CoachRuntimeStatus> {
+    RUNTIME_STATUS.get_or_init(|| Mutex::new(CoachRuntimeStatus::default()))
+}
+
+pub fn get_runtime_status() -> CoachRuntimeStatus {
+    status_lock().lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+fn set_runtime_status(state: &str, detail: impl Into<String>, pause_llm: Option<bool>) {
+    if let Ok(mut st) = status_lock().lock() {
+        st.state = state.to_string();
+        st.detail = detail.into();
+        if let Some(p) = pause_llm {
+            st.llm_paused = p;
+        }
+    }
+}
+
+fn bump_runtime_counter(is_override: bool) {
+    if let Ok(mut st) = status_lock().lock() {
+        if is_override {
+            st.overrides += 1;
+        } else {
+            st.agrees += 1;
+        }
+    }
+}
+
+pub fn clear_llm_pause() {
+    if let Ok(mut st) = status_lock().lock() {
+        st.llm_paused = false;
+        if st.state == "exhausted" || st.state == "error" {
+            st.state = "ready".into();
+            st.detail = "Ready".into();
+        }
+    }
+}
+
+pub fn has_env_gemini_key() -> bool {
+    std::env::var("GEMINI_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("GOOGLE_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .is_some()
+}
+
+fn resolve_gemini_api_key(cfg: &StrategyCoachConfig) -> Option<String> {
+    let k = cfg.api_key.trim();
+    if !k.is_empty() {
+        return Some(k.to_string());
+    }
+    std::env::var("GEMINI_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("GOOGLE_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+pub fn find_agy_binary() -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["agy.exe", "agy"] {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let cand = PathBuf::from(local_app).join("agy").join("bin").join("agy.exe");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        for rel in [r"AppData\Local\agy\bin\agy.exe", r".local\bin\agy.exe"] {
+            let cand = PathBuf::from(&home).join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+// ── Persistent Headless `agy` CLI Session ────────────────────────────────────
+
+struct AgySession {
+    model: String,
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<Option<J>>,
+    turns: usize,
+}
+
+impl AgySession {
+    fn spawn(bin: &PathBuf, model: &str) -> Result<Self, String> {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--model",
+            model,
+            "--disable-slash-commands",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd.spawn().map_err(|e| format!("agy spawn failed: {e}"))?;
+        let stdin = child.stdin.take().ok_or_else(|| "agy stdin unavailable".to_string())?;
+        let stdout = child.stdout.take().ok_or_else(|| "agy stdout unavailable".to_string())?;
+
+        let (tx, rx) = mpsc::channel::<Option<J>>();
+        std::thread::Builder::new()
+            .name("trackside-agy-stdout".into())
+            .spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines() {
+                    let Ok(l) = line else { break };
+                    let trimmed = l.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(ev) = serde_json::from_str::<J>(trimmed) {
+                        if ev.is_object() && tx.send(Some(ev)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = tx.send(None);
+            })
+            .map_err(|e| format!("agy reader thread: {e}"))?;
+
+        Ok(Self {
+            model: model.to_string(),
+            child,
+            stdin,
+            rx,
+            turns: 0,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.turns < AGY_MAX_TURNS && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn ask(&mut self, first_prompt: &str, followup_prompt: &str, cancel: &AtomicBool) -> Result<String, String> {
+        // Drain stale init events
+        while self.rx.try_recv().is_ok() {}
+        let prompt = if self.turns == 0 { first_prompt } else { followup_prompt };
+        let payload = json!({
+            "event": "user",
+            "message": { "content": prompt }
+        });
+        let line = format!("{}\n", payload);
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("agy stdin write: {e}"))?;
+        self.turns += 1;
+
+        let deadline = Instant::now() + Duration::from_secs(AGY_TIMEOUT_SECS);
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!("agy timed out after {AGY_TIMEOUT_SECS}s"));
+            }
+            let wait = (deadline - now).min(Duration::from_millis(200));
+            match self.rx.recv_timeout(wait) {
+                Ok(Some(ev)) => {
+                    let etype = ev.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                    if etype == "result" {
+                        let res = ev.get("result").filter(|v| v.is_object()).unwrap_or(&ev);
+                        let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                        if !status.is_empty() && !status.eq_ignore_ascii_case("SUCCESS") {
+                            let err = res
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(status);
+                            return Err(err.to_string());
+                        }
+                        let txt = res
+                            .get("response")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        return Ok(txt);
+                    } else if etype == "error" {
+                        let err = ev
+                            .get("error")
+                            .or_else(|| ev.get("message"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("agy stream error");
+                        return Err(err.to_string());
+                    }
+                }
+                Ok(None) => return Err("agy stream closed".into()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !matches!(self.child.try_wait(), Ok(None)) {
+                        return Err("agy process exited".into());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("agy reader disconnected".into()),
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static AGY_SESS: OnceLock<Mutex<Option<AgySession>>> = OnceLock::new();
+
+fn agy_lock() -> &'static Mutex<Option<AgySession>> {
+    AGY_SESS.get_or_init(|| Mutex::new(None))
+}
+
+pub fn reset_session() {
+    if let Ok(mut guard) = agy_lock().lock() {
+        if let Some(mut sess) = guard.take() {
+            sess.close();
+        }
+    }
+    if let Ok(mut st) = status_lock().lock() {
+        st.overrides = 0;
+        st.agrees = 0;
+    }
+}
+
+// ── Grand Masters Pyramid & Facility Extraction ──────────────────────────────
+
+#[derive(Debug, Clone, Default)]
+pub struct ShardInfo {
+    pub color: String, // "Red" | "Blue" | "Yellow"
+    pub stat: String,
+    pub double: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GmPyramid {
+    pub levels: [i64; 3], // [Red, Blue, Yellow]
+    pub active_goddess: Option<String>,
+    pub bottom_count: usize,
+    pub bottom_slots: BTreeMap<i64, (String, String)>,
+    pub counts: [usize; 3], // [Red, Blue, Yellow]
+    pub slot1: Option<String>,
+    pub slot5: Option<String>,
+    pub projected_burst: String,
+    pub ready_burst: Option<String>,
+    pub red_locked: bool,
+    pub command_shards: BTreeMap<i64, ShardInfo>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FacilityRow {
+    pub facility: &'static str, // "speed" | "stamina" | "power" | "guts" | "wiz"
+    pub facility_idx: usize,
+    pub command_id: i64,
+    pub enabled: bool,
+    pub gains: [i64; 5], // Spd, Sta, Pow, Gut, Wit
+    pub total_stat: i64,
+    pub sp: i64,
+    pub energy: i64,
+    pub fail_pct: i64,
+    pub partners: usize,
+    pub partner_bonds: Vec<i64>,
+    pub has_ancestors: bool,
+    pub shard: Option<ShardInfo>,
+}
+
+pub fn spirit_id_to_color_stat(sid: i64) -> Option<(&'static str, &'static str)> {
+    fn bonus_stat(n: i64) -> &'static str {
+        match n {
+            1 => "Spd",
+            2 => "Sta",
+            3 => "Pow",
+            4 => "Gut",
+            5 => "Wit",
+            6 => "SP",
+            _ => "?",
+        }
+    }
+    match sid {
+        9040 => Some(("Red", "")),
+        9041 => Some(("Blue", "")),
+        9042 => Some(("Yellow", "")),
+        1..=8 => Some(("Red", bonus_stat(sid))),
+        9..=16 => Some(("Blue", bonus_stat(sid - 8))),
+        17..=24 => Some(("Yellow", bonus_stat(sid - 16))),
+        _ => None,
+    }
+}
+
+fn color_idx(col: &str) -> Option<usize> {
+    match col {
+        "Red" => Some(0),
+        "Blue" => Some(1),
+        "Yellow" => Some(2),
+        _ => None,
+    }
+}
+
+pub fn turn_calendar_label(turn: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if turn <= 0 {
+        return "Unknown".into();
+    }
+    if turn <= 12 {
+        return format!("Junior Pre-Debut (T{turn})");
+    }
+    if turn <= 24 {
+        let m = (6 + (turn - 13) / 2) as usize;
+        let half = if (turn - 13) % 2 == 0 { "Early" } else { "Late" };
+        return format!("Junior {} {half} (T{turn})", MONTHS[m.min(11)]);
+    }
+    if turn <= 48 {
+        let m = ((turn - 25) / 2) as usize;
+        let half = if (turn - 25) % 2 == 0 { "Early" } else { "Late" };
+        return format!("Classic {} {half} (T{turn})", MONTHS[m.min(11)]);
+    }
+    if turn <= 72 {
+        let m = ((turn - 49) / 2) as usize;
+        let half = if (turn - 49) % 2 == 0 { "Early" } else { "Late" };
+        return format!("Senior {} {half} (T{turn})", MONTHS[m.min(11)]);
+    }
+    if turn <= 77 {
+        return format!("GM Finale Prep {}/5 (T{turn})", turn - 72);
+    }
+    format!("GM Final (T{turn})")
+}
+
+pub fn next_red_anchor(turn: i64) -> (i64, i64) {
+    for anchor in RED_ANCHOR_TURNS {
+        if turn <= anchor {
+            return (anchor, anchor - turn);
+        }
+    }
+    (78, 0)
+}
+
+pub fn turns_until_summer(turn: i64) -> Option<i64> {
+    if turn <= 0 {
+        None
+    } else if turn < 37 {
+        Some(37 - turn)
+    } else if turn <= 40 {
+        Some(0)
+    } else if turn < 61 {
+        Some(61 - turn)
+    } else if turn <= 64 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+pub fn goddess_milestone_info(turn: i64, levels: [i64; 3]) -> (String, Vec<&'static str>) {
+    let (target, deadline) = if turn <= 24 {
+        (1, 24)
+    } else if turn <= 48 {
+        (2, 48)
+    } else {
+        (3, 72)
+    };
+    let mut lagging = Vec::new();
+    if levels[1] < target {
+        lagging.push("Blue");
+    }
+    if levels[2] < target {
+        lagging.push("Yellow");
+    }
+    if levels[0] < target {
+        lagging.push("Red");
+    }
+    (format!("{target}/{target}/{target} by T{deadline}"), lagging)
+}
+
+pub fn parse_gm_pyramid(state: &J) -> Option<GmPyramid> {
+    let venus = state.get("venus_data_set")?.as_object()?;
+    let mut pyr = GmPyramid::default();
+
+    if let Some(arr) = venus.get("venus_chara_info_array").and_then(|v| v.as_array()) {
+        for row in arr {
+            let gid = j_i64(row.get("chara_id"));
+            let lvl = j_i64(row.get("venus_level"));
+            match gid {
+                9040 => pyr.levels[0] = lvl,
+                9041 => pyr.levels[1] = lvl,
+                9042 => pyr.levels[2] = lvl,
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(arr) = venus
+        .get("venus_spirit_active_effect_info_array")
+        .and_then(|v| v.as_array())
+    {
+        for eff in arr {
+            let gid = j_i64(eff.get("chara_id"));
+            if let Some((col, _)) = spirit_id_to_color_stat(gid) {
+                pyr.active_goddess = Some(col.to_string());
+                break;
+            }
+        }
+    }
+
+    let mut apex_color: Option<String> = None;
+    if let Some(arr) = venus.get("spirit_info_array").and_then(|v| v.as_array()) {
+        for sp in arr {
+            let snum = j_i64(sp.get("spirit_num"));
+            let sid = j_i64(sp.get("spirit_id"));
+            if let Some((col, stat)) = spirit_id_to_color_stat(sid) {
+                if (1..=8).contains(&snum) {
+                    pyr.bottom_slots
+                        .insert(snum, (col.to_string(), stat.to_string()));
+                } else if snum == 15 {
+                    apex_color = Some(col.to_string());
+                }
+            }
+        }
+    }
+
+    pyr.bottom_count = pyr.bottom_slots.len();
+    for (col, _) in pyr.bottom_slots.values() {
+        if let Some(ci) = color_idx(col) {
+            pyr.counts[ci] += 1;
+        }
+    }
+
+    pyr.slot1 = pyr.bottom_slots.get(&1).map(|(c, _)| c.clone());
+    pyr.slot5 = pyr.bottom_slots.get(&5).map(|(c, _)| c.clone());
+
+    pyr.projected_burst = if let Some(ref ac) = apex_color {
+        ac.clone()
+    } else if let (Some(ref s1), Some(ref s5)) = (&pyr.slot1, &pyr.slot5) {
+        if s1 == s5 {
+            format!("{s1} (locked)")
+        } else {
+            let c1 = color_idx(s1).map(|i| pyr.counts[i]).unwrap_or(0);
+            let c5 = color_idx(s5).map(|i| pyr.counts[i]).unwrap_or(0);
+            if c1 > c5 {
+                format!("{s1} (leading {c1}-{c5} vs {s5})")
+            } else if c5 > c1 {
+                format!("{s5} (leading {c5}-{c1} vs {s1})")
+            } else {
+                format!("50/50 {s1}/{s5} ({c1}-{c5})")
+            }
+        }
+    } else if let Some(ref s1) = pyr.slot1 {
+        format!("{s1} (slot 1 set, slot 5 open)")
+    } else {
+        "Empty (0/8)".into()
+    };
+
+    if pyr.active_goddess.is_none() && (apex_color.is_some() || pyr.bottom_count >= 8) {
+        if let Some(ac) = apex_color {
+            pyr.ready_burst = Some(ac);
+        } else if let (Some(ref s1), Some(ref s5)) = (&pyr.slot1, &pyr.slot5) {
+            if s1 == s5 {
+                pyr.ready_burst = Some(s1.clone());
+            } else {
+                let c1 = color_idx(s1).map(|i| pyr.counts[i]).unwrap_or(0);
+                let c5 = color_idx(s5).map(|i| pyr.counts[i]).unwrap_or(0);
+                if c1 > c5 {
+                    pyr.ready_burst = Some(s1.clone());
+                } else if c5 > c1 {
+                    pyr.ready_burst = Some(s5.clone());
+                }
+            }
+        }
+    }
+
+    // Per-command shard offers on this turn
+    for val in venus.values() {
+        let Some(arr) = val.as_array() else { continue };
+        for row in arr {
+            let Some(obj) = row.as_object() else { continue };
+            let (Some(cid_v), Some(sid_v)) = (obj.get("command_id"), obj.get("spirit_id")) else {
+                continue;
+            };
+            let cid = j_i64(Some(cid_v));
+            let sid = j_i64(Some(sid_v));
+            if let Some((col, stat)) = spirit_id_to_color_stat(sid) {
+                let is_double = j_i64(obj.get("is_boost")) > 0
+                    || j_i64(obj.get("boost_flag")) > 0
+                    || j_i64(obj.get("spirit_num")) >= 2;
+                pyr.command_shards.insert(
+                    cid,
+                    ShardInfo {
+                        color: col.to_string(),
+                        stat: stat.to_string(),
+                        double: is_double,
+                    },
+                );
+            }
+        }
+    }
+
+    let remaining = 8usize.saturating_sub(pyr.bottom_count);
+    let majority_red_locked = match (pyr.slot1.as_deref(), pyr.slot5.as_deref()) {
+        (Some("Red"), Some(other)) if other != "Red" => {
+            let co = color_idx(other).map(|i| pyr.counts[i]).unwrap_or(0);
+            pyr.counts[0] > co + remaining
+        }
+        (Some(other), Some("Red")) if other != "Red" => {
+            let co = color_idx(other).map(|i| pyr.counts[i]).unwrap_or(0);
+            pyr.counts[0] > co + remaining
+        }
+        (Some("Red"), None) => pyr.counts[0] >= 5,
+        _ => false,
+    };
+    pyr.red_locked = (pyr.slot1.as_deref() == Some("Red") && pyr.slot5.as_deref() == Some("Red"))
+        || majority_red_locked
+        || pyr.ready_burst.as_deref() == Some("Red");
+
+    Some(pyr)
+}
+
+fn detect_ancestors_state(state: &J) -> (Option<i64>, bool) {
+    let Some(chara) = state.get("chara_info").and_then(|v| v.as_object()) else {
+        return (None, false);
+    };
+    let mut anc_pos = None;
+    if let Some(arr) = chara.get("support_card_array").and_then(|v| v.as_array()) {
+        for (idx, row) in arr.iter().enumerate() {
+            if j_i64(row.get("support_card_id")) == ANCESTORS_SUPPORT_CARD_ID {
+                let pos = j_i64(row.get("position"));
+                anc_pos = Some(if pos > 0 { pos } else { (idx + 1) as i64 });
+                break;
+            }
+        }
+    }
+    let passion = chara
+        .get("chara_effect_id_array")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().any(|x| j_i64(Some(x)) == ANCESTORS_PASSION_EFFECT_ID))
+        .unwrap_or(false);
+    (anc_pos, passion)
+}
+
+pub fn extract_facility_table(state: &J, shards: &BTreeMap<i64, ShardInfo>) -> Vec<FacilityRow> {
+    let (anc_pos, _) = detect_ancestors_state(state);
+    let mut eval_by_partner: BTreeMap<i64, i64> = BTreeMap::new();
+    if let Some(arr) = state
+        .get("chara_info")
+        .and_then(|c| c.get("evaluation_info_array"))
+        .and_then(|v| v.as_array())
+    {
+        for row in arr {
+            let pid = j_i64(row.get("target_id")).max(j_i64(row.get("training_partner_id")));
+            if pid > 0 {
+                eval_by_partner.insert(pid, j_i64(row.get("evaluation")));
+            }
+        }
+    }
+
+    let cmd_arr = state
+        .get("home_info")
+        .and_then(|h| h.get("command_info_array"))
+        .and_then(|v| v.as_array())
+        .or_else(|| {
+            state
+                .get("venus_data_set")
+                .and_then(|h| h.get("command_info_array"))
+                .and_then(|v| v.as_array())
+        })
+        .or_else(|| {
+            state
+                .get("live_data_set")
+                .and_then(|h| h.get("command_info_array"))
+                .and_then(|v| v.as_array())
+        });
+    let Some(cmd_arr) = cmd_arr else {
+        return Vec::new();
+    };
+
+    let mut rows = Vec::new();
+    for cmd in cmd_arr {
+        let cid = j_i64(cmd.get("command_id"));
+        let (fac_name, fac_idx) = match cid {
+            101 | 601 => ("speed", 0usize),
+            105 | 602 => ("stamina", 1),
+            102 | 603 => ("power", 2),
+            103 | 604 => ("guts", 3),
+            106 | 605 => ("wiz", 4),
+            _ => continue,
+        };
+        let mut gains = [0i64; 5];
+        let mut sp = 0i64;
+        let mut energy = 0i64;
+        if let Some(arr) = cmd.get("params_inc_dec_info_array").and_then(|v| v.as_array()) {
+            for item in arr {
+                let t = j_i64(item.get("target_type"));
+                let v = j_i64(item.get("value"));
+                match t {
+                    1..=5 => gains[(t - 1) as usize] += v,
+                    30 => sp += v,
+                    10 => energy += v,
+                    _ => {}
+                }
+            }
+        }
+        let partners_vec: Vec<i64> = cmd
+            .get("training_partner_array")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().map(|x| j_i64(Some(x))).filter(|&p| p > 0).collect())
+            .unwrap_or_default();
+        let partner_bonds: Vec<i64> = partners_vec
+            .iter()
+            .filter_map(|p| eval_by_partner.get(p).copied())
+            .collect();
+        let has_ancestors = anc_pos.map(|ap| partners_vec.contains(&ap)).unwrap_or(false);
+        let enabled = cmd
+            .get("is_enable")
+            .and_then(|v| v.as_i64())
+            .map(|v| v != 0)
+            .unwrap_or(true);
+
+        rows.push(FacilityRow {
+            facility: fac_name,
+            facility_idx: fac_idx,
+            command_id: cid,
+            enabled,
+            gains,
+            total_stat: gains.iter().sum(),
+            sp,
+            energy,
+            fail_pct: j_i64(cmd.get("failure_rate")),
+            partners: partners_vec.len(),
+            partner_bonds,
+            has_ancestors,
+            shard: shards.get(&cid).cloned(),
+        });
+    }
+    rows
+}
+
+fn aptitude_letter(val: i64) -> &'static str {
+    match val {
+        1 => "G",
+        2 => "F",
+        3 => "E",
+        4 => "D",
+        5 => "C",
+        6 => "B",
+        7 => "A",
+        8 => "S",
+        _ => "?",
+    }
+}
+
+fn is_summer_turn(turn: i64) -> bool {
+    matches!(turn, 37..=40 | 61..=64)
+}
+
+fn training_cmd_id(fac_idx: usize, is_summer: bool) -> i64 {
+    if is_summer {
+        match fac_idx {
+            0 => 601,
+            1 => 602,
+            2 => 603,
+            3 => 604,
+            _ => 605,
+        }
+    } else {
+        match fac_idx {
+            0 => 101,
+            1 => 105,
+            2 => 102,
+            3 => 103,
+            _ => 106,
+        }
+    }
+}
+
+fn facility_title(fac_idx: usize, is_summer: bool) -> &'static str {
+    if is_summer {
+        match fac_idx {
+            0 => "SUMMER SPEED",
+            1 => "SUMMER STAMINA",
+            2 => "SUMMER POWER",
+            3 => "SUMMER GUTS",
+            _ => "SUMMER WIT",
+        }
+    } else {
+        match fac_idx {
+            0 => "TRAIN SPEED",
+            1 => "TRAIN STAMINA",
+            2 => "TRAIN POWER",
+            3 => "TRAIN GUTS",
+            _ => "TRAIN WIT",
+        }
+    }
+}
+
+fn action_to_decision_key(action: &AdviceAction) -> &'static str {
+    match action {
+        AdviceAction::Training { facility_idx: 0, .. } => "train_speed",
+        AdviceAction::Training { facility_idx: 1, .. } => "train_stamina",
+        AdviceAction::Training { facility_idx: 2, .. } => "train_power",
+        AdviceAction::Training { facility_idx: 3, .. } => "train_guts",
+        AdviceAction::Training { facility_idx: 4, .. } => "train_wit",
+        AdviceAction::Rest { .. } => "rest",
+        AdviceAction::Outing { is_pal: true, .. } => "outing_pal",
+        AdviceAction::Outing { is_pal: false, .. } => "outing_solo",
+        AdviceAction::Infirmary => "infirmary",
+        AdviceAction::Wisdom => "wisdom",
+        AdviceAction::EventChoice { .. } => "event_choice",
+        AdviceAction::Race { .. } => "race",
+        _ => "other",
+    }
+}
+
+// ── Tier 1 Deterministic Grand Masters Guardrails ────────────────────────────
+
+struct Tier1Outcome {
+    override_advice: Option<(AdviceSnap, String)>,
+    hold_red_hint: bool,
+}
+
+fn build_override_training(
+    orig: &AdviceSnap,
+    fac_idx: usize,
+    is_summer: bool,
+    state: &J,
+    tag: &str,
+    reason: &str,
+) -> AdviceSnap {
+    let cid = training_cmd_id(fac_idx, is_summer);
+    let row = find_command_row(state, cid);
+    let gains_s = summarize_training_row(row);
+    let sub = if gains_s.is_empty() {
+        format!("[{tag}] {reason} | Sweepy: {}", orig.headline)
+    } else {
+        format!("[{tag}] {reason} | {gains_s} | Sweepy: {}", orig.headline)
+    };
+    AdviceSnap {
+        category: "training".into(),
+        headline: format!("{} [COACH]", facility_title(fac_idx, is_summer)),
+        subline: sub,
+        highlight_facility: Some(fac_idx),
+        action: AdviceAction::Training {
+            facility_idx: fac_idx,
+            command_id: cid,
+            is_summer,
+        },
+        ..Default::default()
+    }
+}
+
+fn build_override_rest(orig: &AdviceSnap, is_summer: bool, tag: &str, reason: &str) -> AdviceSnap {
+    AdviceSnap {
+        category: "rest".into(),
+        headline: if is_summer {
+            "SUMMER REST / OUTING [COACH]".into()
+        } else {
+            "REST [COACH]".into()
+        },
+        subline: format!("[{tag}] {reason} | Sweepy: {}", orig.headline),
+        action: AdviceAction::Rest { is_summer },
+        ..Default::default()
+    }
+}
+
+fn build_override_outing(
+    orig: &AdviceSnap,
+    is_pal: bool,
+    is_summer: bool,
+    tag: &str,
+    reason: &str,
+) -> AdviceSnap {
+    if is_summer {
+        return build_override_rest(orig, true, tag, reason);
+    }
+    let select_id = match orig.action {
+        AdviceAction::Outing { select_id, .. } if select_id > 0 && is_pal => select_id,
+        _ => 0,
+    };
+    AdviceSnap {
+        category: "outing".into(),
+        headline: if is_pal {
+            "PAL / GROUP OUTING [COACH]".into()
+        } else {
+            "RECREATION (SOLO OUTING) [COACH]".into()
+        },
+        subline: format!("[{tag}] {reason} | Sweepy: {}", orig.headline),
+        action: AdviceAction::Outing {
+            is_pal,
+            select_id,
+            is_summer: false,
+        },
+        ..Default::default()
+    }
+}
+
+fn build_override_infirmary(orig: &AdviceSnap, tag: &str, reason: &str) -> AdviceSnap {
+    AdviceSnap {
+        category: "infirmary".into(),
+        headline: "INFIRMARY [COACH]".into(),
+        subline: format!("[{tag}] {reason} | Sweepy: {}", orig.headline),
+        action: AdviceAction::Infirmary,
+        ..Default::default()
+    }
+}
+
+fn build_override_wisdom(orig: &AdviceSnap, ready_col: &str, tag: &str, reason: &str) -> AdviceSnap {
+    let gname = match ready_col {
+        "Red" => goddess_label(9040),
+        "Blue" => goddess_label(9041),
+        "Yellow" => goddess_label(9042),
+        _ => "Goddess Wisdom",
+    };
+    AdviceSnap {
+        category: "wisdom".into(),
+        headline: format!("ACTIVATE {} [COACH]", gname.to_uppercase()),
+        subline: format!("[{tag}] {reason} | Sweepy: {}", orig.headline),
+        action: AdviceAction::Wisdom,
+        ..Default::default()
+    }
+}
+
+fn build_override_event(
+    orig: &AdviceSnap,
+    slot: i32,
+    choice_count: usize,
+    tag: &str,
+    reason: &str,
+) -> AdviceSnap {
+    AdviceSnap {
+        category: "event".into(),
+        headline: format!("PICK CHOICE #{slot} [COACH]"),
+        subline: format!("[{tag}] {reason} | Sweepy: {}", orig.headline),
+        highlight_choice_slot: Some(slot),
+        action: AdviceAction::EventChoice { slot, choice_count },
+        ..Default::default()
+    }
+}
+
+fn apply_tier1_rules(
+    orig: &AdviceSnap,
+    state: &J,
+    turn: i64,
+    scen_id: i64,
+    pyr: Option<&GmPyramid>,
+    cfg: &StrategyCoachConfig,
+) -> Tier1Outcome {
+    if !cfg.tier1_rules {
+        return Tier1Outcome {
+            override_advice: None,
+            hold_red_hint: false,
+        };
+    }
+
+    // Never override user's explicit [LOCKED] event choice!
+    if let AdviceAction::EventChoice { slot, choice_count } = orig.action {
+        if orig.headline.contains("[LOCKED]") {
+            return Tier1Outcome {
+                override_advice: None,
+                hold_red_hint: false,
+            };
+        }
+        let ev0 = state
+            .get("unchecked_event_array")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first());
+        let sid = ev0.map(|e| j_i64(e.get("story_id"))).unwrap_or(0);
+        let ev_name = if sid > 0 { catalog().story_name(sid) } else { String::new() };
+        let ev_low = ev_name.to_ascii_lowercase();
+
+        // 1a) Extra Training -> +5 Energy (Choice #2) when not near full energy
+        if ev_low == "extra training" && choice_count >= 2 {
+            let chara = state.get("chara_info");
+            let vital = j_i64(chara.and_then(|c| c.get("vital")));
+            let max_vital = j_i64(chara.and_then(|c| c.get("max_vital"))).max(100);
+            if vital <= max_vital - 5 && slot != 2 {
+                let reason = "Extra Training -> take +5 Energy (Choice #1 is only +5 to 1 stat)";
+                let adv = build_override_event(orig, 2, choice_count, "GM Rule", reason);
+                return Tier1Outcome {
+                    override_advice: Some((adv, reason.into())),
+                    hold_red_hint: false,
+                };
+            }
+        }
+
+        // 1b) Senior New Year ("New Year's Shrine Visit", T49) -> SP (+35, Choice #3)
+        let is_senior_ny = ev_low.contains("shrine visit")
+            || (turn == 49 && sid > 0 && sid % 1000 == 102);
+        if is_senior_ny && choice_count >= 3 && slot != 3 {
+            let reason = "Senior New Year -> pick Choice #3 (SP +35) over stats";
+            let adv = build_override_event(orig, 3, choice_count, "GM Rule", reason);
+            return Tier1Outcome {
+                override_advice: Some((adv, reason.into())),
+                hold_red_hint: false,
+            };
+        }
+    }
+
+    if scen_id != 5 || !cfg.blueprint.prefer_red_anchors {
+        return Tier1Outcome {
+            override_advice: None,
+            hold_red_hint: false,
+        };
+    }
+    let Some(pyr) = pyr else {
+        return Tier1Outcome {
+            override_advice: None,
+            hold_red_hint: false,
+        };
+    };
+
+    // 2) Pop ready RED burst BEFORE acting on T48 (WBC), T72 (Super WBC), or before racing on T78 (GM Final)
+    let is_pop_red_anchor = pyr.ready_burst.as_deref() == Some("Red")
+        && pyr.active_goddess.is_none()
+        && ((matches!(turn, 48 | 72)
+            && matches!(
+                orig.action,
+                AdviceAction::Training { .. }
+                    | AdviceAction::Rest { .. }
+                    | AdviceAction::Outing { .. }
+                    | AdviceAction::Race { .. }
+            ))
+            || (turn == 78 && matches!(orig.action, AdviceAction::Race { .. })));
+
+    if is_pop_red_anchor {
+        let reason = format!("Pop RED burst before T{turn} action/race for +35% Race Bonus");
+        let adv = build_override_wisdom(orig, "Red", "GM Rule", &reason);
+        return Tier1Outcome {
+            override_advice: Some((adv, reason)),
+            hold_red_hint: false,
+        };
+    }
+
+    // 3) Flag if Sweepy wants to pop a ready RED burst too close to T48 / T72 / T78
+    let (anchor, turns_left) = next_red_anchor(turn);
+    let in_post_summer_senior = anchor == 72 && (65..=71).contains(&turn);
+    let hold_red_hint = (matches!(turns_left, 1..=5) || in_post_summer_senior)
+        && pyr.ready_burst.as_deref() == Some("Red")
+        && matches!(orig.action, AdviceAction::Wisdom);
+
+    Tier1Outcome {
+        override_advice: None,
+        hold_red_hint,
+    }
+}
+
+fn fallback_hold_red_move(
+    orig: &AdviceSnap,
+    state: &J,
+    pyr: &GmPyramid,
+    turn: i64,
+    blueprint: &CareerBlueprint,
+) -> AdviceSnap {
+    let (anchor, turns_left) = next_red_anchor(turn);
+    let vital = j_i64(state.get("chara_info").and_then(|c| c.get("vital")));
+    let is_sum = is_summer_turn(turn);
+    let facs = extract_facility_table(state, &pyr.command_shards);
+    let safe: Vec<&FacilityRow> = facs.iter().filter(|f| f.enabled && f.fail_pct <= 15).collect();
+    let cur_stats = current_stats_arr(state);
+
+    if (vital < 35 && turn != 77) || safe.is_empty() {
+        let reason = format!("HOLD RED for T{anchor} ({} frag turns left) — Rest safely", turns_left.saturating_sub(1));
+        return build_override_rest(orig, is_sum, "GM Rule", &reason);
+    }
+
+    // Score each safe facility weighted slightly by blueprint target stat deficits!
+    let best = safe
+        .into_iter()
+        .max_by_key(|f| {
+            let mut weighted = f.sp * 10;
+            for i in 0..5 {
+                let deficit = (blueprint.target_stats[i] - cur_stats[i]).max(0);
+                let mult = if deficit >= 300 { 14 } else if deficit > 0 { 12 } else { 7 };
+                weighted += f.gains[i] * mult;
+            }
+            weighted
+        })
+        .unwrap();
+    let reason = format!(
+        "HOLD RED for T{anchor} ({} frag turns left) — train {} ({}% fail)",
+        turns_left.saturating_sub(1),
+        best.facility.to_uppercase(),
+        best.fail_pct
+    );
+    build_override_training(orig, best.facility_idx, is_sum, state, "GM Rule", &reason)
+}
+
+fn current_stats_arr(state: &J) -> [i64; 5] {
+    let c = state.get("chara_info");
+    [
+        j_i64(c.and_then(|x| x.get("speed"))),
+        j_i64(c.and_then(|x| x.get("stamina"))),
+        j_i64(c.and_then(|x| x.get("power"))),
+        j_i64(c.and_then(|x| x.get("guts"))),
+        j_i64(c.and_then(|x| x.get("wiz"))),
+    ]
+}
+
+fn max_stats_arr(state: &J) -> [i64; 5] {
+    let c = state.get("chara_info");
+    [
+        j_i64(c.and_then(|x| x.get("max_speed"))).max(1200),
+        j_i64(c.and_then(|x| x.get("max_stamina"))).max(1200),
+        j_i64(c.and_then(|x| x.get("max_power"))).max(1200),
+        j_i64(c.and_then(|x| x.get("max_guts"))).max(1200),
+        j_i64(c.and_then(|x| x.get("max_wiz"))).max(1200),
+    ]
+}
+
+// ── Smart Gating (High-Leverage Turn Detector) ───────────────────────────────
+
+pub fn should_invoke_llm(
+    orig: &AdviceSnap,
+    state: &J,
+    turn: i64,
+    scen_id: i64,
+    pyr: Option<&GmPyramid>,
+    cfg: &StrategyCoachConfig,
+    hold_red_hint: bool,
+) -> (bool, &'static str) {
+    if cfg.backend == "rules" {
+        return (false, "rules-only");
+    }
+    if hold_red_hint {
+        return (true, "hold-red-check");
+    }
+
+    // Never invoke on non-interactive/forced-schedule/locked-event/race-resume states
+    if orig.headline.contains("[SCHED]") || orig.headline.contains("[LOCKED]") {
+        return (false, "user-locked");
+    }
+    match &orig.action {
+        AdviceAction::Training { .. }
+        | AdviceAction::Rest { .. }
+        | AdviceAction::Outing { .. }
+        | AdviceAction::Infirmary
+        | AdviceAction::Wisdom
+        | AdviceAction::EventChoice { .. } => {}
+        AdviceAction::Race {
+            phase, mandatory, ..
+        } => {
+            if phase != "entry" {
+                return (false, "race-in-progress");
+            }
+            if *mandatory {
+                // Only worth checking a mandatory race if a Red burst is ready!
+                let red_ready = pyr
+                    .map(|p| p.ready_burst.as_deref() == Some("Red") && p.active_goddess.is_none())
+                    .unwrap_or(false);
+                return (red_ready, "mandatory-race-red-check");
+            }
+        }
+        _ => return (false, "non-decision-screen"),
+    }
+
+    if cfg.gate_mode == "always" {
+        return (true, "always-mode");
+    }
+
+    // Smart Mode: fire on high-leverage strategic turns!
+    if matches!(orig.action, AdviceAction::EventChoice { .. }) {
+        return (true, "multi-choice-event");
+    }
+    if matches!(orig.action, AdviceAction::Race { mandatory: false, .. }) {
+        return (true, "voluntary-race");
+    }
+    if matches!(turn, 1 | 2 | 35 | 36 | 59 | 60) {
+        return (true, "key-setup-or-presummer");
+    }
+    let vital = j_i64(state.get("chara_info").and_then(|c| c.get("vital")));
+    if vital <= 50 {
+        return (true, "low-energy");
+    }
+    if matches!(orig.action, AdviceAction::Rest { .. } | AdviceAction::Outing { .. }) && vital >= 55 {
+        return (true, "early-rest-or-outing");
+    }
+
+    if scen_id == 5 {
+        if let Some(p) = pyr {
+            if (43..=48).contains(&turn) || (65..=78).contains(&turn) {
+                return (true, "red-anchor-window");
+            }
+            if p.ready_burst.is_some() || p.active_goddess.as_deref() == Some("Blue") {
+                return (true, "goddess-burst-leverage");
+            }
+            let next_slot = p.bottom_count + 1;
+            let (_, lagging) = goddess_milestone_info(turn, p.levels);
+            let blueprint_gap = (0..3).any(|i| p.levels[i] < cfg.blueprint.target_goddess_levels[i]);
+            if (next_slot == 1 || next_slot == 5) && (!lagging.is_empty() || blueprint_gap) {
+                return (true, "pyramid-anchor-slot");
+            }
+        }
+    }
+
+    // Blueprint stat-target steering check:
+    // If Sweepy picked a training that is already near/past target or cap while another target stat lags,
+    // or picked a training noticeably behind the best safe facility, or skipped Ancestors without passion.
+    let shards = pyr.map(|p| &p.command_shards);
+    let empty_shards = BTreeMap::new();
+    let facs = extract_facility_table(state, shards.unwrap_or(&empty_shards));
+    let safe_facs: Vec<&FacilityRow> = facs.iter().filter(|f| f.enabled && f.fail_pct <= 15).collect();
+    let cur = current_stats_arr(state);
+    let caps = max_stats_arr(state);
+
+    if let AdviceAction::Training { facility_idx, .. } = orig.action {
+        let headroom = caps[facility_idx] - cur[facility_idx];
+        let target_rem = cfg.blueprint.target_stats[facility_idx] - cur[facility_idx];
+        let other_needs_work = (0..5).any(|i| i != facility_idx && (cfg.blueprint.target_stats[i] - cur[i]) >= 250);
+        if (headroom <= 150 || target_rem <= 80) && other_needs_work {
+            return (true, "blueprint-stat-steering");
+        }
+        if let Some(picked) = safe_facs.iter().find(|f| f.facility_idx == facility_idx) {
+            let best_val = safe_facs
+                .iter()
+                .map(|f| f.total_stat + f.sp)
+                .max()
+                .unwrap_or(0);
+            let picked_val = picked.total_stat + picked.sp;
+            if facility_idx == 4 && vital >= 85 && (best_val - picked_val) >= 10 {
+                return (true, "high-energy-wit-check");
+            }
+            if (best_val - picked_val) >= 16 {
+                return (true, "large-ev-gap");
+            }
+            let (_, passion_on) = detect_ancestors_state(state);
+            if !passion_on && !picked.has_ancestors {
+                if let Some(anc) = safe_facs.iter().find(|f| f.has_ancestors) {
+                    if picked_val - (anc.total_stat + anc.sp) <= 12 {
+                        return (true, "ancestors-passion-proc");
+                    }
+                }
+            }
+        }
+    }
+
+    (false, "routine-sweepy-ok")
+}
+
+// ── Structured Prompt & Context Builder ──────────────────────────────────────
+
+const COACH_SYSTEM_PROMPT: &str = "\
+You are a goal-conditioned expert strategy coach for Umamusume: Pretty Derby (Grand Masters & Grand Live).
+You receive the exact decrypted live turn state, the player's Career Ace Blueprint (target stats, distance, target Goddess levels, Red anchor rules, custom notes), and Sweepy RL's baseline pick.
+
+CORE DECISION PHILOSOPHY:
+- Follow `blueprint.user_goal_prompt` as your primary strategic objective, and factor in `upcoming_career_goals` (mandatory goal races consume that turn and grant 2 random-color fragments — plan Red shard locks and energy around back-to-back mandatory races!).
+- Treat Sweepy RL's pick as a strong raw-EV prior. Choose \"follow_sweepy\" on close coinflips or when Sweepy already serves the Career Blueprint well.
+- OVERRIDE Sweepy ONLY when a concrete strategic gain exists:
+  1. CAREER BLUEPRINT STAT STEERING: Steer away from stats already near cap/target toward lagging target stats (e.g. Stamina 1200 for Long S, Speed 1500, Power 1200+, Wit 1200, Guts 800-1000+), especially from Classic Year onward.
+  2. GRAND MASTERS RED ANCHORS (when prefer_red_anchors=true):
+     - Aim to enter Classic Late Dec (T48 -> WBC), Senior Late Dec (T72 -> Super WBC), and Finale (T78) with a ready RED burst (+35% Race Bonus, +50 Energy, Lv6 facilities).
+     - NEVER pop a ready RED burst when turns_until_red_anchor <= 4 (impossible to rebuild 8 fragments!).
+     - Lock Slot 1 / Slot 5 RED in T43-47, T65-71, T73-77 when a decent Red training exists, without throwing away monster +30 stat+SP rainbows.
+  3. GODDESS LEVEL TARGETS (e.g. 3/5/3+):
+     - Hit milestones 1/1/1 by T24, 2/2/2 by T48, 3/3/3 by T72, then push the Blueprint's target color (e.g. Blue Lv5 for SP & hints).
+     - Use Slot 1 & Slot 5 fragments to steer toward lagging/target colors instead of over-stacking an already-capped color.
+     - Blue Burst buffs training + hints + SP and guarantees Ancestors proc; NEVER pop Blue or Yellow on a race turn!
+  4. ENERGY & PRE-SUMMER PREP (T35-36 before Summer 1, T59-60 before Summer 2):
+     - Enter Summer healthy (>=75 energy unless ready Red burst refills +50). Prefer Ancestors Pal Outing or Wit over Rest when available.
+     - On <=12% fail strong rainbows, take them; avoid >22% fail unless insane jackpot.
+  5. EVENTS: Pick the option that best fits the Blueprint (energy when low, SP on Senior New Year, target skills, avoid dead fragment colors when pyramid is 8/8 or active).
+
+LEGALITY RULES:
+- Return ONLY a single JSON object matching the schema.
+- \"decision\" MUST be one of the values listed in `legal_decisions`!
+- Set \"choice_slot\" (1..N) ONLY when \"decision\" == \"event_choice\", otherwise 0.
+- Keep \"reason\" concise (<= 85 characters).";
+
+pub fn build_turn_context_json(
+    orig: &AdviceSnap,
+    state: &J,
+    turn: i64,
+    scen_id: i64,
+    pyr: Option<&GmPyramid>,
+    cfg: &StrategyCoachConfig,
+    hold_red_hint: bool,
+) -> (J, Vec<String>) {
+    let chara = state.get("chara_info");
+    let card_id = j_i64(chara.and_then(|c| c.get("card_id")));
+    let vital = j_i64(chara.and_then(|c| c.get("vital")));
+    let max_vital = j_i64(chara.and_then(|c| c.get("max_vital"))).max(100);
+    let mood = j_i64(chara.and_then(|c| c.get("motivation")));
+    let sp = j_i64(chara.and_then(|c| c.get("skill_point")));
+    let fans = j_i64(chara.and_then(|c| c.get("fans")));
+    let cur_stats = current_stats_arr(state);
+    let caps = max_stats_arr(state);
+    let (anchor, turns_to_anchor) = next_red_anchor(turn);
+    let (anc_pos, passion_active) = detect_ancestors_state(state);
+
+    let empty_shards = BTreeMap::new();
+    let shards = pyr.map(|p| &p.command_shards).unwrap_or(&empty_shards);
+    let facs = extract_facility_table(state, shards);
+
+    let is_event = matches!(orig.action, AdviceAction::EventChoice { .. });
+    let is_mand_race = matches!(orig.action, AdviceAction::Race { mandatory: true, .. });
+    let mut legal: Vec<String> = vec!["follow_sweepy".into()];
+
+    if is_event {
+        legal.push("event_choice".into());
+    } else if is_mand_race {
+        if pyr.map(|p| p.ready_burst.as_deref() == Some("Red") && p.active_goddess.is_none()).unwrap_or(false) {
+            legal.push("wisdom".into());
+        }
+    } else {
+        for f in &facs {
+            if f.enabled {
+                let key = match f.facility_idx {
+                    0 => "train_speed",
+                    1 => "train_stamina",
+                    2 => "train_power",
+                    3 => "train_guts",
+                    _ => "train_wit",
+                };
+                legal.push(key.into());
+            }
+        }
+        legal.push("rest".into());
+        if !is_summer_turn(turn) {
+            legal.push("outing_solo".into());
+            if anc_pos.is_some() || matches!(orig.action, AdviceAction::Outing { is_pal: true, .. }) {
+                legal.push("outing_pal".into());
+            }
+            let inf_enabled = find_command_row(state, 801)
+                .and_then(|r| r.get("is_enable"))
+                .and_then(|v| v.as_i64())
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            if inf_enabled {
+                legal.push("infirmary".into());
+            }
+        }
+        if pyr.map(|p| p.ready_burst.is_some() && p.active_goddess.is_none()).unwrap_or(false) {
+            legal.push("wisdom".into());
+        }
+    }
+
+    let stat_keys = ["spd", "sta", "pow", "gut", "wit"];
+    let mut stats_obj = serde_json::Map::new();
+    for i in 0..5 {
+        stats_obj.insert(
+            stat_keys[i].into(),
+            json!({
+                "cur": cur_stats[i],
+                "target": cfg.blueprint.target_stats[i],
+                "cap": caps[i],
+                "deficit": (cfg.blueprint.target_stats[i] - cur_stats[i]).max(0),
+                "headroom": (caps[i] - cur_stats[i]).max(0),
+            }),
+        );
+    }
+
+    let aptitudes = json!({
+        "turf": aptitude_letter(j_i64(chara.and_then(|c| c.get("proper_ground_turf")))),
+        "dirt": aptitude_letter(j_i64(chara.and_then(|c| c.get("proper_ground_dirt")))),
+        "short": aptitude_letter(j_i64(chara.and_then(|c| c.get("proper_distance_short")))),
+        "mile": aptitude_letter(j_i64(chara.and_then(|c| c.get("proper_distance_mile")))),
+        "med": aptitude_letter(j_i64(chara.and_then(|c| c.get("proper_distance_middle")))),
+        "long": aptitude_letter(j_i64(chara.and_then(|c| c.get("proper_distance_long")))),
+    });
+
+    let fac_json: Vec<J> = facs
+        .iter()
+        .map(|f| {
+            let mut g = serde_json::Map::new();
+            for i in 0..5 {
+                if f.gains[i] != 0 {
+                    g.insert(stat_keys[i].into(), json!(f.gains[i]));
+                }
+            }
+            let shard_j = f.shard.as_ref().map(|s| {
+                json!({
+                    "color": s.color,
+                    "stat": s.stat,
+                    "double": s.double,
+                })
+            });
+            json!({
+                "facility": f.facility,
+                "enabled": f.enabled,
+                "gains": g,
+                "total_stat": f.total_stat,
+                "sp": f.sp,
+                "energy": f.energy,
+                "fail_pct": f.fail_pct,
+                "partners": f.partners,
+                "partner_bonds": f.partner_bonds,
+                "has_ancestors": f.has_ancestors,
+                "shard": shard_j,
+            })
+        })
+        .collect();
+
+    let cat = catalog();
+    let upcoming_goals: Vec<J> = cat
+        .career_goals_for_card(card_id)
+        .iter()
+        .filter(|g| g.turn >= turn)
+        .map(|g| {
+            json!({
+                "turn": g.turn,
+                "turns_away": g.turn - turn,
+                "mandatory_race": g.kind == 1,
+                "goal": cat.describe_career_goal(g),
+            })
+        })
+        .collect();
+    let mandatory_before_anchor = cat
+        .career_goals_for_card(card_id)
+        .iter()
+        .filter(|g| g.kind == 1 && g.turn > turn && g.turn <= anchor)
+        .count();
+
+    let eff_prompt = if !cfg.blueprint.goal_prompt.trim().is_empty() {
+        cfg.blueprint.goal_prompt.as_str()
+    } else {
+        cfg.blueprint.custom_notes.as_str()
+    };
+
+    let mut ctx = json!({
+        "blueprint": {
+            "user_goal_prompt": eff_prompt,
+            "name": cfg.blueprint.name,
+            "target_distance": cfg.blueprint.target_distance,
+            "target_stats": {
+                "spd": cfg.blueprint.target_stats[0],
+                "sta": cfg.blueprint.target_stats[1],
+                "pow": cfg.blueprint.target_stats[2],
+                "gut": cfg.blueprint.target_stats[3],
+                "wit": cfg.blueprint.target_stats[4],
+            },
+            "target_goddess_levels": {
+                "Red": cfg.blueprint.target_goddess_levels[0],
+                "Blue": cfg.blueprint.target_goddess_levels[1],
+                "Yellow": cfg.blueprint.target_goddess_levels[2],
+            },
+            "prefer_red_anchors": cfg.blueprint.prefer_red_anchors,
+        },
+        "turn_state": {
+            "trainee": cat.chara_name(card_id),
+            "scenario": if scen_id == 5 { "Grand Masters" } else { "Grand Live" },
+            "turn": turn,
+            "turns_remaining": (78 - turn).max(0),
+            "calendar": turn_calendar_label(turn),
+            "turns_until_summer": turns_until_summer(turn),
+            "next_red_anchor_turn": anchor,
+            "turns_until_red_anchor": turns_to_anchor,
+            "mandatory_races_before_next_anchor": mandatory_before_anchor,
+            "upcoming_career_goals": upcoming_goals,
+            "energy": format!("{vital}/{max_vital}"),
+            "mood": mood,
+            "sp": sp,
+            "fans": fans,
+            "aptitudes": aptitudes,
+            "ancestors_passion_active": passion_active,
+            "stats": stats_obj,
+        },
+        "sweepy_rl_pick": {
+            "decision_key": action_to_decision_key(&orig.action),
+            "headline": orig.headline,
+            "subline": orig.subline,
+        },
+        "legal_decisions": legal,
+    });
+
+    if let Some(p) = pyr {
+        let (ms_target, lagging) = goddess_milestone_info(turn, p.levels);
+        let mut other_shards = serde_json::Map::new();
+        for (&cid, sh) in &p.command_shards {
+            let name = match cid {
+                301..=305 | 390 => Some("outing"),
+                401 => Some("race"),
+                701 => Some("rest"),
+                801 => Some("infirmary"),
+                901 => Some("summer_rest"),
+                _ => None,
+            };
+            if let Some(n) = name {
+                other_shards.insert(
+                    n.into(),
+                    json!({"color": sh.color, "stat": sh.stat, "double": sh.double}),
+                );
+            }
+        }
+        ctx["gm_pyramid"] = json!({
+            "goddess_levels": { "Red": p.levels[0], "Blue": p.levels[1], "Yellow": p.levels[2] },
+            "blueprint_level_deficits": {
+                "Red": (cfg.blueprint.target_goddess_levels[0] - p.levels[0]).max(0),
+                "Blue": (cfg.blueprint.target_goddess_levels[1] - p.levels[1]).max(0),
+                "Yellow": (cfg.blueprint.target_goddess_levels[2] - p.levels[2]).max(0),
+            },
+            "milestone_target": ms_target,
+            "lagging_colors": lagging,
+            "active_goddess": p.active_goddess,
+            "ready_burst": p.ready_burst,
+            "projected_burst": p.projected_burst,
+            "bottom_count": p.bottom_count,
+            "slot1": p.slot1,
+            "slot5": p.slot5,
+            "counts": { "Red": p.counts[0], "Blue": p.counts[1], "Yellow": p.counts[2] },
+            "red_locked": p.red_locked,
+            "other_command_shards": other_shards,
+        });
+    }
+
+    if !is_event {
+        ctx["facilities"] = J::Array(fac_json);
+    } else if let Some(ev) = state
+        .get("unchecked_event_array")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+    {
+        let sid = j_i64(ev.get("story_id"));
+        let sup_ids: Vec<i64> = chara
+            .and_then(|c| c.get("support_card_array"))
+            .and_then(|a| a.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|r| j_i64(r.get("support_card_id")))
+                    .filter(|&x| x > 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let meta = catalog().lookup_event_for_story(sid, &sup_ids);
+        let raw_choices = event_choices(ev);
+        let choices_j: Vec<J> = (0..raw_choices.len())
+            .map(|idx| {
+                let sum = meta
+                    .and_then(|m| m.choices.get(idx))
+                    .map(|c| c.summary.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "(outcome unknown)".into());
+                json!({ "slot": idx + 1, "summary": sum })
+            })
+            .collect();
+        ctx["active_event"] = json!({
+            "story_id": sid,
+            "title": if sid > 0 { catalog().story_name(sid) } else { "Event".into() },
+            "choices": choices_j,
+        });
+    }
+
+    if hold_red_hint {
+        let frag_turns = turns_to_anchor.saturating_sub(1);
+        ctx["urgent_warning"] = json!(format!(
+            "Sweepy wants to pop RED on T{turn} ({turns_to_anchor} turns before T{anchor}), leaving ONLY {frag_turns} fragment turn(s) to rebuild 8 fragments! Strongly prefer holding Red and picking a safe non-wisdom move."
+        ));
+    }
+
+    (ctx, legal)
+}
+
+// ── LLM Response Parsing & Legal Action Validator ────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoachJsonReply {
+    pub decision: String,
+    pub choice_slot: i32,
+    pub reason: String,
+}
+
+pub fn parse_coach_json_text(raw: &str) -> Option<CoachJsonReply> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let try_obj = |s: &str| -> Option<J> {
+        serde_json::from_str::<J>(s).ok().filter(|v| v.is_object())
+    };
+
+    let obj = try_obj(trimmed).or_else(|| {
+        // Strip markdown code fence or locate outermost {...}
+        let start = trimmed.find('{')?;
+        let end = trimmed.rfind('}')?;
+        if end > start {
+            try_obj(&trimmed[start..=end])
+        } else {
+            None
+        }
+    })?;
+
+    let decision = obj
+        .get("decision")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())?;
+    let choice_slot = obj
+        .get("choice_slot")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
+    let reason: String = obj
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(96)
+        .collect();
+
+    Some(CoachJsonReply {
+        decision,
+        choice_slot,
+        reason,
+    })
+}
+
+pub fn apply_validated_reply(
+    orig: AdviceSnap,
+    reply: &CoachJsonReply,
+    legal: &[String],
+    state: &J,
+    turn: i64,
+    pyr: Option<&GmPyramid>,
+    source_tag: &str,
+) -> (AdviceSnap, bool, String) {
+    let reason = if reply.reason.is_empty() {
+        "Aligned with Career Blueprint".to_string()
+    } else {
+        reply.reason.clone()
+    };
+
+    // Agreement or same action as Sweepy -> keep Sweepy's exact AdviceSnap + append coach note
+    let orig_key = action_to_decision_key(&orig.action);
+    if reply.decision == "follow_sweepy"
+        || (reply.decision == orig_key
+            && !matches!(orig.action, AdviceAction::EventChoice { .. }))
+    {
+        let mut agreed = orig;
+        let note = format!("✓ {source_tag}: {reason}");
+        agreed.subline = if agreed.subline.is_empty() {
+            note.clone()
+        } else {
+            format!("{} | {note}", agreed.subline)
+        };
+        return (agreed, false, format!("{source_tag} agreed: {reason}"));
+    }
+
+    // Check strict legality against this turn's computed `legal_decisions`
+    if !legal.iter().any(|l| l == &reply.decision) {
+        return (
+            orig,
+            false,
+            format!("{source_tag} ignored illegal decision '{}'", reply.decision),
+        );
+    }
+
+    let is_sum = is_summer_turn(turn);
+    let override_snap = match reply.decision.as_str() {
+        "train_speed" => Some(build_override_training(&orig, 0, is_sum, state, source_tag, &reason)),
+        "train_stamina" => Some(build_override_training(&orig, 1, is_sum, state, source_tag, &reason)),
+        "train_power" => Some(build_override_training(&orig, 2, is_sum, state, source_tag, &reason)),
+        "train_guts" => Some(build_override_training(&orig, 3, is_sum, state, source_tag, &reason)),
+        "train_wit" => Some(build_override_training(&orig, 4, is_sum, state, source_tag, &reason)),
+        "rest" => Some(build_override_rest(&orig, is_sum, source_tag, &reason)),
+        "outing_solo" => Some(build_override_outing(&orig, false, is_sum, source_tag, &reason)),
+        "outing_pal" => Some(build_override_outing(&orig, true, is_sum, source_tag, &reason)),
+        "infirmary" => Some(build_override_infirmary(&orig, source_tag, &reason)),
+        "wisdom" => {
+            let ready = pyr.and_then(|p| p.ready_burst.as_deref()).unwrap_or("Goddess");
+            Some(build_override_wisdom(&orig, ready, source_tag, &reason))
+        }
+        "event_choice" => {
+            if let AdviceAction::EventChoice { slot, choice_count } = orig.action {
+                if reply.choice_slot >= 1 && (reply.choice_slot as usize) <= choice_count {
+                    if reply.choice_slot == slot {
+                        let mut agreed = orig;
+                        let note = format!("✓ {source_tag}: {reason}");
+                        agreed.subline = if agreed.subline.is_empty() {
+                            note
+                        } else {
+                            format!("{} | {note}", agreed.subline)
+                        };
+                        return (agreed, false, format!("{source_tag} agreed on choice #{slot}"));
+                    }
+                    Some(build_override_event(
+                        &orig,
+                        reply.choice_slot,
+                        choice_count,
+                        source_tag,
+                        &reason,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    if let Some(adv) = override_snap {
+        let log = format!("{source_tag} OVERRIDE -> {}: {reason}", adv.headline);
+        (adv, true, log)
+    } else {
+        (
+            orig,
+            false,
+            format!("{source_tag} fallback (could not apply '{}')", reply.decision),
+        )
+    }
+}
+
+// ── Backend Transports (Gemini REST API & Persistent `agy` CLI) ──────────────
+
+fn call_gemini_rest(
+    api_key: &str,
+    model: &str,
+    ctx_json: &J,
+    legal: &[String],
+) -> Result<CoachJsonReply, (Option<u16>, String)> {
+    let clean_model = model.trim().trim_start_matches("models/");
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent"
+    );
+    let user_text = format!(
+        "Evaluate this turn against the Career Blueprint and return your JSON decision:\n{}",
+        ctx_json
+    );
+
+    let mut gen_cfg = json!({
+        "temperature": 0.1,
+        "maxOutputTokens": 200,
+        "responseMimeType": "application/json",
+        "responseSchema": {
+            "type": "OBJECT",
+            "properties": {
+                "decision": {
+                    "type": "STRING",
+                    "enum": legal,
+                },
+                "choice_slot": { "type": "INTEGER" },
+                "reason": { "type": "STRING" }
+            },
+            "required": ["decision", "reason"]
+        }
+    });
+    // Disable thinking tokens on Gemini 2.5 Flash variants for sub-1.5s latency
+    if clean_model.contains("2.5-flash") {
+        gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
+    }
+
+    let body = json!({
+        "systemInstruction": {
+            "parts": [{ "text": COACH_SYSTEM_PROMPT }]
+        },
+        "contents": [{
+            "role": "user",
+            "parts": [{ "text": user_text }]
+        }],
+        "generationConfig": gen_cfg,
+    });
+
+    // Pass key via header (never in URL or logs!)
+    let extra_headers = format!("x-goog-api-key: {api_key}\r\n");
+    let (status, resp_bytes) = client::post_json_plain(&url, &extra_headers, &body, GEMINI_TIMEOUT_MS)
+        .map_err(|e| (e.status_code, e.message))?;
+
+    if status != 200 {
+        let msg = serde_json::from_slice::<J>(&resp_bytes)
+            .ok()
+            .and_then(|j| {
+                j.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.chars().take(120).collect::<String>())
+            })
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err((Some(status), msg));
+    }
+
+    let parsed: J = serde_json::from_slice(&resp_bytes)
+        .map_err(|e| (Some(200), format!("gemini bad json: {e}")))?;
+    let raw_text = parsed
+        .get("candidates")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+        .and_then(|a| a.first())
+        .and_then(|p| p.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+
+    parse_coach_json_text(raw_text)
+        .ok_or_else(|| (Some(200), "gemini returned non-schema JSON".into()))
+}
+
+fn call_agy_cli(
+    model: &str,
+    ctx_json: &J,
+    cancel: &AtomicBool,
+) -> Result<CoachJsonReply, String> {
+    let bin = find_agy_binary().ok_or_else(|| "agy CLI not found".to_string())?;
+    let turn_str = ctx_json.to_string();
+    let first_prompt = format!(
+        "{COACH_SYSTEM_PROMPT}\n\
+CRITICAL CONSTRAINTS:\n\
+- Do NOT call any tools, do NOT read or edit files, do NOT run commands.\n\
+- Reply ONLY with a raw JSON object: {{\"decision\": \"...\", \"choice_slot\": 0, \"reason\": \"...\"}}\n\n\
+TURN STATE:\n{turn_str}"
+    );
+    let followup_prompt = format!(
+        "Next turn in this career (no tools; reply ONLY with raw JSON {{\"decision\", \"choice_slot\", \"reason\"}}):\n{turn_str}"
+    );
+
+    let mut guard = agy_lock().lock().map_err(|_| "agy lock poisoned".to_string())?;
+    let need_spawn = match guard.as_mut() {
+        Some(sess) => sess.model != model || !sess.is_alive(),
+        None => true,
+    };
+    if need_spawn {
+        if let Some(mut old) = guard.take() {
+            old.close();
+        }
+        *guard = Some(AgySession::spawn(&bin, model)?);
+    }
+
+    let res = guard
+        .as_mut()
+        .ok_or_else(|| "agy session unavailable".to_string())?
+        .ask(&first_prompt, &followup_prompt, cancel);
+
+    match res {
+        Ok(raw_text) => {
+            parse_coach_json_text(&raw_text).ok_or_else(|| "agy returned non-JSON response".into())
+        }
+        Err(e) => {
+            if let Some(mut old) = guard.take() {
+                old.close();
+            }
+            Err(e)
+        }
+    }
+}
+
+// ── Public Entry Point (called from `mod.rs::run_decide_worker`) ─────────────
+
+pub struct CoachResult {
+    pub advice: AdviceSnap,
+    pub note: Option<String>,
+}
+
+pub fn maybe_review_decision(
+    orig: AdviceSnap,
+    state: &J,
+    turn: i64,
+    scen_id: i64,
+    cfg: &SweepyConfig,
+    cancel: &Arc<AtomicBool>,
+) -> CoachResult {
+    let coach = &cfg.strategy_coach;
+    if !coach.enabled {
+        set_runtime_status("off", "Disabled", None);
+        return CoachResult {
+            advice: orig,
+            note: None,
+        };
+    }
+
+    let pyr = if scen_id == 5 {
+        parse_gm_pyramid(state)
+    } else {
+        None
+    };
+
+    // Tier 1: Deterministic GM guardrails (0ms, zero API cost)
+    let tier1 = apply_tier1_rules(&orig, state, turn, scen_id, pyr.as_ref(), coach);
+    if let Some((adv, reason)) = tier1.override_advice {
+        bump_runtime_counter(true);
+        set_runtime_status("ready", format!("T{turn} Rule override"), None);
+        return CoachResult {
+            advice: adv,
+            note: Some(format!("Coach Rule OVERRIDE: {reason}")),
+        };
+    }
+
+    let (anchor, turns_left) = next_red_anchor(turn);
+    let hard_hold_red = tier1.hold_red_hint && turns_left <= 4 && matches!(orig.action, AdviceAction::Wisdom);
+
+    // Check gating & LLM pause state
+    let (should_call, gate_reason) =
+        should_invoke_llm(&orig, state, turn, scen_id, pyr.as_ref(), coach, tier1.hold_red_hint);
+
+    let llm_paused = get_runtime_status().llm_paused;
+    if !should_call || llm_paused {
+        if hard_hold_red {
+            if let Some(ref p) = pyr {
+                let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint);
+                bump_runtime_counter(true);
+                return CoachResult {
+                    advice: fb,
+                    note: Some(format!(
+                        "Coach HARD HOLD: kept Red for T{anchor} ({} frag turns left)",
+                        turns_left.saturating_sub(1)
+                    )),
+                };
+            }
+        }
+        if !llm_paused {
+            set_runtime_status(
+                "ready",
+                format!("T{turn} Sweepy OK ({gate_reason})"),
+                None,
+            );
+        }
+        return CoachResult {
+            advice: orig,
+            note: None,
+        };
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return CoachResult {
+            advice: orig,
+            note: None,
+        };
+    }
+
+    let (ctx_json, legal) =
+        build_turn_context_json(&orig, state, turn, scen_id, pyr.as_ref(), coach, tier1.hold_red_hint);
+    let t0 = Instant::now();
+
+    let (reply_res, src_tag): (Result<CoachJsonReply, (Option<u16>, String)>, &str) =
+        if coach.backend == "agy" {
+            set_runtime_status("working", format!("Asking AGY ({})...", coach.model), None);
+            (
+                call_agy_cli(&coach.model, &ctx_json, cancel).map_err(|e| (None, e)),
+                "AGY",
+            )
+        } else {
+            let Some(api_key) = resolve_gemini_api_key(coach) else {
+                set_runtime_status(
+                    "error",
+                    "No Gemini API key (set GEMINI_API_KEY env or paste key)",
+                    None,
+                );
+                if hard_hold_red {
+                    if let Some(ref p) = pyr {
+                        let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint);
+                        bump_runtime_counter(true);
+                        return CoachResult {
+                            advice: fb,
+                            note: Some(format!("Coach HARD HOLD (no Gemini key): kept Red for T{anchor}")),
+                        };
+                    }
+                }
+                return CoachResult {
+                    advice: orig,
+                    note: Some("Coach skipped: no GEMINI_API_KEY".into()),
+                };
+            };
+            set_runtime_status("working", format!("Asking Gemini ({})...", coach.model), None);
+            (
+                call_gemini_rest(&api_key, &coach.model, &ctx_json, &legal),
+                "Gemini",
+            )
+        };
+
+    if cancel.load(Ordering::Relaxed) {
+        return CoachResult {
+            advice: orig,
+            note: None,
+        };
+    }
+
+    let lat_ms = t0.elapsed().as_millis();
+    match reply_res {
+        Ok(reply) => {
+            // Even if LLM says follow_sweepy when hard_hold_red is true, NEVER pop Red with <=4 turns left!
+            if hard_hold_red && matches!(reply.decision.as_str(), "follow_sweepy" | "wisdom") {
+                if let Some(ref p) = pyr {
+                    let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint);
+                    bump_runtime_counter(true);
+                    set_runtime_status("ready", format!("T{turn} Hard-Hold Red ({lat_ms}ms)"), None);
+                    return CoachResult {
+                        advice: fb,
+                        note: Some(format!("Coach HARD HOLD: prevented early Red pop on T{turn}")),
+                    };
+                }
+            }
+            let (final_adv, did_override, log_note) =
+                apply_validated_reply(orig, &reply, &legal, state, turn, pyr.as_ref(), src_tag);
+            bump_runtime_counter(did_override);
+            let st_txt = if did_override {
+                format!("T{turn} {src_tag} override ({lat_ms}ms)")
+            } else {
+                format!("T{turn} {src_tag} OK ({lat_ms}ms)")
+            };
+            set_runtime_status("ready", st_txt, Some(false));
+            CoachResult {
+                advice: final_adv,
+                note: Some(log_note),
+            }
+        }
+        Err((status_opt, err_msg)) => {
+            let low = err_msg.to_ascii_lowercase();
+            let is_exhausted = matches!(status_opt, Some(401 | 402 | 403))
+                || low.contains("credits are depleted")
+                || low.contains("quota")
+                || low.contains("not authenticated");
+            if is_exhausted {
+                let short = if status_opt == Some(402) || low.contains("credits are depleted") {
+                    "Gemini 402: Credits depleted (switch to AGY CLI or add credits)".to_string()
+                } else {
+                    format!("{src_tag} paused: {}", err_msg.chars().take(72).collect::<String>())
+                };
+                set_runtime_status("exhausted", short.clone(), Some(true));
+                if hard_hold_red {
+                    if let Some(ref p) = pyr {
+                        let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint);
+                        bump_runtime_counter(true);
+                        return CoachResult {
+                            advice: fb,
+                            note: Some(format!("{short} | Hard-Held Red for T{anchor}")),
+                        };
+                    }
+                }
+                return CoachResult {
+                    advice: orig,
+                    note: Some(short),
+                };
+            }
+            let short_err: String = err_msg.chars().take(75).collect();
+            set_runtime_status("error", format!("{src_tag} err: {short_err}"), None);
+            if hard_hold_red {
+                if let Some(ref p) = pyr {
+                    let fb = fallback_hold_red_move(&orig, state, p, turn, &coach.blueprint);
+                    bump_runtime_counter(true);
+                    return CoachResult {
+                        advice: fb,
+                        note: Some(format!("{src_tag} err ({short_err}) | Hard-Held Red for T{anchor}")),
+                    };
+                }
+            }
+            CoachResult {
+                advice: orig,
+                note: Some(format!("{src_tag} fallback to Sweepy: {short_err}")),
+            }
+        }
+    }
+}
+
+// ── Unit Tests ───────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_gm_state(turn: i64, vital: i64, ready_red: bool) -> J {
+        let spirit_arr = if ready_red {
+            json!([
+                {"spirit_num": 1, "spirit_id": 1},
+                {"spirit_num": 2, "spirit_id": 2},
+                {"spirit_num": 3, "spirit_id": 3},
+                {"spirit_num": 4, "spirit_id": 4},
+                {"spirit_num": 5, "spirit_id": 1},
+                {"spirit_num": 6, "spirit_id": 2},
+                {"spirit_num": 7, "spirit_id": 9},
+                {"spirit_num": 8, "spirit_id": 17},
+                {"spirit_num": 15, "spirit_id": 9040}
+            ])
+        } else {
+            json!([
+                {"spirit_num": 1, "spirit_id": 9},
+                {"spirit_num": 2, "spirit_id": 10}
+            ])
+        };
+        json!({
+            "chara_info": {
+                "card_id": 106701,
+                "scenario_id": 5,
+                "turn": turn,
+                "vital": vital,
+                "max_vital": 100,
+                "motivation": 5,
+                "skill_point": 500,
+                "fans": 80000,
+                "speed": 1380, "max_speed": 1500,
+                "stamina": 720, "max_stamina": 1400,
+                "power": 980, "max_power": 1500,
+                "guts": 620, "max_guts": 1300,
+                "wiz": 910, "max_wiz": 1300,
+                "proper_ground_turf": 7,
+                "proper_distance_long": 8,
+                "support_card_array": [{"position": 6, "support_card_id": 30137}],
+                "chara_effect_id_array": [102]
+            },
+            "home_info": {
+                "command_info_array": [
+                    {
+                        "command_id": 101, "is_enable": 1, "failure_rate": 0,
+                        "training_partner_array": [1, 2],
+                        "params_inc_dec_info_array": [
+                            {"target_type": 1, "value": 30},
+                            {"target_type": 3, "value": 12},
+                            {"target_type": 30, "value": 15},
+                            {"target_type": 10, "value": -20}
+                        ]
+                    },
+                    {
+                        "command_id": 105, "is_enable": 1, "failure_rate": 5,
+                        "training_partner_array": [3, 6],
+                        "params_inc_dec_info_array": [
+                            {"target_type": 2, "value": 45},
+                            {"target_type": 4, "value": 18},
+                            {"target_type": 30, "value": 20},
+                            {"target_type": 10, "value": -22}
+                        ]
+                    },
+                    {
+                        "command_id": 106, "is_enable": 1, "failure_rate": 0,
+                        "training_partner_array": [4],
+                        "params_inc_dec_info_array": [
+                            {"target_type": 5, "value": 22},
+                            {"target_type": 30, "value": 10},
+                            {"target_type": 10, "value": 5}
+                        ]
+                    }
+                ]
+            },
+            "venus_data_set": {
+                "venus_chara_info_array": [
+                    {"chara_id": 9040, "venus_level": 2},
+                    {"chara_id": 9041, "venus_level": 2},
+                    {"chara_id": 9042, "venus_level": 2}
+                ],
+                "venus_spirit_active_effect_info_array": [],
+                "spirit_info_array": spirit_arr,
+                "venus_spirit_command_info_array": [
+                    {"command_id": 101, "spirit_id": 9, "is_boost": 0},
+                    {"command_id": 105, "spirit_id": 2, "is_boost": 1}
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn parses_gm_pyramid_and_command_shards() {
+        let st = sample_gm_state(48, 60, true);
+        let pyr = parse_gm_pyramid(&st).expect("pyramid");
+        assert_eq!(pyr.levels, [2, 2, 2]);
+        assert_eq!(pyr.bottom_count, 8);
+        assert_eq!(pyr.ready_burst.as_deref(), Some("Red"));
+        assert!(pyr.red_locked);
+        assert_eq!(pyr.command_shards.get(&105).map(|s| (s.color.as_str(), s.double)), Some(("Red", true)));
+        assert_eq!(pyr.command_shards.get(&101).map(|s| s.color.as_str()), Some("Blue"));
+
+        let facs = extract_facility_table(&st, &pyr.command_shards);
+        let sta = facs.iter().find(|f| f.facility == "stamina").expect("sta");
+        assert!(sta.has_ancestors);
+        assert_eq!(sta.gains[1], 45);
+        assert_eq!(sta.sp, 20);
+    }
+
+    #[test]
+    fn tier1_pops_red_before_t48_and_holds_red_at_t46() {
+        let mut cfg = StrategyCoachConfig::default();
+        cfg.enabled = true;
+        cfg.tier1_rules = true;
+
+        // T48 with ready Red + Sweepy picking Training -> Tier 1 MUST override to Wisdom!
+        let st48 = sample_gm_state(48, 60, true);
+        let pyr48 = parse_gm_pyramid(&st48);
+        let sw_train = AdviceSnap {
+            category: "training".into(),
+            headline: "TRAIN SPEED".into(),
+            action: AdviceAction::Training {
+                facility_idx: 0,
+                command_id: 101,
+                is_summer: false,
+            },
+            ..Default::default()
+        };
+        let t1_48 = apply_tier1_rules(&sw_train, &st48, 48, 5, pyr48.as_ref(), &cfg);
+        let (adv48, _) = t1_48.override_advice.expect("must pop Red on T48");
+        assert_eq!(adv48.action, AdviceAction::Wisdom);
+
+        // T46 with ready Red + Sweepy picking Wisdom -> Tier 1 flags hold_red_hint and fallback chooses Stamina!
+        let st46 = sample_gm_state(46, 60, true);
+        let pyr46 = parse_gm_pyramid(&st46).unwrap();
+        let sw_wis = AdviceSnap {
+            category: "wisdom".into(),
+            headline: "ACTIVATE DARLEY ARABIAN".into(),
+            action: AdviceAction::Wisdom,
+            ..Default::default()
+        };
+        let t1_46 = apply_tier1_rules(&sw_wis, &st46, 46, 5, Some(&pyr46), &cfg);
+        assert!(t1_46.hold_red_hint);
+        let fb = fallback_hold_red_move(&sw_wis, &st46, &pyr46, 46, &cfg.blueprint);
+        assert!(matches!(fb.action, AdviceAction::Training { facility_idx: 1, .. }));
+    }
+
+    #[test]
+    fn parses_json_reply_and_validates_legality() {
+        let raw = "```json\n{\"decision\": \"train_stamina\", \"choice_slot\": 0, \"reason\": \"Stamina 480 below Long S target\"}\n```";
+        let rep = parse_coach_json_text(raw).expect("parse");
+        assert_eq!(rep.decision, "train_stamina");
+
+        let st = sample_gm_state(42, 70, false);
+        let pyr = parse_gm_pyramid(&st);
+        let cfg = StrategyCoachConfig::default();
+        let sw = AdviceSnap {
+            category: "training".into(),
+            headline: "TRAIN SPEED".into(),
+            action: AdviceAction::Training {
+                facility_idx: 0,
+                command_id: 101,
+                is_summer: false,
+            },
+            ..Default::default()
+        };
+        let (_ctx, legal) = build_turn_context_json(&sw, &st, 42, 5, pyr.as_ref(), &cfg, false);
+        assert!(legal.contains(&"train_stamina".to_string()));
+        assert!(!legal.contains(&"wisdom".to_string()));
+
+        // Valid override applies cleanly
+        let (out, changed, _) =
+            apply_validated_reply(sw.clone(), &rep, &legal, &st, 42, pyr.as_ref(), "Gemini");
+        assert!(changed);
+        assert!(matches!(out.action, AdviceAction::Training { facility_idx: 1, .. }));
+        assert!(out.headline.contains("[COACH]"));
+
+        // Illegal override (wisdom when not ready) safely falls back to Sweepy!
+        let illegal_rep = CoachJsonReply {
+            decision: "wisdom".into(),
+            choice_slot: 0,
+            reason: "Hallucinated wisdom".into(),
+        };
+        let (fb, changed2, _) =
+            apply_validated_reply(sw.clone(), &illegal_rep, &legal, &st, 42, pyr.as_ref(), "Gemini");
+        assert!(!changed2);
+        assert_eq!(fb.action, sw.action);
+    }
+
+    #[test]
+    fn smart_gating_respects_user_locks_and_triggers_on_blueprint_steering() {
+        let mut cfg = StrategyCoachConfig::default();
+        cfg.enabled = true;
+        cfg.gate_mode = "smart".into();
+
+        // Speed is 1380/1500 (headroom 120 <= 150) while Stamina is 720 vs 1200 target (deficit 480 >= 250)
+        let st = sample_gm_state(30, 80, false);
+        let pyr = parse_gm_pyramid(&st);
+        let sw = AdviceSnap {
+            category: "training".into(),
+            headline: "TRAIN SPEED".into(),
+            action: AdviceAction::Training {
+                facility_idx: 0,
+                command_id: 101,
+                is_summer: false,
+            },
+            ..Default::default()
+        };
+        let (fire, reason) = should_invoke_llm(&sw, &st, 30, 5, pyr.as_ref(), &cfg, false);
+        assert!(fire);
+        assert_eq!(reason, "blueprint-stat-steering");
+
+        // Forced schedule race [SCHED] is never overridden by Coach
+        let sched = AdviceSnap {
+            category: "race".into(),
+            headline: "ENTER RACE: Japan Cup [SCHED]".into(),
+            action: AdviceAction::Race {
+                phase: "entry".into(),
+                program_id: 80,
+                race_name: "Japan Cup".into(),
+                running_style: 0,
+                mandatory: false,
+                clock_limit: 18,
+            },
+            ..Default::default()
+        };
+        let (fire2, _) = should_invoke_llm(&sched, &st, 46, 5, pyr.as_ref(), &cfg, false);
+        assert!(!fire2);
+    }
+
+    #[test]
+    fn parses_natural_language_goal_prompts_and_loads_satono_career_goals() {
+        let mut bp = CareerBlueprint::default();
+        apply_goal_prompt(
+            &mut bp,
+            "satono diamond 1500/1200/1200/1000/1200 3/5/3+ Long S red burst T48/T72",
+        );
+        assert_eq!(bp.target_stats, [1500, 1200, 1200, 1000, 1200]);
+        assert_eq!(bp.target_goddess_levels, [3, 5, 3]);
+        assert_eq!(bp.target_distance, "Long S");
+        assert!(bp.prefer_red_anchors);
+
+        // Named stat style + range (800-1000+ guts)
+        let mut bp2 = CareerBlueprint::default();
+        apply_goal_prompt(
+            &mut bp2,
+            "CM24 Long S ace: 1500~ spd, 1200 stam, 1200+ pwr, 800-1000+ guts, 1200 wit, 4/4/3 goddesses",
+        );
+        assert_eq!(bp2.target_stats, [1500, 1200, 1200, 1000, 1200]);
+        assert_eq!(bp2.target_goddess_levels, [4, 4, 3]);
+
+        // Auto-loaded Satono Diamond (card_id 106701 -> chara 1067) career goals
+        let goals = catalog().career_goals_for_card(106701);
+        assert_eq!(goals.len(), 10);
+        assert!(goals.iter().any(|g| g.turn == 44)); // Kikuka Sho
+        assert!(goals.iter().any(|g| g.turn == 72)); // Arima Kinen
+    }
+}
