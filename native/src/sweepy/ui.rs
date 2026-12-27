@@ -180,6 +180,22 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
         let nxt = if pick == 1 { "parent_farmer" } else { "scoremaxxer" };
         update_config(|c| c.mode = nxt.into(), true, false);
     }
+    if cfg.mode != "parent_farmer" {
+        if toggle_row(
+            ui,
+            "##sw_force_sched",
+            &format!(
+                "Force race schedule in Scoremaxxer ({} races)",
+                cfg.parent_config.race_schedule.len()
+            ),
+            cfg.force_schedule_in_scoremaxxer,
+            w,
+        ) {
+            let nxt = !cfg.force_schedule_in_scoremaxxer;
+            update_config(|c| c.force_schedule_in_scoremaxxer = nxt, false, false);
+            reask_now();
+        }
+    }
 
     ui.dummy([0.0, 6.0]);
     if btn_primary(ui, "##sw_reask", "Re-ask Now") {
@@ -221,12 +237,19 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
         request_free_key();
     }
 
-    // Parent Farmer Configuration (when Parent Farmer mode active)
-    if cfg.mode == "parent_farmer" {
+    // Race Schedule Preset selector (shown in Parent Farmer mode OR when Force Schedule is on in Scoremaxxer)
+    if cfg.mode == "parent_farmer" || cfg.force_schedule_in_scoremaxxer {
         ui.dummy([0.0, 8.0]);
         ui.separator();
         ui.dummy([0.0, 4.0]);
-        ui.text_colored(GOLD, "Parent Farmer Settings (Grand Masters)");
+        ui.text_colored(
+            GOLD,
+            if cfg.mode == "parent_farmer" {
+                "Parent Farmer Settings (Grand Masters)"
+            } else {
+                "Forced Race Schedule (Scoremaxxer)"
+            },
+        );
 
         // Race Schedule Preset combo
         let cur_slug = cfg.parent_config.schedule_preset.as_str();
@@ -235,7 +258,11 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
             .iter()
             .find(|p| p.slug == cur_slug)
             .map(|p| p.label.as_str())
-            .unwrap_or("No Schedule (Free Train)");
+            .unwrap_or(if cfg.parent_config.race_schedule.is_empty() {
+                "No Schedule (Free Train)"
+            } else {
+                "Custom Schedule"
+            });
         ui.text_colored(DIM, &format!("Schedule: {} ({} races)", cur_label, cfg.parent_config.race_schedule.len()));
         ui.set_next_item_width((w - 12.0).max(180.0));
         if let Some(_tok) = ui.begin_combo("##sw_parent_preset", cur_label) {
@@ -249,13 +276,19 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                             c.parent_config.schedule_preset = slug;
                             c.parent_config.race_schedule = sched;
                         },
-                        true,
+                        cfg.mode == "parent_farmer",
                         false,
                     );
+                    if cfg.mode != "parent_farmer" {
+                        reask_now();
+                    }
                 }
             }
         }
+    }
 
+    // Parent Farmer Spark/Skill/Event Configuration (when Parent Farmer mode active)
+    if cfg.mode == "parent_farmer" {
         ui.dummy([0.0, 4.0]);
         let f_label = if cfg.parent_config.filter_preset == "all" {
             "Spark Filters (All)"
@@ -738,6 +771,25 @@ pub(crate) fn draw_hud_window(ui: &Ui) {
             if ui.small_button(mode_lbl) {
                 let nxt = if cfg.mode == "parent_farmer" { "scoremaxxer" } else { "parent_farmer" };
                 update_config(|c| c.mode = nxt.into(), true, false);
+            }
+            if cfg.mode != "parent_farmer" {
+                ui.same_line();
+                let sc_lbl = if cfg.force_schedule_in_scoremaxxer {
+                    format!("Sched:{}##sw_q_sc", cfg.parent_config.race_schedule.len())
+                } else {
+                    "Sched:OFF##sw_q_sc".into()
+                };
+                let sc_col = if cfg.force_schedule_in_scoremaxxer {
+                    [0.10, 0.36, 0.24, 1.0]
+                } else {
+                    [0.20, 0.22, 0.26, 1.0]
+                };
+                let _c = ui.push_style_color(StyleColor::Button, sc_col);
+                if ui.small_button(&sc_lbl) {
+                    let nxt = !cfg.force_schedule_in_scoremaxxer;
+                    update_config(|c| c.force_schedule_in_scoremaxxer = nxt, false, false);
+                    reask_now();
+                }
             }
             ui.same_line();
             let sk_lbl = if cfg.advise_skills { "Skills: ON##sw_q_sk" } else { "Skills: OFF##sw_q_sk" };

@@ -110,6 +110,7 @@ pub struct SweepyConfig {
     pub advise_skills: bool,
     pub auto_ask: bool,
     pub mode: String, // "scoremaxxer" | "parent_farmer"
+    pub force_schedule_in_scoremaxxer: bool,
     pub parent_config: ParentConfig,
     pub autoplay_dry_run: bool,
     pub autoplay_delay_ms: u64,
@@ -136,6 +137,7 @@ impl Default for SweepyConfig {
             advise_skills: false,
             auto_ask: true,
             mode: "scoremaxxer".into(),
+            force_schedule_in_scoremaxxer: false,
             parent_config: ParentConfig::default(),
             autoplay_dry_run: false,
             autoplay_delay_ms: 650,
@@ -2045,7 +2047,31 @@ fn run_decide_worker(
         }
     }
 
-    let adv = format_decision(&dec, &state_snapshot, burn_clocks);
+    let cfg_now = get_config();
+    let adv = apply_scoremaxxer_schedule_override(
+        format_decision(&dec, &state_snapshot, burn_clocks),
+        &state_snapshot,
+        turn,
+        &cfg_now,
+    );
+    if let AdviceAction::Race {
+        program_id: pid,
+        mandatory,
+        clock_limit,
+        ..
+    } = &adv.action
+    {
+        if *pid > 0 && !*mandatory {
+            if let Ok(mut ar) = shared_advised.lock() {
+                *ar = Some(AdvisedRace {
+                    turn,
+                    program_id: *pid,
+                    mandatory: false,
+                    target_rank: *clock_limit as i32,
+                });
+            }
+        }
+    }
     let log_line = if adv.subline.is_empty() {
         format!("T{turn}: {}", adv.headline)
     } else {
@@ -2054,6 +2080,86 @@ fn run_decide_worker(
     set_advice(adv);
     set_brain_status("ready", format!("T{turn} OK"));
     push_log(log_line);
+}
+
+/// Pure helper: when running Scoremaxxer with `force_schedule_in_scoremaxxer = true`, override
+/// normal Home commands (`Training` / `Rest` / `Outing` / `Infirmary`) on turns present in
+/// `parent_config.race_schedule` to enter that scheduled race — while never overriding Goddess
+/// Wisdom, mandatory goal races, events, or race results.
+pub(crate) fn apply_scoremaxxer_schedule_override(
+    advice: AdviceSnap,
+    state: &J,
+    turn: i64,
+    cfg: &SweepyConfig,
+) -> AdviceSnap {
+    if cfg.mode == "parent_farmer" || !cfg.force_schedule_in_scoremaxxer {
+        return advice;
+    }
+    let is_home_action = matches!(
+        advice.action,
+        AdviceAction::Training { .. }
+            | AdviceAction::Rest { .. }
+            | AdviceAction::Outing { .. }
+            | AdviceAction::Infirmary
+    );
+    if !is_home_action {
+        return advice;
+    }
+    let eff_turn = if turn > 0 {
+        turn
+    } else {
+        j_i64(state.get("chara_info").and_then(|c| c.get("turn")))
+    };
+    if eff_turn <= 0 {
+        return advice;
+    }
+    let Some(&pid) = cfg.parent_config.race_schedule.get(&eff_turn.to_string()) else {
+        return advice;
+    };
+    if pid <= 0 {
+        return advice;
+    }
+    // Respect `is_enable == 0` if `home_info.command_info_array` explicitly disables Race (401).
+    if let Some(race_row) = find_command_row(state, 401) {
+        if let Some(en) = race_row.get("is_enable").and_then(|v| v.as_i64()) {
+            if en == 0 {
+                return advice;
+            }
+        }
+    }
+    let info = catalog().races.get(&pid).cloned().unwrap_or(catalog::RaceInfo {
+        program_id: pid,
+        name: format!("Race #{pid}"),
+        grade: String::new(),
+        track: String::new(),
+        distance: 0,
+        ground: String::new(),
+    });
+    let mut meta_bits = Vec::new();
+    if !info.grade.is_empty() { meta_bits.push(info.grade.clone()); }
+    if !info.track.is_empty() { meta_bits.push(info.track.clone()); }
+    if info.distance > 0 { meta_bits.push(format!("{}m", info.distance)); }
+    if !info.ground.is_empty() { meta_bits.push(info.ground.clone()); }
+    let meta_str = meta_bits.join(" · ");
+    let subline = if meta_str.is_empty() {
+        "Forced schedule (Scoremaxxer)".into()
+    } else {
+        format!("{meta_str}  |  Forced schedule (Scoremaxxer)")
+    };
+    AdviceSnap {
+        category: "race".into(),
+        headline: format!("ENTER RACE: {} [SCHED]", info.name),
+        subline,
+        action: AdviceAction::Race {
+            phase: "entry".into(),
+            program_id: pid,
+            race_name: info.name,
+            running_style: 0,
+            mandatory: false,
+            clock_limit: if cfg.burn_clocks { 1 } else { 18 },
+        },
+        ..Default::default()
+    }
 }
 
 // ── Human-Readable Decision Formatter ────────────────────────────────────────
@@ -2720,5 +2826,59 @@ mod tests {
         assert!(cat.skill_name(200012).contains("Right-Handed"));
         let ev = cat.lookup_event_for_story(809001004, &[30021]).expect("override");
         assert!(ev.choices[0].summary.contains("WIT +5"));
+    }
+
+    #[test]
+    fn scoremaxxer_schedule_override_forces_scheduled_race_safely() {
+        let mut cfg = SweepyConfig::default();
+        cfg.mode = "scoremaxxer".into();
+        cfg.force_schedule_in_scoremaxxer = true;
+        cfg.parent_config.race_schedule.insert("46".into(), 78); // Mile Championship
+
+        let state = json!({"chara_info": {"turn": 46}});
+        let train = AdviceSnap {
+            category: "training".into(),
+            headline: "TRAIN SPEED".into(),
+            action: AdviceAction::Training {
+                facility_idx: 0,
+                command_id: 101,
+                is_summer: false,
+            },
+            ..Default::default()
+        };
+        let overridden = apply_scoremaxxer_schedule_override(train.clone(), &state, 46, &cfg);
+        assert!(overridden.headline.contains("[SCHED]"));
+        assert!(matches!(
+            overridden.action,
+            AdviceAction::Race {
+                program_id: 78,
+                mandatory: false,
+                ..
+            }
+        ));
+
+        // Never overrides Goddess Wisdom (let Wisdom fire first on the same turn!)
+        let wisdom = AdviceSnap {
+            category: "wisdom".into(),
+            headline: "ACTIVATE GODDESS WISDOM".into(),
+            action: AdviceAction::Wisdom,
+            ..Default::default()
+        };
+        let keep_w = apply_scoremaxxer_schedule_override(wisdom, &state, 46, &cfg);
+        assert_eq!(keep_w.action, AdviceAction::Wisdom);
+
+        // Does not override on unscheduled turns (e.g. Senior Summer T61)
+        let keep_t61 = apply_scoremaxxer_schedule_override(
+            train.clone(),
+            &json!({"chara_info": {"turn": 61}}),
+            61,
+            &cfg,
+        );
+        assert!(matches!(keep_t61.action, AdviceAction::Training { .. }));
+
+        // Does not override when toggle is OFF
+        cfg.force_schedule_in_scoremaxxer = false;
+        let keep_off = apply_scoremaxxer_schedule_override(train, &state, 46, &cfg);
+        assert!(matches!(keep_off.action, AdviceAction::Training { .. }));
     }
 }
