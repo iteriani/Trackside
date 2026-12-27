@@ -62,6 +62,7 @@ pub(crate) const BTN_HI: [f32; 4] = [0.176, 0.200, 0.227, 1.0]; // #2d333a
 
 // Menu chrome.
 const SIDEBAR_BG: [f32; 4] = [0.063, 0.071, 0.078, 1.0]; // #101214 (recessed tab bar / footer)
+#[allow(dead_code)]
 const CARD_BG: [f32; 4] = [0.106, 0.118, 0.133, 0.98];   // #1b1e22
 const TRACK_BG: [f32; 4] = [0.063, 0.071, 0.078, 1.0];   // #101214
 #[allow(dead_code)]
@@ -455,7 +456,6 @@ pub struct HeavenOverlay {
     show: bool,
     toggle_was_down: bool, // edge-detect the menu key so holding it doesn't toggle repeatedly
     tab: usize, // selected sidebar category
-    prev_tab: usize, // last frame's tab — detects switches to trigger the content fade-in
     preview_tab: Option<String>, // preview host only: tab to select on the first frame (by name)
     rail_right: bool,
     relayout: bool,
@@ -583,7 +583,6 @@ impl HeavenOverlay {
             show: preview_open.is_some(),
             toggle_was_down: false,
             tab: 0,
-            prev_tab: 0,
             preview_tab: preview_open,
             rail_right: crate::settings::rail_right(),
             relayout: true, // snap to the rail on first frame
@@ -1259,7 +1258,6 @@ impl HeavenOverlay {
         if let Some(name) = self.preview_tab.take() {
             if let Some(i) = tabs.iter().position(|t| t.eq_ignore_ascii_case(&name)) {
                 self.tab = i;
-                self.prev_tab = i;
             }
         }
         if self.tab >= tabs.len() {
@@ -1281,11 +1279,6 @@ impl HeavenOverlay {
         let fps_on = &mut self.fps_on;
         let fps_val = &mut self.fps_val;
         let ui_tempo_val = &mut self.ui_tempo_val;
-        // A tab switch (from last frame) resets the content fade-in to 0.
-        if self.tab != self.prev_tab {
-            anim_set("tab_fade", 0.0);
-            self.prev_tab = self.tab;
-        }
         let tab = &mut self.tab;
         // (FRAME_DT is published at the top of render — see the wall-clock block — so windows
         // that draw with the menu CLOSED animate in real time too.)
@@ -1320,7 +1313,6 @@ impl HeavenOverlay {
 
                 let stripe_h = 4.0 * s;
                 let hdr_h = 36.0 * s;
-                let footer_h = 24.0 * s;
                 let pad_x = 16.0 * s;
 
                 // ── 1. Top 4px silk accent bar + compact header strip ──
@@ -1476,12 +1468,9 @@ impl HeavenOverlay {
                         .build();
                 }
 
-                // ── 3. Content area with smooth fade + rise transition ──
-                let page_top = [p0[0], tab_bar_y1 + 1.0];
+                // ── 3. Content area (instant swap, no window fade/rise) ──
                 let content_w = wsz[0] - pad_x * 2.0;
-                let page_h = (wsz[1] - (tab_bar_y1 - p0[1]) - footer_h - 1.0).max(80.0);
-                let fade = anim_step("tab_fade", 1.0, 16.0);
-                let rise = (1.0 - fade) * 6.0 * s;
+                let page_h = (wsz[1] - (tab_bar_y1 - p0[1]) - 1.0).max(80.0);
 
                 ui.set_cursor_screen_pos([p0[0] + pad_x, tab_bar_y1 + 1.0]);
                 let _cardbg = ui.push_style_color(StyleColor::ChildBg, [0.0, 0.0, 0.0, 0.0]);
@@ -1489,9 +1478,6 @@ impl HeavenOverlay {
                 ui.child_window("##page")
                     .size([content_w, page_h])
                     .build(|| {
-                    if rise > 0.1 {
-                        ui.dummy([0.0, rise]);
-                    }
                     let cw = ui.content_region_avail()[0] - 2.0;
                     let sel_name = tabs[*tab];
                     for mt in menu.iter().filter(|t| t.name == sel_name) {
@@ -1833,38 +1819,6 @@ impl HeavenOverlay {
                         }
                     }
                 });
-                // Content fade-in scrim during tab switch
-                if fade < 0.999 {
-                    ui.get_window_draw_list()
-                        .add_rect(
-                            page_top,
-                            [p0[0] + wsz[0], p0[1] + wsz[1] - footer_h],
-                            [PANEL_BG[0], PANEL_BG[1], PANEL_BG[2], (1.0 - fade) * 0.85],
-                        )
-                        .filled(true)
-                        .build();
-                }
-
-                // ── 4. Compact footer strip ──
-                {
-                    let fy0 = p0[1] + wsz[1] - footer_h;
-                    let dl = ui.get_window_draw_list();
-                    dl.add_rect([p0[0], fy0], [p0[0] + wsz[0], p0[1] + wsz[1]], SIDEBAR_BG)
-                        .filled(true)
-                        .rounding(6.0)
-                        .round_top_left(false)
-                        .round_top_right(false)
-                        .build();
-                    dl.add_line([p0[0], fy0], [p0[0] + wsz[0], fy0], HAIRLINE)
-                        .thickness(1.0)
-                        .build();
-                    let fy = fy0 + (footer_h - ui.text_line_height()) * 0.5;
-                    let left = format!("{} to toggle", MENU_KEYS[menu_key_idx()].0);
-                    let right = "trackside.dll \u{00b7} API v2";
-                    dl.add_text([p0[0] + pad_x, fy], DIM, &left);
-                    let rw = ui.calc_text_size(right)[0];
-                    dl.add_text([p0[0] + wsz[0] - pad_x - rw, fy], DIM, right);
-                }
                 persist_window(ui, "menu"); // remember a user-resized menu size forever
             });
     }
@@ -2366,40 +2320,27 @@ thread_local! {
 /// as a single streamlined card. `first`/`last` mark the ends of the current tab's list.
 /// Section frame. The body is indented `CARD_PAD` on the left and receives the INNER width so it
 /// can leave the same margin on the right - it used to get the full width and ran to the edge.
-const CARD_PAD: f32 = 16.0;
-fn card<F: FnOnce(f32)>(ui: &Ui, w: f32, key: &'static str, first: bool, last: bool, body: F) {
+const CARD_PAD: f32 = 0.0;
+fn card<F: FnOnce(f32)>(ui: &Ui, w: f32, key: &'static str, first: bool, _last: bool, body: F) {
     let k = zk(ui);
     let start = ui.cursor_screen_pos();
     let cached = CARD_H.with(|m| m.borrow().get(key).copied()).unwrap_or(60.0);
-    let end = [start[0] + w, start[1] + cached];
-    {
-        let dl = ui.get_window_draw_list();
-        if first || last {
-            dl.add_rect(start, end, CARD_BG)
-                .filled(true)
-                .rounding(6.0 * k)
-                .round_top_left(first)
-                .round_top_right(first)
-                .round_bot_left(last)
-                .round_bot_right(last)
-                .build();
-        } else {
-            dl.add_rect(start, end, CARD_BG).filled(true).build();
-        }
-        if !first {
-            dl.add_line(
-                [start[0] + 16.0 * k, start[1]],
-                [end[0] - 16.0 * k, start[1]],
+    let _end = [start[0] + w, start[1] + cached];
+    if !first {
+        ui.get_window_draw_list()
+            .add_line(
+                [start[0], start[1]],
+                [start[0] + w, start[1]],
                 HAIRLINE,
             )
             .thickness(1.0)
             .build();
-        }
     }
-    ui.set_cursor_screen_pos([start[0] + CARD_PAD * k, start[1] + 14.0 * k]);
+    let top_pad = if first { 4.0 * k } else { 14.0 * k };
+    ui.set_cursor_screen_pos([start[0] + CARD_PAD * k, start[1] + top_pad]);
     let inner = w - CARD_PAD * k * 2.0;
     ui.group(|| body(inner));
-    let measured = (ui.item_rect_max()[1] - start[1]) + 14.0 * k;
+    let measured = (ui.item_rect_max()[1] - start[1]) + 12.0 * k;
     CARD_H.with(|m| {
         m.borrow_mut().insert(key, measured);
     });
@@ -2417,14 +2358,14 @@ pub(crate) fn zk(ui: &Ui) -> f32 {
     if base > 0.0 { ui.current_font_size() / base } else { 1.0 }
 }
 
-/// Section header: clean sentence-case accent title + 1px hairline divider.
+/// Section header: clean sentence-case title + 1px hairline divider.
 fn section(ui: &Ui, _icon_font: Option<imgui::FontId>, _glyph: &str, title: &str, w: f32) {
     let k = zk(ui);
     if let Some(tf) = TITLE_FONT.with(|c| c.get()) {
         let _t = ui.push_font(tf);
-        ui.text_colored(accent_hi(), title);
+        ui.text_colored(TEXT, title);
     } else {
-        ui.text_colored(accent_hi(), title);
+        ui.text_colored(TEXT, title);
     }
     let aw = w.min(ui.content_region_avail()[0]);
     let p = ui.cursor_screen_pos();
