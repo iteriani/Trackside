@@ -1878,10 +1878,10 @@ CORE DECISION PHILOSOPHY:
      - Aim to enter Classic Late Dec (T48 -> WBC), Senior Late Dec (T72 -> Super WBC), and Finale (T78) with a ready RED burst (+35% Race Bonus, +50 Energy, Lv6 facilities).
      - NEVER pop a ready RED burst when turns_until_red_anchor <= 4 (impossible to rebuild 8 fragments!).
      - Lock Slot 1 / Slot 5 RED in T43-47, T65-71, T73-77 when a decent Red training exists, without throwing away monster +30 stat+SP rainbows.
-  3. GODDESS LEVEL BALANCING & TARGETS (Y1 1/1/1 -> Y2 2/2/2 -> End R:5 / B:3+ / Y:3):
-     - CRITICAL MILESTONE ORDER: Hit balanced 1/1/1 by end of Year 1 (T24), balanced 2/2/2 by end of Year 2 (T48), and 3/3/3 by T72 BEFORE stacking any single color to Lv4-5! Do NOT reach R:2/B:5/Y:2 while Red or Yellow is stuck at Lv2!
-     - Once balanced milestones are met, push the Blueprint's target goddess levels (typically R:5 / B:3+ / Y:3 for max Red bursts & Wisdom of the Sun).
-     - Use Slot 1 & Slot 5 fragments to steer toward `lagging_colors` / Blueprint deficits instead of over-stacking an already-satisfied color.
+  3. GODDESS LEVEL BALANCING & TARGETS (Guideline: Y1 ~1/1/1 -> Y2 ~2/2/2 -> End ~R:5 / B:3+ / Y:3):
+     - SOFT GUIDELINE (NOT a hard rule): Generally aim for balanced 1/1/1 by Y1 (T24), 2/2/2 by Y2 (T48), and 3/3/3 by T72, finishing around your Blueprint target (e.g. R:5 / B:3+ / Y:3).
+     - It is totally fine to be temporarily behind on Red mid-career because T48, T72, and T78 Red anchors naturally supply 3 guaranteed Red levels — NEVER throw away strong trainings or high-EV Blue/Yellow bursts just to force strict symmetry!
+     - Use Slot 1 & Slot 5 fragments as a tiebreaker/steer toward `lagging_colors` or Blueprint deficits when training EV is close.
      - Blue Burst buffs training + hints + SP and guarantees Ancestors proc; NEVER pop Blue or Yellow on a race turn!
   4. ENERGY, PRE-SUMMER PREP & ANCESTORS DATES:
      - Pre-Summer (T35-36 before Summer 1, T59-60 before Summer 2): Enter Summer healthy (>=75 energy unless ready Red burst refills +50).
