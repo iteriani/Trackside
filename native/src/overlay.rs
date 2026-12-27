@@ -4364,24 +4364,23 @@ fn draw_plugin_huds(ui: &Ui) {
         } else {
             360.0
         };
+        let target_w = base_w * d;
         let win_key = format!("phud_{id}");
         let saved = crate::settings::win_rect(&win_key);
-        let default_x = (dw - base_w * d - 24.0).max(16.0);
+        let default_x = (dw - target_w - 24.0).max(16.0);
         let default_y = (80.0 + (idx as f32) * 32.0).min((dh - 160.0).max(16.0));
         let (px, py) = saved.map(|r| (r[0], r[1])).unwrap_or((default_x, default_y));
-        let sw = saved
-            .filter(|r| r[2] > 120.0)
-            .map(|r| r[2])
-            .unwrap_or(base_w * d);
         let win_label = format!("{}##phud_{id}", hud.title);
         ui.window(&win_label)
             .position([px, py], Condition::FirstUseEver)
-            .size([sw, 0.0], Condition::FirstUseEver)
+            .size_constraints([target_w, 0.0], [target_w, (dh * 0.85).max(240.0)])
             .always_auto_resize(true)
             .title_bar(false)
             .scroll_bar(false)
             .build(|| {
-                let s = (ui.window_size()[0] / base_w).clamp(0.75, 2.0);
+                // Keep font scale tied strictly to display DPI (not window_size()[0])
+                // so always_auto_resize can't trigger a runaway zoom loop.
+                let s = d;
                 ui.set_window_font_scale(s);
                 let cw = ui.content_region_avail()[0].max(160.0 * s);
                 panel_title(ui, &hud.title);
@@ -4412,8 +4411,6 @@ fn draw_plugin_huds(ui: &Ui) {
                                 let est_w = ui.calc_text_size(&chip.text)[0] + 16.0 * s;
                                 if ci > 0 && cur_x + est_w <= right_x {
                                     ui.same_line_with_spacing(0.0, 6.0 * s);
-                                } else if ci > 0 {
-                                    cur_x = start_x;
                                 }
                                 let (plate, ink, brd) = if chip.highlight {
                                     (crate::theme::accent_a(0.18), accent_hi(), Some(accent()))
@@ -4432,19 +4429,53 @@ fn draw_plugin_huds(ui: &Ui) {
                         }
                         HudBlock::Buttons { items } => {
                             ui.dummy([0.0, 4.0 * s]);
+                            let start_x = ui.cursor_screen_pos()[0];
+                            let right_x = start_x + cw;
+                            let mut cur_x = start_x;
+                            let (bpad, bh) = (10.0 * s, 26.0 * s);
                             for (bi2, b) in items.iter().enumerate() {
-                                if bi2 > 0 {
+                                let ts = ui.calc_text_size(&b.label);
+                                let bw = ts[0] + bpad * 2.0;
+                                if bi2 > 0 && cur_x + bw <= right_x {
                                     ui.same_line_with_spacing(0.0, 6.0 * s);
                                 }
                                 let bid = format!("##phud_{id}_{bi}_{bi2}");
-                                let clicked = if b.primary {
-                                    btn_primary_sized(ui, &bid, &b.label, 28.0 * s)
+                                let bp = ui.cursor_screen_pos();
+                                let clicked = ui.invisible_button(&bid, [bw, bh]);
+                                let hov = ui.is_item_hovered();
+                                let dl = ui.get_window_draw_list();
+                                if b.primary {
+                                    let fill = if hov { accent_hi() } else { accent() };
+                                    dl.add_rect(bp, [bp[0] + bw, bp[1] + bh], fill)
+                                        .filled(true)
+                                        .rounding(6.0 * s)
+                                        .build();
+                                    dl.add_text(
+                                        [bp[0] + bpad, bp[1] + (bh - ts[1]) * 0.5],
+                                        crate::theme::on_accent(),
+                                        &b.label,
+                                    );
                                 } else {
-                                    btn(ui, &bid, &b.label)
-                                };
+                                    let fill = if hov { BTN_HI } else { BTN_BG };
+                                    let brd = if hov { HAIRLINE_HI } else { [1.0, 1.0, 1.0, 0.10] };
+                                    dl.add_rect(bp, [bp[0] + bw, bp[1] + bh], fill)
+                                        .filled(true)
+                                        .rounding(6.0 * s)
+                                        .build();
+                                    dl.add_rect(bp, [bp[0] + bw, bp[1] + bh], brd)
+                                        .rounding(6.0 * s)
+                                        .thickness(1.0)
+                                        .build();
+                                    dl.add_text(
+                                        [bp[0] + bpad, bp[1] + (bh - ts[1]) * 0.5],
+                                        TEXT,
+                                        &b.label,
+                                    );
+                                }
                                 if clicked {
                                     plugin_api::dispatch_action(&id, &b.action);
                                 }
+                                cur_x = bp[0] + bw + 6.0 * s;
                             }
                         }
                     }
