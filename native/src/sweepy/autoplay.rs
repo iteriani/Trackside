@@ -634,6 +634,21 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
         }
     }
 
+    // 0a2) Full-screen Goal Cleared / GM Race Schedule banners (`WithoutFrame/.../ButtonCommon`)
+    //      Must run BEFORE `StoryView(Clone)/TouchSprite` because `StoryView` stays alive behind them!
+    if let Some(b) = find_btn(btns, |b| {
+        b.path.contains("DialogCanvas")
+            && b.path.contains("WithoutFrame")
+            && b.name == "ButtonCommon"
+            && (b.path.contains("DialogSingleModeRouteClear")
+                || b.path.contains("DialogSingleModeScenarioVenusScenarioRaceList"))
+    }) {
+        if press_or_click_live(b, "Goal / Schedule Banner Next") {
+            set_status("Dismissing goal banner");
+            return true;
+        }
+    }
+
     // 0b) Handle Grand Masters Goddess Wisdom popups/dialogs first — STRICTLY scoped to each
     //     dialog's OWN enclosing `DialogCommon(Clone)` so a stacked confirmation dialog NEVER
     //     clicks the buried Insight Tree's ButtonRight, and a closing/pooled Wisdom dialog NEVER
