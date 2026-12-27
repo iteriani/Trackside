@@ -1,0 +1,2384 @@
+//! Native in-process Sweepy Career Autoplay for Trackside (Grand Masters & Grand Live).
+//!
+//! Drives the game's live `Gallop.ButtonCommon` instances directly on the Unity main thread
+//! (observed via `skip::result::on_button_update`, paced and dispatched from `ui_tempo::update_hook`
+//! under `seh::guard_void`). Never moves the OS mouse cursor, never uses OCR, and strictly ignores
+//! Steam's right-hand sidebar (`RightUIRoot` / `RightDialogBaseRoot` / `SteamBigRoot`).
+//!
+//! Safety rails:
+//!   - Always starts **OFF** at boot (never clicks unexpectedly on launch).
+//!   - Global **F8** toggle hotkey + HUD & menu buttons.
+//!   - Automatically pauses on Finish, Skill Buy, Skill Evolution, Minigame, Alarm Clock warning,
+//!     Continue/Retry dialogs, Skill Learning screen, Retire confirmation, Error dialogs, or
+//!     unrecognized/stuck screens (logging every play-pane live button path for diagnostics).
+//!   - Dry-run mode logs exact matched buttons without clicking.
+//!   - Suppressed automatically when Streamer Mode is active.
+
+#![allow(dead_code)]
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use crate::il2cpp;
+use crate::pruner::bridge::{invoke0, plain_string, unbox_i64};
+use crate::sweepy::{get_config, AdviceAction, AdviceSnap};
+use crate::tools::now_ms;
+
+// ── Public state & controls ──────────────────────────────────────────────────
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static F8_WAS_DOWN: AtomicBool = AtomicBool::new(false);
+
+static ADVICE_GEN: AtomicU64 = AtomicU64::new(0);
+static STATE_GEN: AtomicU64 = AtomicU64::new(0);
+
+static LAST_ACTION_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_PROGRESS_MS: AtomicU64 = AtomicU64::new(0);
+static RACE_SKIP_SEEN_MS: AtomicU64 = AtomicU64::new(0);
+
+const SETTLE_MS: u64 = 250;
+const LEARN_AFTER_MS: u64 = 5_000;
+const STUCK_PAUSE_MS: u64 = 16_000;
+const BTN_FRESH_MS: u64 = 600;
+
+#[derive(Debug, Clone)]
+struct PendingAdvice {
+    gen: u64,
+    state_gen_at_receipt: u64,
+    turn: i64,
+    scenario_id: i64,
+    running_style: i64,
+    advice: AdviceSnap,
+}
+
+#[derive(Debug, Clone)]
+struct LiveBtn {
+    ptr: usize,
+    name: String,
+    path: String,
+    last_ms: u64,
+}
+
+#[derive(Debug, Default)]
+struct DriverState {
+    pending: Option<PendingAdvice>,
+    status: String,
+    last_state_gen_seen: u64,
+    selected_race_pid: i64,
+    selected_race_gen: u64,
+    style_changed_gen: u64,
+    steps_on_state_gen: u32,
+    /// Cached Transform paths for every `ButtonCommon` seen recently (keyed by pointer).
+    path_cache: HashMap<usize, (String, String)>,
+    /// Live play-pane buttons seen in the last `BTN_FRESH_MS` (excludes Steam's RightUIRoot!).
+    live_buttons: HashMap<usize, LiveBtn>,
+    /// Diagnostic log dedup when stuck on an unrecognized screen.
+    learned_paths: HashSet<String>,
+}
+
+fn driver() -> &'static Mutex<DriverState> {
+    static ST: OnceLock<Mutex<DriverState>> = OnceLock::new();
+    ST.get_or_init(|| Mutex::new(DriverState::default()))
+}
+
+fn alog(msg: &str) {
+    crate::tools::log(&format!("[sweepy-auto] {msg}"));
+}
+
+fn set_status(s: impl Into<String>) {
+    if let Ok(mut g) = driver().lock() {
+        g.status = s.into();
+    }
+}
+
+pub fn is_enabled() -> bool {
+    if crate::settings::streamer_mode() {
+        return false;
+    }
+    ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn status() -> String {
+    driver().lock().map(|g| g.status.clone()).unwrap_or_default()
+}
+
+pub fn set_enabled(on: bool, reason: &str) {
+    if on && crate::settings::streamer_mode() {
+        set_status("Blocked by Streamer Mode");
+        return;
+    }
+    let prev = ENABLED.swap(on, Ordering::SeqCst);
+    let now = now_ms();
+    if on {
+        LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
+        LAST_ACTION_MS.store(0, Ordering::Relaxed);
+        RACE_SKIP_SEEN_MS.store(0, Ordering::Relaxed);
+        if let Ok(mut g) = driver().lock() {
+            g.steps_on_state_gen = 0;
+            g.selected_race_pid = 0;
+            g.selected_race_gen = 0;
+            g.style_changed_gen = 0;
+            g.path_cache.clear();
+            g.live_buttons.clear();
+            g.learned_paths.clear();
+            g.status = if get_config().autoplay_dry_run {
+                "Dry-run active (logs only)".into()
+            } else {
+                "Active — waiting for screen".into()
+            };
+        }
+        if !prev {
+            alog(&format!("ENABLED ({reason})"));
+        }
+    } else {
+        if let Ok(mut g) = driver().lock() {
+            g.path_cache.clear();
+            g.live_buttons.clear();
+            g.learned_paths.clear();
+            g.status = if reason.is_empty() {
+                "Off".into()
+            } else {
+                format!("Paused: {reason}")
+            };
+        }
+        if prev {
+            alog(&format!("DISABLED ({reason})"));
+        }
+    }
+}
+
+pub fn toggle(reason: &str) {
+    set_enabled(!ENABLED.load(Ordering::Relaxed), reason);
+}
+
+pub fn notify_advice(advice: AdviceSnap, turn: i64, scenario_id: i64, running_style: i64) {
+    let gen = ADVICE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let sg = STATE_GEN.load(Ordering::Relaxed);
+    let now = now_ms();
+    LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
+    if let Ok(mut g) = driver().lock() {
+        g.pending = Some(PendingAdvice {
+            gen,
+            state_gen_at_receipt: sg,
+            turn,
+            scenario_id,
+            running_style,
+            advice,
+        });
+        g.steps_on_state_gen = 0;
+        g.learned_paths.clear();
+    }
+}
+
+pub fn notify_state_advanced() {
+    let sg = STATE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let now = now_ms();
+    LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
+    if let Ok(mut g) = driver().lock() {
+        g.last_state_gen_seen = sg;
+        g.steps_on_state_gen = 0;
+        g.selected_race_pid = 0;
+        g.path_cache.clear();
+        g.live_buttons.clear();
+        g.learned_paths.clear();
+    }
+}
+
+/// Pure decision helper: does this action require an automatic safety pause?
+pub(crate) fn manual_pause_reason(action: &AdviceAction) -> Option<String> {
+    match action {
+        AdviceAction::ManualPause { reason } => Some(reason.clone()),
+        AdviceAction::RacePrediction {
+            predicted_rank,
+            clock_limit,
+            alarm_clock: true,
+        } => Some(format!(
+            "Alarm Clock needed! Predicted P{predicted_rank} (goal <= P{clock_limit})"
+        )),
+        _ => None,
+    }
+}
+
+/// Filter out Steam's right-hand sidebar (Jukebox, Log, SteamBandMenu, Event Reward helper).
+pub(crate) fn is_right_sidebar_path(path: &str) -> bool {
+    path.contains("RightUIRoot")
+        || path.contains("RightDialogBaseRoot")
+        || path.contains("RightDialogCanvas")
+        || path.contains("SteamBigRoot")
+        || path.contains("SteamBandMenu")
+        || path.contains("JukeBoxRoot")
+        || path.contains("SingleModeLogDialog")
+        || path.contains("DialogSingleModeStoryChoiceReward")
+}
+
+// ── Per-button live observer (main thread, from skip::result::on_button_update) ──
+
+/// Called from `Gallop.ButtonCommon.Update`. Costs a single atomic load when autoplay is OFF.
+pub fn on_button_update(btn: *mut c_void) {
+    if !ENABLED.load(Ordering::Relaxed) || btn.is_null() || crate::hooks::in_heaven() {
+        return;
+    }
+    if crate::settings::streamer_mode() {
+        return;
+    }
+    let key = btn as usize;
+    let now = now_ms();
+
+    // Fast path: reuse cached (name, path) for the current screen (cleared on every server
+    // response / screen transition). NEVER trust `ui_input::button_name()` here because its
+    // global NAME_CACHE can hold stale names for GC-recycled ButtonCommon pointers after a race
+    // (which caused `HolidayButton` to masquerade as `TrainingButton`!). Always derive `name`
+    // directly from the live Transform path leaf!
+    let cached = driver()
+        .lock()
+        .ok()
+        .and_then(|g| g.path_cache.get(&key).cloned());
+    let (name, path) = match cached {
+        Some(pair) => pair,
+        None => {
+            let p = unsafe { bridge::object_path(btn) };
+            if p.is_empty() {
+                return;
+            }
+            let n = p.rsplit('/').next().unwrap_or("").to_string();
+            if n.is_empty() {
+                return;
+            }
+            if let Ok(mut g) = driver().lock() {
+                if g.path_cache.len() > 512 {
+                    g.path_cache.clear();
+                }
+                g.path_cache.insert(key, (n.clone(), p.clone()));
+            }
+            (n, p)
+        }
+    };
+
+    // Never track or click buttons inside Steam's right-hand sidebar!
+    if is_right_sidebar_path(&path) {
+        return;
+    }
+
+    // Fast path: in-race live Skip button (`Btn_skip` on Landscape Steam, or non-paddock `RaceSkipButton`).
+    // IMPORTANT: Do NOT return early for Paddock's `RaceSkipButton` ("View Results") — it must be
+    // recorded in `live_buttons` so `drive_paddock_if_present` can click View Results instead of Start Race!
+    let is_live_race_skip = name == "Btn_skip"
+        || (name.contains("RaceSkipButton") && !path.to_ascii_lowercase().contains("paddock"));
+    if is_live_race_skip {
+        let should_skip_race = driver()
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.pending.as_ref().map(|p| {
+                    matches!(
+                        p.advice.action,
+                        AdviceAction::RacePrediction {
+                            alarm_clock: false,
+                            ..
+                        } | AdviceAction::Race { .. }
+                            | AdviceAction::VenusRace { .. }
+                    )
+                })
+            })
+            .unwrap_or(false);
+        if should_skip_race {
+            let first = RACE_SKIP_SEEN_MS.load(Ordering::Relaxed);
+            if first == 0 {
+                RACE_SKIP_SEEN_MS.store(now, Ordering::Relaxed);
+            } else if now >= first + SETTLE_MS
+                && now >= LAST_ACTION_MS.load(Ordering::Relaxed) + 900
+            {
+                if click_button_or_dry(btn, &format!("Live Race Skip [{name}]")) {
+                    LAST_ACTION_MS.store(now, Ordering::Relaxed);
+                    LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
+                    RACE_SKIP_SEEN_MS.store(0, Ordering::Relaxed);
+                    set_status("Skipped live race (>>|)");
+                }
+            }
+        }
+    }
+
+    let overdue = now >= LAST_PROGRESS_MS.load(Ordering::Relaxed) + LEARN_AFTER_MS;
+    if let Ok(mut g) = driver().lock() {
+        if g.live_buttons.len() > 256 {
+            g.live_buttons.retain(|_, b| now.saturating_sub(b.last_ms) <= BTN_FRESH_MS);
+        }
+        g.live_buttons.insert(
+            key,
+            LiveBtn {
+                ptr: key,
+                name,
+                path: path.clone(),
+                last_ms: now,
+            },
+        );
+        if overdue && g.learned_paths.len() < 48 && g.learned_paths.insert(path.clone()) {
+            alog(&format!("[stuck-probe] play button: {path}"));
+        }
+    }
+}
+
+// ── Main-thread driver pump (called from ui_tempo::update_hook under SEH guard) ──
+
+fn poll_f8_hotkey() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8};
+    let down = unsafe { (GetAsyncKeyState(VK_F8 as i32) as u16 & 0x8000) != 0 };
+    let was = F8_WAS_DOWN.swap(down, Ordering::Relaxed);
+    if down && !was {
+        toggle("F8 hotkey");
+    }
+}
+
+pub fn pump() {
+    poll_f8_hotkey();
+
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if crate::settings::streamer_mode() {
+        set_enabled(false, "Streamer Mode enabled");
+        return;
+    }
+    if !il2cpp::ready() || crate::hooks::in_heaven() || crate::ui_input::BUSY.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let now = now_ms();
+    let cfg = get_config();
+    let delay_ms = cfg.autoplay_delay_ms.clamp(250, 3000);
+    if now < LAST_ACTION_MS.load(Ordering::Relaxed) + delay_ms {
+        return;
+    }
+
+    let (pending, live_btns) = match driver().lock() {
+        Ok(mut g) => {
+            g.live_buttons
+                .retain(|_, b| now.saturating_sub(b.last_ms) <= BTN_FRESH_MS);
+            let btns: Vec<LiveBtn> = g.live_buttons.values().cloned().collect();
+            (g.pending.clone(), btns)
+        }
+        Err(_) => return,
+    };
+    let Some(pend) = pending else {
+        set_status("Active — waiting for Sweepy");
+        return;
+    };
+
+    // 1) Immediate safety pause checks on the advice itself
+    if let Some(reason) = manual_pause_reason(&pend.advice.action) {
+        set_enabled(false, &reason);
+        return;
+    }
+    if matches!(pend.advice.action, AdviceAction::None | AdviceAction::Searching) {
+        set_status("Waiting for Sweepy decision...");
+        return;
+    }
+
+    // 2) Stuck watchdog — pause cleanly and leave `[stuck-probe]` button paths in the log
+    let idle_ms = now.saturating_sub(LAST_PROGRESS_MS.load(Ordering::Relaxed));
+    if idle_ms >= STUCK_PAUSE_MS {
+        alog(&format!(
+            "Stuck for {idle_ms}ms on '{}' — pausing cleanly ({} live play-pane buttons; see [stuck-probe] above)",
+            pend.advice.headline,
+            live_btns.len()
+        ));
+        set_enabled(false, "Stuck — check log / continue manually");
+        return;
+    }
+
+    // 3) Live danger screen checks (error dialogs, alarm clock/continue, skill learning, retire)
+    if let Some(danger) = check_danger_screens(&live_btns) {
+        set_enabled(false, &danger);
+        return;
+    }
+
+    // 4) Execute one paced UI step toward `pend.advice.action`
+    let acted = unsafe { execute_one_step(&pend, &live_btns) };
+    if acted {
+        LAST_ACTION_MS.store(now, Ordering::Relaxed);
+        if let Ok(mut g) = driver().lock() {
+            g.steps_on_state_gen = g.steps_on_state_gen.saturating_add(1);
+            if g.steps_on_state_gen == 1 {
+                LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn check_danger_screens(live_btns: &[LiveBtn]) -> Option<String> {
+    // 1) Check live play-pane button paths for critical modals/screens
+    for b in live_btns {
+        let pl = b.path.to_ascii_lowercase();
+        if pl.contains("routecontinue")
+            || pl.contains("racecontinue")
+            || pl.contains("scenariofree_racecontinue")
+        {
+            return Some("Alarm Clock / Continue dialog — decide manually".into());
+        }
+        if pl.contains("singlemodeskilllearningview") || pl.contains("skilllearningview") {
+            return Some("Skill Learning screen open".into());
+        }
+        if pl.contains("dialogsinglemodedeleteconfirm") || pl.contains("dialogdecideretire") {
+            return Some("Retire confirmation dialog open".into());
+        }
+        if pl.contains("dialogerror") || pl.contains("errordialog") {
+            return Some("Game error dialog open".into());
+        }
+    }
+    // 2) Also check DialogManager.get_IsShowErrorDialog() & Continue MonoBehaviours
+    unsafe { bridge::check_danger_screens() }
+}
+
+fn click_button_or_dry(btn: *mut c_void, label: &str) -> bool {
+    if btn.is_null() {
+        return false;
+    }
+    if get_config().autoplay_dry_run {
+        alog(&format!("[DRY-RUN] would click {label}"));
+        set_status(format!("[DRY] {label}"));
+        return true;
+    }
+    let ok = unsafe { crate::ui_input::click_now(btn) };
+    if ok {
+        alog(&format!("clicked {label}"));
+    }
+    ok
+}
+
+/// Invoke `UnityEngine.UI.Button.Press()` (or `get_onClick().Invoke()`) on a `ButtonCommon`,
+/// bypassing `PointerEventData` screen-coordinate / `IsSameTappedButton` hit-test checks while
+/// still respecting `ButtonCommon.IsLock()`.
+unsafe fn press_ui_button_or_dry(btn: *mut c_void, label: &str) -> bool {
+    if btn.is_null() || crate::ui_input::BUSY.load(Ordering::Relaxed) {
+        return false;
+    }
+    let k = il2cpp::object_class(btn as il2cpp::Object);
+    if unbox_i64(invoke0(btn, k, "IsLock")).unwrap_or(0) != 0 {
+        return false;
+    }
+    if get_config().autoplay_dry_run {
+        alog(&format!("[DRY-RUN] would Button.Press {label}"));
+        set_status(format!("[DRY] {label}"));
+        return true;
+    }
+    crate::ui_input::BUSY.store(true, Ordering::SeqCst);
+    let mut fired = false;
+    // 1) Try UnityEngine.UI.Button.get_onClick().Invoke()
+    let on_click = invoke0(btn, k, "get_onClick");
+    if !on_click.is_null() {
+        let m_inv = bridge::method_on_instance(on_click, "Invoke", 0);
+        if !m_inv.is_null() {
+            let (_, exc) = il2cpp::runtime_invoke_exc(m_inv, on_click as il2cpp::Object, &mut []);
+            if exc.is_null() {
+                fired = true;
+            } else {
+                alog(&format!(
+                    "onClick.Invoke {label} threw {}",
+                    il2cpp::object_class_name(exc)
+                ));
+            }
+        }
+    }
+    // 2) Fallback to UnityEngine.UI.Button.Press()
+    if !fired {
+        let m_press = bridge::method_on_instance(btn, "Press", 0);
+        if !m_press.is_null() {
+            let (_, exc) = il2cpp::runtime_invoke_exc(m_press, btn as il2cpp::Object, &mut []);
+            if exc.is_null() {
+                fired = true;
+            }
+        }
+    }
+    crate::ui_input::BUSY.store(false, Ordering::SeqCst);
+    if fired {
+        alog(&format!("pressed {label} (Button.onClick.Invoke)"));
+    }
+    fired
+}
+
+/// Full Unity pointer click lifecycle (`Enter -> Down -> Up -> Click -> Exit`) for widgets like
+/// `StoryChoiceButton` that ignore bare `OnPointerClick` unless `OnPointerDown` ran first.
+unsafe fn full_click_button_or_dry(btn: *mut c_void, label: &str) -> bool {
+    if btn.is_null() || crate::ui_input::BUSY.load(Ordering::Relaxed) {
+        return false;
+    }
+    if get_config().autoplay_dry_run {
+        alog(&format!("[DRY-RUN] would full-click {label}"));
+        set_status(format!("[DRY] {label}"));
+        return true;
+    }
+    // Respect ButtonCommon.IsLock()
+    let k = il2cpp::object_class(btn as il2cpp::Object);
+    if unbox_i64(invoke0(btn, k, "IsLock")).unwrap_or(0) != 0 {
+        return false;
+    }
+    let ped = crate::ui_input::make_pointer_event();
+    if ped.is_null() {
+        return click_button_or_dry(btn, label);
+    }
+    crate::ui_input::BUSY.store(true, Ordering::SeqCst);
+    let mut threw = false;
+    for mname in [
+        "OnPointerEnter",
+        "OnPointerDown",
+        "OnPointerUp",
+        "OnPointerClick",
+        "OnPointerExit",
+    ] {
+        let m = bridge::method_on_instance(btn, mname, 1);
+        if !m.is_null() {
+            let mut args = [ped];
+            let (_, exc) = il2cpp::runtime_invoke_exc(m, btn as il2cpp::Object, &mut args);
+            if !exc.is_null() {
+                alog(&format!(
+                    "full-click {label}.{mname} threw {}",
+                    il2cpp::object_class_name(exc)
+                ));
+                threw = true;
+                break;
+            }
+        }
+    }
+    crate::ui_input::BUSY.store(false, Ordering::SeqCst);
+    if threw {
+        return false;
+    }
+    alog(&format!("full-clicked {label}"));
+    true
+}
+
+unsafe fn full_click_live(b: &LiveBtn, label: &str) -> bool {
+    if !verify_live_btn(b, label) {
+        return false;
+    }
+    full_click_button_or_dry(b.ptr as *mut c_void, &format!("{label} [{}]", b.name))
+}
+
+fn verify_live_btn(b: &LiveBtn, label: &str) -> bool {
+    // Re-verify the live leaf name right before clicking so a GC-recycled ButtonCommon pointer
+    // can NEVER masquerade as a different button (e.g. HolidayButton reusing TrainingButton's ptr),
+    // while still allowing DialogCommon canvas reparenting (NoImageEffectGameCanvas -> GameCanvas).
+    let live_path = unsafe { bridge::object_path(b.ptr as *mut c_void) };
+    let live_leaf = live_path.rsplit('/').next().unwrap_or("");
+    if live_path.is_empty() || is_right_sidebar_path(&live_path) || live_leaf != b.name {
+        alog(&format!(
+            "aborted stale click for {label}: expected [{}] but live object is '{live_path}'",
+            b.name
+        ));
+        if let Ok(mut g) = driver().lock() {
+            g.path_cache.clear();
+            g.live_buttons.clear();
+        }
+        return false;
+    }
+    true
+}
+
+fn click_live(b: &LiveBtn, label: &str) -> bool {
+    if !verify_live_btn(b, label) {
+        return false;
+    }
+    click_button_or_dry(b.ptr as *mut c_void, &format!("{label} [{}]", b.name))
+}
+
+unsafe fn press_or_click_live(b: &LiveBtn, label: &str) -> bool {
+    if !verify_live_btn(b, label) {
+        return false;
+    }
+    let full_lbl = format!("{label} [{}]", b.name);
+    if press_ui_button_or_dry(b.ptr as *mut c_void, &full_lbl) {
+        return true;
+    }
+    click_button_or_dry(b.ptr as *mut c_void, &full_lbl)
+}
+
+unsafe fn invoke0_or_dry(obj: *mut c_void, method_name: &str, label: &str) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    let m = bridge::method_on_instance(obj, method_name, 0);
+    if m.is_null() {
+        return false;
+    }
+    if get_config().autoplay_dry_run {
+        alog(&format!("[DRY-RUN] would invoke {label} ({method_name})"));
+        set_status(format!("[DRY] {label}"));
+        return true;
+    }
+    let (_, exc) = il2cpp::runtime_invoke_exc(m, obj as il2cpp::Object, &mut []);
+    if !exc.is_null() {
+        alog(&format!(
+            "{label} ({method_name}) threw {}",
+            il2cpp::object_class_name(exc)
+        ));
+        return false;
+    }
+    alog(&format!("invoked {label} ({method_name})"));
+    true
+}
+
+// ── Action State Machine (single step per paced tick) ────────────────────────
+
+unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
+    let want_wisdom = matches!(pend.advice.action, AdviceAction::Wisdom);
+
+    // 0a) Inspiration ceremony (`SingleModeSuccessionEventView(Clone)/.../SuccessionButton`)
+    if let Some(b) = find_btn(btns, |b| {
+        b.name == "SuccessionButton" || b.path.contains("SingleModeSuccessionEventView")
+    }) {
+        if click_live(b, "Inspiration (Succession)") {
+            set_status("Triggering Inspiration");
+            return true;
+        }
+    }
+
+    // 0b) Handle Grand Masters Goddess Wisdom popups/dialogs first — STRICTLY scoped to each
+    //     dialog's OWN enclosing `DialogCommon(Clone)` so a stacked confirmation dialog NEVER
+    //     clicks the buried Insight Tree's ButtonRight, and a closing/pooled Wisdom dialog NEVER
+    //     clicks Cancel (ButtonLeft) on an unrelated dialog (like Race Entry Confirm!).
+    //     CRITICAL: If any Goddess dialog is active in the play pane, ALWAYS wait (`return false`)
+    //     if its button is transiently locked/stale rather than falling through to click Home
+    //     buttons (`RaceButton` / `TrainingButton`) behind the modal's InputBlock!
+    for (cls, r_lbl, l_lbl, r_st, l_st) in [
+        (
+            "Gallop.DialogSingleModeScenarioVenusSpiritActivateConfirm",
+            "Confirm Absorb Wisdom",
+            "Close Wisdom Confirm",
+            "Absorbing Goddess Wisdom (confirm)",
+            "Closing Wisdom confirm dialog",
+        ),
+        (
+            "Gallop.DialogSingleModeScenarioVenusSpiritTree",
+            "Insight Tree Absorb",
+            "Close Insight Tree",
+            "Clicking Insight Tree Absorb",
+            "Closing Insight Tree",
+        ),
+        (
+            "Gallop.DialogSingleModeScenarioVenusSpiritAcquired",
+            "Wisdom Acquired Confirm",
+            "Dismiss Wisdom Acquired",
+            "Opening Insight Tree from popup",
+            "Dismissing Wisdom Acquired popup",
+        ),
+    ] {
+        if has_active_play_dialog_class(cls) {
+            let side = if want_wisdom { DialogSide::Right } else { DialogSide::Left };
+            let lbl = if want_wisdom { r_lbl } else { l_lbl };
+            if click_dialog_btn_for_class(cls, btns, side, lbl) {
+                set_status(if want_wisdom { r_st } else { l_st });
+                return true;
+            }
+            // Dialog is still animating/opening/closing — wait instead of clicking behind it!
+            return false;
+        }
+    }
+
+    match &pend.advice.action {
+        AdviceAction::Training { facility_idx, .. } => step_training(*facility_idx, btns),
+        AdviceAction::Rest { is_summer } => step_rest(*is_summer, btns),
+        AdviceAction::Infirmary => step_infirmary(btns),
+        AdviceAction::Outing {
+            is_pal,
+            select_id,
+            is_summer,
+        } => step_outing(*is_pal, *select_id, *is_summer, btns),
+        AdviceAction::EventChoice { slot, .. } => step_event_choice(*slot, btns),
+        AdviceAction::ContinueEvent => step_continue_event(btns),
+        AdviceAction::Wisdom => step_wisdom(btns),
+        AdviceAction::Race {
+            phase,
+            program_id,
+            race_name,
+            running_style,
+            mandatory,
+            ..
+        } => step_race(
+            pend,
+            false,
+            phase,
+            *program_id,
+            race_name,
+            *running_style,
+            *mandatory,
+            btns,
+        ),
+        AdviceAction::VenusRace {
+            phase,
+            running_style,
+        } => step_race(pend, true, phase, 0, "", *running_style, true, btns),
+        AdviceAction::ChangeRunningStyle { running_style } => {
+            step_change_running_style(pend, *running_style, btns)
+        }
+        AdviceAction::RacePrediction {
+            alarm_clock: false, ..
+        } => step_race_prediction(btns),
+        AdviceAction::RaceEnd { .. } => step_race_end(btns),
+        AdviceAction::LiveConcert => step_live_concert(btns),
+        AdviceAction::LiveSquare { title, .. } => step_live_square(title, btns),
+        _ => false,
+    }
+}
+
+const FACILITY_NAMES: [&str; 5] = ["Speed", "Stamina", "Power", "Guts", "Wit"];
+
+unsafe fn step_training(facility_idx: usize, btns: &[LiveBtn]) -> bool {
+    let fname = FACILITY_NAMES.get(facility_idx).copied().unwrap_or("Training");
+
+    // 1) Already inside the Training footer? (5 facility items: Speed/Stamina/Power/Guts/Wit)
+    let mut items = bridge::all_of_class("Gallop.SingleModeMainViewTrainingFooterItem");
+    if !items.is_empty() {
+        items.sort_by_key(|&obj| bridge::sibling_index(obj).unwrap_or(i32::MAX));
+        if let Some(&item) = items.get(facility_idx) {
+            let k = il2cpp::object_class(item as il2cpp::Object);
+            let is_sel = unbox_i64(invoke0(item, k, "get_IsSelect")).unwrap_or(0) != 0;
+            let btn = invoke0(item, k, "get_Button");
+            // Respect ButtonCommon.IsLock() so we never double-fire while an animation or RPC is in flight.
+            if !btn.is_null() {
+                let bk = il2cpp::object_class(btn as il2cpp::Object);
+                if unbox_i64(invoke0(btn, bk, "IsLock")).unwrap_or(0) != 0 {
+                    return false;
+                }
+            }
+            if !is_sel {
+                // Step 1: Select this facility via `OnDown()` (updates `_selectedMenu` & preview).
+                let label = format!("Train {fname} (select)");
+                if invoke0_or_dry(item, "OnDown", &label) {
+                    set_status(format!("Selecting {fname}"));
+                    return true;
+                }
+                if invoke0_or_dry(item, "SimulateOnClick", &label) {
+                    set_status(format!("Selecting {fname}"));
+                    return true;
+                }
+            } else {
+                // Step 2: Already selected!
+                // `SingleModeMainViewTrainingFooter.OnClickItem` only executes when
+                // `_preSelectedMenu == _selectedMenu` (both are managed object references to the
+                // active menu entry) and `_onClickEnable == true`. Sync `_preSelectedMenu` to
+                // `_selectedMenu` (already rooted in the footer) before firing `onClick.Invoke()`.
+                if let Some(footer) = bridge::first_of_class("Gallop.SingleModeMainViewTrainingFooter") {
+                    let fk = il2cpp::object_class(footer as il2cpp::Object);
+                    let en = il2cpp::field_offset(fk, "_onClickEnable")
+                        .map(|o| *((footer as usize + o) as *const u8) != 0)
+                        .unwrap_or(true);
+                    if !en {
+                        return false; // footer play-in animation not finished yet
+                    }
+                    if let (Some(off_sel), Some(off_pre)) = (
+                        il2cpp::field_offset(fk, "_selectedMenu"),
+                        il2cpp::field_offset(fk, "_preSelectedMenu"),
+                    ) {
+                        let sel_ptr = *((footer as usize + off_sel) as *const *mut c_void);
+                        let pre_ptr = *((footer as usize + off_pre) as *const *mut c_void);
+                        if !sel_ptr.is_null() && pre_ptr != sel_ptr && !get_config().autoplay_dry_run {
+                            *((footer as usize + off_pre) as *mut *mut c_void) = sel_ptr;
+                            alog(&format!(
+                                "synced _preSelectedMenu -> _selectedMenu for {fname} (0x{:x})",
+                                sel_ptr as usize
+                            ));
+                        }
+                    }
+                }
+                let label = format!("Train {fname} (confirm)");
+                if !btn.is_null() && press_ui_button_or_dry(btn, &label) {
+                    set_status(format!("Executing {fname}"));
+                    return true;
+                }
+                if !btn.is_null() && click_button_or_dry(btn, &label) {
+                    set_status(format!("Executing {fname}"));
+                    return true;
+                }
+                // Fallback: invoke `item.onClick` System.Action field directly if present
+                if let Some(off) = il2cpp::field_offset(k, "onClick") {
+                    let act = *((item as usize + off) as *const *mut c_void);
+                    if !act.is_null() && invoke0_or_dry(act, "Invoke", &label) {
+                        set_status(format!("Executing {fname}"));
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    // 1b) Pure button-path fallback for the 5 training menu buttons if FooterItem wasn't found
+    let mut footer_btns: Vec<&LiveBtn> = btns
+        .iter()
+        .filter(|b| {
+            (b.path.contains("TrainingFooter") || b.path.contains("TrainingMenu/Button"))
+                && !b.path.contains("BackButton")
+        })
+        .collect();
+    if footer_btns.len() >= 5 {
+        footer_btns.sort_by_key(|b| {
+            bridge::sibling_index_up(b.ptr as *mut c_void, 1)
+                .or_else(|| bridge::sibling_index(b.ptr as *mut c_void))
+                .unwrap_or(i32::MAX)
+        });
+        if let Some(b) = footer_btns.get(facility_idx) {
+            if click_live(b, &format!("Train {fname} (footer)")) {
+                set_status(format!("Training {fname}"));
+                return true;
+            }
+        }
+    }
+
+    // 2) Single-button non-blocking info popup on Home? Dismiss it so TrainingButton unlocks.
+    if click_single_info_dialog(btns) {
+        return true;
+    }
+
+    // Never click Home buttons through an open modal / InputBlock!
+    if has_open_play_dialog(btns) {
+        return false;
+    }
+
+    // 3) On Career Home -> click the live TrainingButton directly!
+    if let Some(b) = find_btn(btns, |b| {
+        b.path.contains("SingleModeMainViewStablesPanel") && b.path.ends_with("/TrainingButton")
+    }) {
+        if click_live(b, &format!("Open Training -> {fname}")) {
+            set_status(format!("Opening Training -> {fname}"));
+            return true;
+        }
+    }
+
+    false
+}
+
+unsafe fn step_rest(is_summer: bool, btns: &[LiveBtn]) -> bool {
+    if leave_training_if_open(btns) {
+        return true;
+    }
+    // Confirm dialog if game asks "Are you sure?" or Summer Outing Confirm
+    if has_any_play_dialog_buttons(btns) {
+        if click_play_dialog_btn(btns, DialogSide::Right, "Rest Confirm") {
+            set_status("Confirming Rest");
+            return true;
+        }
+    }
+    if has_open_play_dialog(btns) {
+        return false;
+    }
+    // Home Rest button: HolidayButton (or OutingSummerButton / OutingButton during Summer Camp)
+    if is_summer {
+        if let Some(b) = find_btn(btns, |b| {
+            b.path.contains("SingleModeMainViewStablesPanel")
+                && (b.path.ends_with("/OutingSummerButton")
+                    || b.path.ends_with("/HolidayButton")
+                    || b.path.ends_with("/OutingButton"))
+        }) {
+            if click_live(b, "Summer Rest / Outing") {
+                set_status("Clicking Summer Rest / Outing");
+                return true;
+            }
+        }
+    }
+    if let Some(b) = find_btn(btns, |b| {
+        b.path.contains("SingleModeMainViewStablesPanel")
+            && (b.path.ends_with("/HolidayButton") || b.path.ends_with("/OutingSummerButton"))
+    }) {
+        if click_live(b, "Rest") {
+            set_status("Clicking Rest");
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn step_infirmary(btns: &[LiveBtn]) -> bool {
+    if leave_training_if_open(btns) {
+        return true;
+    }
+    if has_any_play_dialog_buttons(btns) {
+        if click_play_dialog_btn(btns, DialogSide::Right, "Infirmary Confirm") {
+            set_status("Confirming Infirmary");
+            return true;
+        }
+    }
+    if has_open_play_dialog(btns) {
+        return false;
+    }
+    if let Some(b) = find_btn(btns, |b| {
+        b.path.contains("SingleModeMainViewStablesPanel") && b.path.ends_with("/HospitalButton")
+    }) {
+        if click_live(b, "Infirmary") {
+            set_status("Clicking Infirmary");
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn step_outing(is_pal: bool, select_id: i64, is_summer: bool, btns: &[LiveBtn]) -> bool {
+    if leave_training_if_open(btns) {
+        return true;
+    }
+
+    // 1) Partner selection modal open? (`DialogSingleModeOutingPartnerSelectItem`)
+    let mut items = bridge::all_of_class("Gallop.DialogSingleModeOutingPartnerSelectItem");
+    if !items.is_empty() {
+        items.sort_by_key(|&obj| bridge::sibling_index(obj).unwrap_or(i32::MAX));
+        let all_texts = bridge::all_of_class("Gallop.TextCommon");
+        let mut annotated: Vec<(*mut c_void, bool, String)> = Vec::with_capacity(items.len());
+        for &it in &items {
+            let k = il2cpp::object_class(it as il2cpp::Object);
+            let is_grp = unbox_i64(invoke0(it, k, "get_IsGroupAll")).unwrap_or(0) != 0;
+            let txt = bridge::descendant_texts(it, &all_texts).to_ascii_lowercase();
+            annotated.push((it, is_grp, txt));
+        }
+
+        let target = if !is_pal {
+            // Solo outing: never pick Progenitors/Group/Goddess rows!
+            annotated
+                .iter()
+                .find(|(_, grp, txt)| {
+                    !*grp
+                        && !txt.contains("progenitor")
+                        && !txt.contains("guide")
+                        && !txt.contains("darley")
+                        && !txt.contains("godolphin")
+                        && !txt.contains("byerley")
+                })
+                .or_else(|| annotated.last())
+                .map(|(p, _, _)| *p)
+        } else {
+            // Sweepy sends GM Goddess chara_ids (9040=Darley, 9041=Godolphin, 9042=Byerley)
+            // or legacy partner slots (2001/2002/2003).
+            let goddess_needle = match select_id {
+                9040 | 2001 => Some("darley"),
+                9041 | 2002 => Some("godolphin"),
+                9042 | 2003 => Some("byerley"),
+                _ => None,
+            };
+            let summary: Vec<String> = annotated
+                .iter()
+                .enumerate()
+                .map(|(i, (_, grp, txt))| format!("#{i}(grp={grp}):{:?}", txt.chars().take(36).collect::<String>()))
+                .collect();
+            alog(&format!(
+                "outing partner modal (select_id={select_id}, needle={goddess_needle:?}): {}",
+                summary.join(" | ")
+            ));
+            if let Some(needle) = goddess_needle {
+                // Tier 1 (Modal 2): exact incomplete individual Goddess match (Darley / Godolphin / Byerley).
+                //   Skip rows marked "Event Complete!" so Dates 4 & 5 (where Sweepy still sends 9040)
+                //   fall through to the unlocked "Progenitors and Guides" group finale row!
+                // Tier 2 (Modal 2): unlocked "Progenitors and Guides" finale row (`grp=true` / "progenitor"),
+                //   checked BEFORE Tier 3 so we don't accidentally click Modal 1's "group event" row behind Modal 2.
+                // Tier 3 (Modal 1): click "group event" row to open Modal 2 — NEVER fall through to Solo trainee!
+                annotated
+                    .iter()
+                    .find(|(_, _, txt)| {
+                        txt.contains(needle) && !txt.contains("event complete")
+                    })
+                    .or_else(|| {
+                        annotated.iter().find(|(_, grp, txt)| {
+                            (*grp || txt.contains("progenitor") || txt.contains("guide"))
+                                && !txt.contains("event complete")
+                                && !txt.contains("complete all events")
+                                && !txt.contains("trainee")
+                        })
+                    })
+                    .or_else(|| {
+                        annotated.iter().find(|(_, _, txt)| {
+                            (txt.contains("group event")
+                                || txt.contains("goddess")
+                                || txt.contains("three"))
+                                && !txt.contains("event complete")
+                                && !txt.contains("trainee")
+                        })
+                    })
+                    .or_else(|| {
+                        // Fallback for Modal 2 if text didn't load: Darley=0, Godolphin=1, Byerley=2
+                        if annotated.len() >= 3 {
+                            let idx = match select_id {
+                                9040 | 2001 => 0,
+                                9041 | 2002 => 1,
+                                9042 | 2003 => 2,
+                                _ => 0,
+                            };
+                            annotated.get(idx)
+                        } else {
+                            annotated.first()
+                        }
+                    })
+                    .map(|(p, _, _)| *p)
+            } else {
+                // Non-GM Pal card (prefer unlocked group/pal card, never solo or completed)
+                annotated
+                    .iter()
+                    .find(|(_, grp, txt)| {
+                        (*grp
+                            || txt.contains("progenitor")
+                            || txt.contains("guide")
+                            || txt.contains("group event")
+                            || txt.contains("support"))
+                            && !txt.contains("event complete")
+                            && !txt.contains("complete all events")
+                            && !txt.contains("trainee")
+                    })
+                    .or_else(|| annotated.first())
+                    .map(|(p, _, _)| *p)
+            }
+        };
+
+        if let Some(item) = target {
+            if let Some(b) = find_button_under_component(btns, item) {
+                let lbl = if is_pal {
+                    format!("Outing Partner (pal select_id={select_id})")
+                } else {
+                    "Solo Outing".into()
+                };
+                if click_live(b, &lbl) {
+                    set_status(lbl);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // 2) Summer Outing or generic Outing confirmation dialog
+    if has_any_play_dialog_buttons(btns) {
+        if click_play_dialog_btn(btns, DialogSide::Right, "Outing Confirm") {
+            set_status("Confirming Recreation");
+            return true;
+        }
+    }
+    if has_open_play_dialog(btns) {
+        return false;
+    }
+
+    // 3) Career Home -> OutingButton (or OutingSummerButton during Summer Camp)
+    if let Some(b) = find_btn(btns, |b| {
+        b.path.contains("SingleModeMainViewStablesPanel")
+            && (b.path.ends_with("/OutingButton") || b.path.ends_with("/OutingSummerButton"))
+    }) {
+        let lbl = if is_summer || b.name == "OutingSummerButton" {
+            "Summer Outing"
+        } else {
+            "Recreation"
+        };
+        if click_live(b, lbl) {
+            set_status(format!("Clicking {lbl}"));
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn trigger_story_choice(slot: i32, btns: &[LiveBtn], attempt: u32) -> bool {
+    let s = slot.max(1);
+    let exact_name = format!("StoryViewChoiceButton{s:02}");
+    let label = format!("Event Choice #{s}");
+
+    // Locate the matching `Gallop.StoryChoiceButton` component by exact GameObject name
+    let choice_comp = bridge::all_of_class("Gallop.StoryChoiceButton")
+        .into_iter()
+        .find(|&c| {
+            let k = il2cpp::object_class(c as il2cpp::Object);
+            plain_string(invoke0(c, k, "get_name")) == exact_name
+        });
+
+    // Locate the matching live `ButtonCommon`
+    let choice_btn = find_btn(btns, |b| {
+        b.path.contains("StoryView(Clone)/ContentsRoot/Choice/") && b.name == exact_name
+    })
+    .or_else(|| {
+        let mut all: Vec<&LiveBtn> = btns
+            .iter()
+            .filter(|b| {
+                b.path.contains("StoryView(Clone)/ContentsRoot/Choice/")
+                    && b.name.starts_with("StoryViewChoiceButton")
+            })
+            .collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all.get((s - 1) as usize).copied()
+    });
+
+    if choice_comp.is_none() && choice_btn.is_none() {
+        return false;
+    }
+
+    // Prioritize the live-verified choice submission path first:
+    //   0: Set `_isPointerInside = true` + `StoryChoiceButton.OnClickChoice()` (verified live!)
+    //   1: `Button.onClick.Invoke()` on `StoryViewChoiceButton0{slot}`
+    //   2: `StoryChoiceButton.OnClickAutoSelect()`
+    match attempt % 3 {
+        0 => {
+            if let Some(comp) = choice_comp {
+                if !get_config().autoplay_dry_run {
+                    let ck = il2cpp::object_class(comp as il2cpp::Object);
+                    if let Some(off) = il2cpp::field_offset(ck, "_isPointerInside") {
+                        *((comp as usize + off) as *mut u8) = 1;
+                    }
+                }
+                if invoke0_or_dry(comp, "OnClickChoice", &label) {
+                    set_status(label);
+                    return true;
+                }
+            }
+            if let Some(b) = choice_btn {
+                if press_ui_button_or_dry(b.ptr as *mut c_void, &format!("{label} [{}]", b.name)) {
+                    set_status(label);
+                    return true;
+                }
+            }
+        }
+        1 => {
+            if let Some(b) = choice_btn {
+                if press_ui_button_or_dry(b.ptr as *mut c_void, &format!("{label} [{}]", b.name)) {
+                    set_status(label);
+                    return true;
+                }
+            }
+            if let Some(comp) = choice_comp {
+                if invoke0_or_dry(comp, "OnClickAutoSelect", &label) {
+                    set_status(label);
+                    return true;
+                }
+            }
+        }
+        _ => {
+            if let Some(comp) = choice_comp {
+                if invoke0_or_dry(comp, "OnClickAutoSelect", &label) {
+                    set_status(label);
+                    return true;
+                }
+            }
+            if let Some(b) = choice_btn {
+                if full_click_live(b, &label) {
+                    set_status(label);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+unsafe fn step_event_choice(slot: i32, btns: &[LiveBtn]) -> bool {
+    let s = slot.max(1);
+    let attempt = driver().lock().map(|g| g.steps_on_state_gen).unwrap_or(0);
+
+    // 1) Try submitting the visible choice button
+    if trigger_story_choice(s, btns, attempt) {
+        return true;
+    }
+
+    // 2) Choices haven't slid in yet -> tap `StoryView(Clone)/TouchSprite` to advance dialogue!
+    if let Some(b) = find_btn(btns, |b| b.path.ends_with("StoryView(Clone)/TouchSprite")) {
+        if full_click_live(b, &format!("Advance Story -> Choice #{s}")) {
+            set_status(format!("Advancing event -> Choice #{s}"));
+            return true;
+        }
+    }
+
+    false
+}
+
+unsafe fn step_continue_event(btns: &[LiveBtn]) -> bool {
+    // 0) View Results finish cut-in on SystemCanvas sits above Paddock!
+    if click_race_result_cutin(btns) {
+        return true;
+    }
+    // 1) If we actually landed on Paddock, drive Paddock instead.
+    if drive_paddock_if_present(btns, 0, false) {
+        return true;
+    }
+
+    // 2) Tutorial 2-choice prompt ("View Guide / Skip") during single-choice event -> pick bottom (02)
+    let choice_count = btns
+        .iter()
+        .filter(|b| {
+            b.path.contains("StoryView(Clone)/ContentsRoot/Choice/")
+                && b.name.starts_with("StoryViewChoiceButton")
+        })
+        .count();
+    if choice_count == 2 {
+        let attempt = driver().lock().map(|g| g.steps_on_state_gen).unwrap_or(0);
+        if trigger_story_choice(2, btns, attempt) {
+            set_status("Dismissing tutorial choice");
+            return true;
+        }
+    }
+
+    // 3) Standard Story tap-through via `StoryView(Clone)/TouchSprite`
+    if let Some(b) = find_btn(btns, |b| b.path.ends_with("StoryView(Clone)/TouchSprite")) {
+        if full_click_live(b, "Continue Event") {
+            set_status("Advancing event");
+            return true;
+        }
+    }
+
+    // 4) Single-button info/reward modal (e.g. Inspiration / Trophy / Fans)
+    if click_single_info_dialog(btns) {
+        return true;
+    }
+
+    // 5) Post-race Next/Close button if live
+    if click_post_race_next(btns) {
+        return true;
+    }
+    false
+}
+
+unsafe fn step_wisdom(btns: &[LiveBtn]) -> bool {
+    if leave_training_if_open(btns) {
+        return true;
+    }
+    if has_open_play_dialog(btns) {
+        return false;
+    }
+    // Spirit dialogs are handled at top of `execute_one_step`.
+    // On Home: click `PartsSingleModeScenarioVenusMainStablesPanelButton(Clone)` or `SpiritTreeButton`!
+    if let Some(b) = find_btn(btns, |b| {
+        b.name == "SpiritTreeButton"
+            || (b.path.contains("SingleModeMainViewStablesPanel")
+                && (b.name.contains("VenusMainStablesPanelButton") || b.path.contains("ScenarioVenus")))
+    }) {
+        if click_live(b, "Open Goddess Insight Tree") {
+            set_status("Opening Goddess Insight Tree");
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_race(
+    pend: &PendingAdvice,
+    is_venus: bool,
+    phase: &str,
+    program_id: i64,
+    race_name: &str,
+    running_style: i64,
+    mandatory: bool,
+    btns: &[LiveBtn],
+) -> bool {
+    // 1) Running style dialog open?
+    if let Some(dlg) = bridge::first_of_class("Gallop.DialogSetRunStyle") {
+        return drive_run_style_dialog(dlg, running_style, btns);
+    }
+
+    // 1b) Race result cut-in overlay (`TeamStadiumResultCutinUI(Clone)/TapButton` on SystemCanvas
+    //     after clicking View Results) renders ON TOP of Paddock — handle it before `on_paddock`!
+    if click_race_result_cutin(btns) {
+        return true;
+    }
+
+    // 2) Already on Paddock?
+    if on_paddock(btns) {
+        let already_changed = driver()
+            .lock()
+            .map(|g| g.style_changed_gen == pend.gen)
+            .unwrap_or(false);
+        let need_style = !already_changed
+            && (1..=5).contains(&running_style)
+            && running_style != pend.running_style;
+        if need_style {
+            if let Some(b) = find_btn(btns, |b| {
+                let nl = b.name.to_ascii_lowercase();
+                b.path.to_ascii_lowercase().contains("paddock")
+                    && (nl.contains("runningstyle") || nl.contains("runstyle") || nl.contains("strategy"))
+            }) {
+                if let Ok(mut g) = driver().lock() {
+                    g.style_changed_gen = pend.gen;
+                }
+                if click_live(b, &format!("Open Running Style -> #{running_style}")) {
+                    set_status(format!("Opening Strategy -> #{running_style}"));
+                    return true;
+                }
+            } else if let Some(paddock) = find_any_paddock() {
+                if let Ok(mut g) = driver().lock() {
+                    g.style_changed_gen = pend.gen;
+                }
+                if invoke0_or_dry(paddock, "OnClickRunningStyle", "Open Running Style") {
+                    set_status(format!("Opening Strategy -> #{running_style}"));
+                    return true;
+                }
+            }
+        }
+        if matches!(phase, "end" | "out") {
+            return click_post_race_next(btns);
+        }
+        return drive_paddock_if_present(btns, running_style, is_venus);
+    }
+
+    // 3) Race entry / confirm / warning dialogs
+    if has_play_dialog(btns, "RaceEntry")
+        || has_play_dialog(btns, "RaceConfirm")
+        || has_play_dialog(btns, "VenusScenarioRaceEntry")
+        || has_play_dialog(btns, "RaceEntryWarning")
+        || bridge::first_of_class("Gallop.DialogSingleModeScenarioVenusScenarioRaceEntry").is_some()
+        || bridge::first_of_class("Gallop.DialogSingleModeRaceEntry").is_some()
+        || bridge::first_of_class("Gallop.DialogSingleModeRaceConfirm").is_some()
+        || bridge::first_of_class("Gallop.DialogSingleModeRaceEntryWarning").is_some()
+    {
+        if click_play_dialog_btn(btns, DialogSide::Right, "Confirm Race Entry") {
+            set_status("Confirming race entry");
+            return true;
+        }
+    }
+
+    // 4) Grand Masters Goddess Race Top Screen (Growth / WBC / SWBC / GM)
+    if let Some(b) = find_btn(btns, |b| {
+        let pl = b.path.to_ascii_lowercase();
+        let nl = b.name.to_ascii_lowercase();
+        pl.contains("venusscenarioracetop")
+            && nl.contains("race")
+            && !nl.contains("skill")
+            && !nl.contains("back")
+    }) {
+        if click_live(b, "Enter Grand Masters Race") {
+            set_status("Entering Grand Masters race");
+            return true;
+        }
+    }
+    if let Some(vtop) =
+        bridge::first_of_class("Gallop.SingleModeScenarioVenusScenarioRaceTopViewController")
+    {
+        if invoke0_or_dry(vtop, "OnClickRaceButton", "Enter Grand Masters Race") {
+            set_status("Entering Grand Masters race");
+            return true;
+        }
+    }
+
+    // 5) Race List screen (`SingleModeRaceEntryView`)
+    let on_race_list = btns.iter().any(|b| b.path.contains("SingleModeRaceEntryView"));
+    if on_race_list {
+        let entry_btn = find_btn(btns, |b| {
+            let nl = b.name.to_ascii_lowercase();
+            b.path.contains("SingleModeRaceEntryView")
+                && (nl == "entry"
+                    || nl.contains("entrybutton")
+                    || nl == "racebutton"
+                    || nl == "decidebutton")
+        });
+        if mandatory {
+            if let Some(b) = entry_btn {
+                if click_live(b, "Enter Mandatory Race") {
+                    set_status("Entering mandatory race");
+                    return true;
+                }
+            }
+        } else {
+            let already_selected = driver()
+                .lock()
+                .map(|g| {
+                    g.selected_race_gen == pend.gen
+                        && g.selected_race_pid == program_id
+                        && program_id > 0
+                })
+                .unwrap_or(false);
+            if already_selected {
+                if let Some(b) = entry_btn {
+                    if click_live(b, &format!("Enter {race_name}")) {
+                        set_status(format!("Entering {race_name}"));
+                        return true;
+                    }
+                }
+            } else {
+                let items = bridge::all_of_class("Gallop.DialogSingleModeRaceListItem");
+                let all_texts = bridge::all_of_class("Gallop.TextCommon");
+                let needle = race_name.trim().to_ascii_lowercase();
+                let mut matched: Option<*mut c_void> = None;
+                for &it in &items {
+                    let item_pid = bridge::race_list_item_program_id(it);
+                    if program_id > 0 && item_pid == Some(program_id) {
+                        matched = Some(it);
+                        break;
+                    }
+                    if !needle.is_empty() {
+                        let txt = bridge::descendant_texts(it, &all_texts).to_ascii_lowercase();
+                        if txt.contains(&needle) {
+                            matched = Some(it);
+                            break;
+                        }
+                    }
+                }
+                if let Some(it) = matched {
+                    if let Some(b) = find_button_under_component(btns, it) {
+                        if click_live(b, &format!("Select Race: {race_name}")) {
+                            if let Ok(mut g) = driver().lock() {
+                                g.selected_race_pid = if program_id > 0 { program_id } else { 1 };
+                                g.selected_race_gen = pend.gen;
+                            }
+                            set_status(format!("Selected {race_name}"));
+                            return true;
+                        }
+                    }
+                } else if !items.is_empty() {
+                    let msg = if race_name.is_empty() {
+                        format!("Pick voluntary race #{program_id} manually")
+                    } else {
+                        format!("Scroll & pick race: {race_name}")
+                    };
+                    set_enabled(false, &msg);
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    // 6) Career Home screen -> click `SingleModeMainViewStablesPanel/.../RaceButton`
+    if leave_training_if_open(btns) {
+        return true;
+    }
+    if click_single_info_dialog(btns) {
+        return true;
+    }
+    if has_open_play_dialog(btns) {
+        return false;
+    }
+    if let Some(b) = find_btn(btns, |b| {
+        b.path.contains("SingleModeMainViewStablesPanel")
+            && b.name.to_ascii_lowercase().contains("race")
+            && !b.name.to_ascii_lowercase().contains("skill")
+    }) {
+        let lbl = if is_venus {
+            "Open Grand Masters Race"
+        } else if mandatory {
+            "Open Mandatory Race"
+        } else {
+            "Open Races List"
+        };
+        if click_live(b, lbl) {
+            set_status(lbl);
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn step_change_running_style(
+    pend: &PendingAdvice,
+    running_style: i64,
+    btns: &[LiveBtn],
+) -> bool {
+    if let Some(dlg) = bridge::first_of_class("Gallop.DialogSetRunStyle") {
+        return drive_run_style_dialog(dlg, running_style, btns);
+    }
+    if on_paddock(btns) && (1..=5).contains(&running_style) && running_style != pend.running_style {
+        if let Some(b) = find_btn(btns, |b| {
+            let nl = b.name.to_ascii_lowercase();
+            b.path.to_ascii_lowercase().contains("paddock")
+                && (nl.contains("runningstyle") || nl.contains("runstyle") || nl.contains("strategy"))
+        }) {
+            if click_live(b, &format!("Open Running Style -> #{running_style}")) {
+                set_status(format!("Opening Strategy -> #{running_style}"));
+                return true;
+            }
+        }
+    }
+    false
+}
+
+unsafe fn drive_run_style_dialog(dlg: *mut c_void, want_style: i64, btns: &[LiveBtn]) -> bool {
+    let k = il2cpp::object_class(dlg as il2cpp::Object);
+    let cur = unbox_i64(invoke0(dlg, k, "GetSelectedRunningStyle")).unwrap_or(0);
+    if (1..=5).contains(&want_style) && cur != want_style {
+        let m = bridge::method_on_instance(dlg, "OnClickStyleButton", 1);
+        if !m.is_null() {
+            if get_config().autoplay_dry_run {
+                alog(&format!("[DRY-RUN] would set RunningStyle={want_style}"));
+                set_status(format!("[DRY] Style #{want_style}"));
+                return true;
+            }
+            let mut val = want_style as i32;
+            let mut args = [&mut val as *mut i32 as *mut c_void];
+            let (_, exc) = il2cpp::runtime_invoke_exc(m, dlg as il2cpp::Object, &mut args);
+            if exc.is_null() {
+                alog(&format!("selected RunningStyle={want_style}"));
+                set_status(format!("Selected strategy #{want_style}"));
+                return true;
+            }
+        }
+    }
+    if click_play_dialog_btn(btns, DialogSide::Right, "Confirm Running Style") {
+        set_status("Confirmed running strategy");
+        return true;
+    }
+    false
+}
+
+fn on_paddock(btns: &[LiveBtn]) -> bool {
+    btns.iter()
+        .any(|b| b.path.to_ascii_lowercase().contains("paddock"))
+}
+
+unsafe fn drive_paddock_if_present(
+    btns: &[LiveBtn],
+    _running_style: i64,
+    is_venus: bool,
+) -> bool {
+    if !on_paddock(btns) {
+        return false;
+    }
+    // 1) Prefer View Results (`PaddockContentsHolder._raceSkipButton` / live `RaceSkipButton`) when unlocked!
+    if let Some(b) = find_btn(btns, |b| {
+        let pl = b.path.to_ascii_lowercase();
+        let nl = b.name.to_ascii_lowercase();
+        pl.contains("paddock")
+            && (nl.contains("raceskip")
+                || nl == "racestartbuttonleft"
+                || nl.contains("skip")
+                || nl.contains("result"))
+    }) {
+        if click_live(
+            b,
+            if is_venus {
+                "GM Paddock View Results"
+            } else {
+                "Paddock View Results"
+            },
+        ) {
+            set_status("Paddock -> View Results");
+            return true;
+        }
+    }
+    // 1b) Direct `PaddockContentsHolder._raceSkipButton` fallback (respects IsLock & lock icon!)
+    if let Some(holder) = bridge::first_of_class("Gallop.PaddockContentsHolder") {
+        let hk = il2cpp::object_class(holder as il2cpp::Object);
+        if let Some(off_skip) = il2cpp::field_offset(hk, "_raceSkipButton") {
+            let skip_btn = *((holder as usize + off_skip) as *const *mut c_void);
+            if !skip_btn.is_null() {
+                if click_button_or_dry(
+                    skip_btn,
+                    if is_venus {
+                        "GM Paddock View Results (_raceSkipButton)"
+                    } else {
+                        "Paddock View Results (_raceSkipButton)"
+                    },
+                ) {
+                    set_status("Paddock -> View Results");
+                    return true;
+                }
+            }
+        }
+    }
+    // 2) Fallback: Start Race (`RaceStartButtonRight` / `RaceStartButtonCenter` — e.g. Debut where quick skip is locked)
+    if let Some(b) = find_btn(btns, |b| {
+        let pl = b.path.to_ascii_lowercase();
+        let nl = b.name.to_ascii_lowercase();
+        pl.contains("paddock")
+            && (nl == "racestartbuttonright"
+                || nl == "racestartbuttoncenter"
+                || nl.contains("racestart")
+                || nl == "startbutton"
+                || nl == "racebutton")
+    }) {
+        if click_live(
+            b,
+            if is_venus {
+                "GM Paddock Start Race"
+            } else {
+                "Paddock Start Race"
+            },
+        ) {
+            set_status("Paddock -> Start Race");
+            return true;
+        }
+    }
+    if let Some(paddock) = find_any_paddock() {
+        let k = il2cpp::object_class(paddock as il2cpp::Object);
+        let can_skip = unbox_i64(invoke0(paddock, k, "IsEnableRaceSkip")).unwrap_or(0) != 0;
+        if can_skip && invoke0_or_dry(paddock, "OnClickRaceSkip", "Paddock View Results") {
+            set_status("Paddock -> View Results");
+            return true;
+        }
+        if invoke0_or_dry(paddock, "OnClickRaceStart", "Paddock Start Race") {
+            set_status("Paddock -> Start Race");
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn step_race_prediction(btns: &[LiveBtn]) -> bool {
+    // 1) View Results cut-in (`TeamStadiumResultCutinUI(Clone)/TapButton`) sits on SystemCanvas
+    //    above Paddock right after clicking View Results — tap it before checking Paddock!
+    if click_race_result_cutin(btns) {
+        return true;
+    }
+    // 2) Post-race result / reward Next & ScreenTap buttons
+    if click_post_race_next(btns) {
+        return true;
+    }
+    // 3) Paddock (prefer View Results -> fallback Start Race)
+    if drive_paddock_if_present(btns, 0, false) {
+        return true;
+    }
+    // 4) Pre-race entry table "Start" button (`RaceEntryTablePanelLandscape(Clone)/BottomRoot/Button`)
+    if let Some(b) = find_btn(btns, |b| {
+        b.path.contains("RaceEntryTablePanel") && b.name == "Button"
+    }) {
+        if click_live(b, "Race Lineup Start") {
+            set_status("Starting race lineup");
+            return true;
+        }
+    }
+    // 5) Live race skip (`Btn_skip` / `RaceSkipButton`) or start
+    if let Some(b) = find_btn(btns, |b| {
+        let nl = b.name.to_ascii_lowercase();
+        nl == "btn_skip" || nl.contains("racestart") || nl.contains("raceskip")
+    }) {
+        if click_live(b, "Race Start / Skip") {
+            set_status("Advancing live race");
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn step_race_end(btns: &[LiveBtn]) -> bool {
+    if click_post_race_next(btns) {
+        return true;
+    }
+    if click_single_info_dialog(btns) {
+        return true;
+    }
+    false
+}
+
+unsafe fn step_live_concert(btns: &[LiveBtn]) -> bool {
+    if has_play_dialog(btns, "ScenarioLiveConfirm") {
+        if click_play_dialog_btn(btns, DialogSide::Right, "Grand Live Concert Confirm") {
+            set_status("Confirming Grand Live Concert");
+            return true;
+        }
+    }
+    if let Some(b) = find_btn(btns, |b| {
+        let pl = b.path.to_ascii_lowercase();
+        let nl = b.name.to_ascii_lowercase();
+        pl.contains("scenariolivetop") && (nl.contains("live") || nl.contains("start") || nl.contains("concert"))
+    }) {
+        if click_live(b, "Start Grand Live Concert") {
+            set_status("Starting Grand Live Concert");
+            return true;
+        }
+    }
+    if leave_training_if_open(btns) {
+        return true;
+    }
+    if let Some(b) = find_btn(btns, |b| {
+        b.path.contains("SingleModeMainViewStablesPanel")
+            && (b.name.contains("LiveMainStablesPanelButton") || b.path.contains("ScenarioLive"))
+    }) {
+        if click_live(b, "Open Grand Live Menu") {
+            set_status("Opening Grand Live menu");
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn step_live_square(title: &str, btns: &[LiveBtn]) -> bool {
+    if has_play_dialog(btns, "LiveSelectTreeConfirm") {
+        if click_play_dialog_btn(btns, DialogSide::Right, &format!("Confirm GL: {title}")) {
+            set_status(format!("Buying GL: {title}"));
+            return true;
+        }
+    }
+    let items = bridge::all_of_class("Gallop.PartsSingleModeScenarioLiveSelectTreeItem");
+    if !items.is_empty() {
+        let all_texts = bridge::all_of_class("Gallop.TextCommon");
+        let needle = title.trim().to_ascii_lowercase();
+        if !needle.is_empty() {
+            for &it in &items {
+                let txt = bridge::descendant_texts(it, &all_texts).to_ascii_lowercase();
+                if txt.contains(&needle) {
+                    if let Some(b) = find_button_under_component(btns, it) {
+                        if click_live(b, &format!("Select GL: {title}")) {
+                            set_status(format!("Selecting GL: {title}"));
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        set_enabled(false, &format!("Pick Grand Live lesson manually: {title}"));
+        return false;
+    }
+    if leave_training_if_open(btns) {
+        return true;
+    }
+    if let Some(b) = find_btn(btns, |b| {
+        b.path.contains("SingleModeMainViewStablesPanel")
+            && (b.name.contains("LiveMainStablesPanelButton") || b.path.contains("ScenarioLive"))
+    }) {
+        if click_live(b, "Open Grand Live Lessons") {
+            set_status("Opening Grand Live lessons");
+            return true;
+        }
+    }
+    false
+}
+
+// ── Shared button-matching helpers ───────────────────────────────────────────
+
+fn find_btn<'a, F: Fn(&LiveBtn) -> bool>(btns: &'a [LiveBtn], pred: F) -> Option<&'a LiveBtn> {
+    btns.iter().find(|b| pred(b))
+}
+
+unsafe fn leave_training_if_open(btns: &[LiveBtn]) -> bool {
+    let in_training = !bridge::all_of_class("Gallop.SingleModeMainViewTrainingFooterItem").is_empty()
+        || btns
+            .iter()
+            .any(|b| b.path.contains("TrainingFooter") || b.path.contains("TrainingMenu/Button"));
+    if !in_training {
+        return false;
+    }
+    if let Some(b) = find_btn(btns, |b| {
+        b.name == "BackButton"
+            && (b.path.contains("FooterBackButton")
+                || b.path.contains("SingleMode")
+                || b.path.contains("CommonFooter"))
+    }) {
+        if click_live(b, "Back from Training") {
+            set_status("Returning from Training to Home");
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn find_any_paddock() -> Option<*mut c_void> {
+    bridge::first_of_class("Gallop.SingleModeScenarioVenusScenarioRacePaddockViewController")
+        .or_else(|| bridge::first_of_class("Gallop.SingleModePaddockViewController"))
+}
+
+unsafe fn click_race_result_cutin(btns: &[LiveBtn]) -> bool {
+    if let Some(b) = find_btn(btns, |b| {
+        let pl = b.path.to_ascii_lowercase();
+        let nl = b.name.to_ascii_lowercase();
+        (pl.contains("resultcutin") || pl.contains("teamstadiumresultcutin"))
+            && (nl == "tapbutton" || nl.contains("tap") || nl.contains("next"))
+    }) {
+        if press_or_click_live(b, "View Results Cut-in") {
+            set_status("Advancing View Results cut-in");
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn click_post_race_next(btns: &[LiveBtn]) -> bool {
+    if click_race_result_cutin(btns) {
+        return true;
+    }
+    if let Some(b) = find_btn(btns, |b| {
+        let nl = b.name.to_ascii_lowercase();
+        let pl = b.path.to_ascii_lowercase();
+        (pl.contains("result") || pl.contains("race") || pl.contains("reward"))
+            && (nl.contains("next")
+                || nl.contains("close")
+                || nl == "buttonnext"
+                || nl == "screentap")
+            && !nl.contains("continue")
+            && !nl.contains("clock")
+            && !nl.contains("retry")
+    }) {
+        if click_live(b, "Race Result Next") {
+            set_status("Advancing race result");
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogSide {
+    Left,
+    Right,
+}
+
+fn has_play_dialog(btns: &[LiveBtn], needle: &str) -> bool {
+    let lo = needle.to_ascii_lowercase();
+    btns.iter()
+        .any(|b| b.path.contains("DialogCanvas") && b.path.to_ascii_lowercase().contains(&lo))
+}
+
+fn play_dialog_footer_buttons(btns: &[LiveBtn]) -> Vec<&LiveBtn> {
+    btns.iter()
+        .filter(|b| {
+            b.path.contains("DialogCanvas")
+                && (b.path.contains("/Footer/Buttons/")
+                    || b.name.contains("ButtonRight")
+                    || b.name.contains("ButtonLeft")
+                    || b.name.contains("ButtonCenter")
+                    || b.name.contains("RightButton")
+                    || b.name.contains("LeftButton")
+                    || b.name.contains("OkButton")
+                    || b.name.contains("CloseButton")
+                    || b.name.contains("CancelButton"))
+        })
+        .collect()
+}
+
+fn has_any_play_dialog_buttons(btns: &[LiveBtn]) -> bool {
+    !play_dialog_footer_buttons(btns).is_empty()
+}
+
+/// True if any modal `DialogCommon(Clone)` or its `InputBlock` is currently live on `DialogCanvas`
+/// in the play pane (used to prevent clicking Home buttons behind an open modal).
+fn has_open_play_dialog(btns: &[LiveBtn]) -> bool {
+    btns.iter().any(|b| {
+        b.path.contains("DialogCanvas")
+            && !is_right_sidebar_path(&b.path)
+            && (b.path.contains("DialogCommon") || b.name == "InputBlock")
+    })
+}
+
+/// True if `class_name` has at least one active instance inside a play-pane `DialogCommon(Clone)`.
+unsafe fn has_active_play_dialog_class(class_name: &str) -> bool {
+    for comp in bridge::all_of_class(class_name) {
+        if let Some(dlg_root) = bridge::dialog_common_root(comp) {
+            let root_path = bridge::object_path(dlg_root);
+            if !root_path.is_empty() && !is_right_sidebar_path(&root_path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn click_single_info_dialog(btns: &[LiveBtn]) -> bool {
+    let footer = play_dialog_footer_buttons(btns);
+    if footer.len() == 1 {
+        let b = footer[0];
+        if click_live(b, "Dismiss Info Dialog") {
+            set_status("Dismissing popup");
+            return true;
+        }
+    }
+    // Full-screen WithoutFrame info banners (e.g. Goal Cleared / GM Race Schedule popup)
+    if let Some(b) = find_btn(btns, |b| {
+        b.path.contains("DialogCanvas")
+            && b.path.contains("WithoutFrame")
+            && b.name == "ButtonCommon"
+            && (b.path.contains("DialogSingleModeRouteClear")
+                || b.path.contains("DialogSingleModeScenarioVenusScenarioRaceList"))
+    }) {
+        if click_live(b, "Dismiss Banner Dialog") {
+            set_status("Dismissing banner popup");
+            return true;
+        }
+    }
+    false
+}
+
+/// Click the Left or Right footer button belonging strictly to `class_name`'s own enclosing
+/// `DialogCommon(Clone)`. Returns `false` if `class_name` is not open or has no live footer
+/// button under its own `DialogCommon(Clone)` (never clicks a buried or unrelated dialog!).
+unsafe fn click_dialog_btn_for_class(
+    class_name: &str,
+    btns: &[LiveBtn],
+    side: DialogSide,
+    label: &str,
+) -> bool {
+    let comps = bridge::all_of_class(class_name);
+    if comps.is_empty() {
+        return false;
+    }
+    let all_footer = play_dialog_footer_buttons(btns);
+    if all_footer.is_empty() {
+        return false;
+    }
+    for comp in comps {
+        let Some(dlg_root) = bridge::dialog_common_root(comp) else {
+            continue;
+        };
+        let root_path = bridge::object_path(dlg_root);
+        if root_path.is_empty() || is_right_sidebar_path(&root_path) {
+            continue;
+        }
+        let scoped: Vec<&LiveBtn> = all_footer
+            .iter()
+            .copied()
+            .filter(|b| bridge::is_same_or_descendant_depth(b.ptr as *mut c_void, dlg_root, 14))
+            .collect();
+        if scoped.is_empty() {
+            continue;
+        }
+        if pick_and_click_footer(&scoped, side, label) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pick_and_click_footer(footer: &[&LiveBtn], side: DialogSide, label: &str) -> bool {
+    if footer.is_empty() {
+        return false;
+    }
+    let chosen = footer
+        .iter()
+        .find(|b| {
+            let nl = b.name.to_ascii_lowercase();
+            match side {
+                DialogSide::Right => {
+                    nl.contains("right")
+                        || nl.contains("ok")
+                        || nl.contains("decide")
+                        || nl.contains("yes")
+                        || nl.contains("confirm")
+                        || nl.contains("center")
+                }
+                DialogSide::Left => {
+                    nl.contains("left")
+                        || nl.contains("cancel")
+                        || nl.contains("close")
+                        || nl.contains("no")
+                }
+            }
+        })
+        .or_else(|| match side {
+            DialogSide::Right => footer.last(),
+            DialogSide::Left => footer.first(),
+        });
+    if let Some(b) = chosen {
+        return click_live(b, label);
+    }
+    false
+}
+
+fn click_play_dialog_btn(btns: &[LiveBtn], side: DialogSide, label: &str) -> bool {
+    let footer = play_dialog_footer_buttons(btns);
+    pick_and_click_footer(&footer, side, label)
+}
+
+/// Find the main clickable `ButtonCommon` under a list-item MonoBehaviour (`parent_comp`).
+/// Always prefers the row's background/frame button (`Bg` / `BaseFrame`) over portrait or info
+/// icons (like `CharacterButton(Clone)` inside `DialogSingleModeOutingPartnerSelectItem`).
+unsafe fn find_button_under_component<'a>(
+    btns: &'a [LiveBtn],
+    parent_comp: *mut c_void,
+) -> Option<&'a LiveBtn> {
+    let parent_tf = bridge::component_transform(parent_comp)?;
+    let matches: Vec<&'a LiveBtn> = btns
+        .iter()
+        .filter(|b| bridge::is_same_or_descendant(b.ptr as *mut c_void, parent_tf))
+        .collect();
+    matches
+        .iter()
+        .copied()
+        .find(|b| b.name == "Bg" || b.name == "BaseFrame")
+        .or_else(|| {
+            matches.iter().copied().find(|b| {
+                let nl = b.name.to_ascii_lowercase();
+                !nl.contains("characterbutton")
+                    && !nl.contains("info")
+                    && !nl.contains("detail")
+                    && !nl.contains("trophy")
+            })
+        })
+        .or_else(|| matches.first().copied())
+}
+
+// ── IL2CPP bridge helpers (main thread only) ─────────────────────────────────
+
+mod bridge {
+    use super::*;
+
+    fn plausible(p: *mut c_void) -> bool {
+        let v = p as usize;
+        v >= 0x10000 && v < 0x0000_8000_0000_0000
+    }
+
+    pub unsafe fn method_on_instance(obj: *mut c_void, name: &str, argc: i32) -> il2cpp::Method {
+        if !plausible(obj) {
+            return std::ptr::null_mut();
+        }
+        let mut k = il2cpp::object_class(obj as il2cpp::Object);
+        for _ in 0..16 {
+            if k.is_null() {
+                break;
+            }
+            let m = il2cpp::method(k, name, argc);
+            if !m.is_null() {
+                return m;
+            }
+            k = il2cpp::class_parent(k);
+        }
+        std::ptr::null_mut()
+    }
+
+    fn find_objects_method() -> il2cpp::Method {
+        static M: OnceLock<usize> = OnceLock::new();
+        let ptr = *M.get_or_init(|| {
+            let k = il2cpp::class("UnityEngine.Object");
+            if k.is_null() {
+                0
+            } else {
+                il2cpp::method(k, "FindObjectsOfType", 1) as usize
+            }
+        });
+        ptr as il2cpp::Method
+    }
+
+    fn cached_type_object(class_name: &str) -> il2cpp::Object {
+        static CACHE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+        let m = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(g) = m.lock() {
+            if let Some(&v) = g.get(class_name) {
+                return v as il2cpp::Object;
+            }
+        }
+        let k = il2cpp::class(class_name);
+        let ty = if k.is_null() {
+            std::ptr::null_mut()
+        } else {
+            il2cpp::type_object(k)
+        };
+        if let Ok(mut g) = m.lock() {
+            g.insert(class_name.to_string(), ty as usize);
+        }
+        ty
+    }
+
+    pub unsafe fn all_of_class(class_name: &str) -> Vec<*mut c_void> {
+        let f = find_objects_method();
+        let ty = cached_type_object(class_name);
+        if f.is_null() || ty.is_null() {
+            return Vec::new();
+        }
+        let mut args = [ty as *mut c_void];
+        let (arr, exc) = il2cpp::runtime_invoke_exc(f, std::ptr::null_mut(), &mut args);
+        if !exc.is_null() || arr.is_null() {
+            return Vec::new();
+        }
+        let n = crate::htt_il2cpp::array_len(arr as *mut _);
+        if n == 0 || n > 1024 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let elem = *((arr as usize + 0x20 + i * 8) as *const *mut c_void);
+            if plausible(elem) {
+                out.push(elem);
+            }
+        }
+        out
+    }
+
+    pub unsafe fn first_of_class(class_name: &str) -> Option<*mut c_void> {
+        all_of_class(class_name).into_iter().next()
+    }
+
+    pub unsafe fn check_danger_screens() -> Option<String> {
+        let k_dm = il2cpp::class("Gallop.DialogManager");
+        if !k_dm.is_null() {
+            let m_err = il2cpp::method(k_dm, "get_IsShowErrorDialog", 0);
+            if !m_err.is_null() {
+                let (ret, exc) = il2cpp::runtime_invoke_exc(m_err, std::ptr::null_mut(), &mut []);
+                if exc.is_null() && unbox_i64(ret).unwrap_or(0) != 0 {
+                    return Some("Game error dialog open".into());
+                }
+            }
+        }
+        for cls in [
+            "Gallop.DialogSingleModeRouteContinue",
+            "Gallop.DialogSingleModeScenarioVenusScenarioRaceContinue",
+            "Gallop.DialogSingleModeScenarioFreeRaceContinue",
+            "Gallop.DialogSingleModeScenarioTeamRaceContinue",
+        ] {
+            if first_of_class(cls).is_some() {
+                return Some("Alarm Clock / Continue dialog — decide manually".into());
+            }
+        }
+        if first_of_class("Gallop.SingleModeSkillLearningViewController").is_some() {
+            return Some("Skill Learning screen open".into());
+        }
+        if first_of_class("Gallop.DialogSingleModeDeleteConfirm").is_some()
+            || first_of_class("Gallop.DialogDecideRetire").is_some()
+        {
+            return Some("Retire confirmation dialog open".into());
+        }
+        None
+    }
+
+    pub unsafe fn component_transform(comp: *mut c_void) -> Option<*mut c_void> {
+        if !plausible(comp) {
+            return None;
+        }
+        let tf = invoke0(comp, il2cpp::object_class(comp as il2cpp::Object), "get_transform");
+        plausible(tf).then_some(tf)
+    }
+
+    /// True if `child_comp` sits on `ancestor_tf` or up to `max_depth` levels underneath it.
+    pub unsafe fn is_same_or_descendant_depth(
+        child_comp: *mut c_void,
+        ancestor_tf: *mut c_void,
+        max_depth: usize,
+    ) -> bool {
+        let Some(mut tf) = component_transform(child_comp) else {
+            return false;
+        };
+        for _ in 0..max_depth {
+            if tf == ancestor_tf {
+                return true;
+            }
+            if !plausible(tf) {
+                return false;
+            }
+            tf = invoke0(tf, il2cpp::object_class(tf as il2cpp::Object), "get_parent");
+        }
+        false
+    }
+
+    /// True if `child_comp` sits on `ancestor_tf` or up to 8 levels underneath it.
+    pub unsafe fn is_same_or_descendant(child_comp: *mut c_void, ancestor_tf: *mut c_void) -> bool {
+        is_same_or_descendant_depth(child_comp, ancestor_tf, 8)
+    }
+
+    /// Walk up from a dialog content MonoBehaviour to its enclosing `DialogCommon(Clone)` Transform.
+    pub unsafe fn dialog_common_root(comp: *mut c_void) -> Option<*mut c_void> {
+        let mut tf = component_transform(comp)?;
+        for _ in 0..14 {
+            if !plausible(tf) {
+                return None;
+            }
+            let k = il2cpp::object_class(tf as il2cpp::Object);
+            let name = plain_string(invoke0(tf, k, "get_name"));
+            if name.starts_with("DialogCommon") {
+                return Some(tf);
+            }
+            tf = invoke0(tf, k, "get_parent");
+        }
+        None
+    }
+
+    /// Collect all `TextCommon.get_text()` strings that are descendants of `parent_comp`.
+    pub unsafe fn descendant_texts(parent_comp: *mut c_void, all_texts: &[*mut c_void]) -> String {
+        let Some(parent_tf) = component_transform(parent_comp) else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        for &tc in all_texts {
+            if is_same_or_descendant(tc, parent_tf) {
+                let k = il2cpp::object_class(tc as il2cpp::Object);
+                let s = plain_string(invoke0(tc, k, "get_text"));
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+            }
+        }
+        parts.join(" ")
+    }
+
+    pub unsafe fn race_list_item_program_id(item: *mut c_void) -> Option<i64> {
+        let k = il2cpp::object_class(item as il2cpp::Object);
+        let prog = invoke0(item, k, "get_Program");
+        if !plausible(prog) {
+            return None;
+        }
+        let pk = il2cpp::object_class(prog as il2cpp::Object);
+        for getter in ["get_Id", "get_ProgramId", "get_id"] {
+            let val = invoke0(prog, pk, getter);
+            if let Some(id) = unbox_i64(val) {
+                if id > 0 {
+                    return Some(id);
+                }
+            }
+        }
+        for field in ["Id", "id", "_id", "ProgramId"] {
+            if let Some(off) = il2cpp::field_offset(pk, field) {
+                let id = *((prog as usize + off) as *const i32) as i64;
+                if id > 0 {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    pub unsafe fn sibling_index(component: *mut c_void) -> Option<i32> {
+        sibling_index_up(component, 0)
+    }
+
+    pub unsafe fn sibling_index_up(component: *mut c_void, levels: usize) -> Option<i32> {
+        let mut tf = component_transform(component)?;
+        for _ in 0..levels {
+            tf = invoke0(tf, il2cpp::object_class(tf as il2cpp::Object), "get_parent");
+            if !plausible(tf) {
+                return None;
+            }
+        }
+        let k = il2cpp::object_class(tf as il2cpp::Object);
+        let m = il2cpp::method(k, "GetSiblingIndex", 0);
+        if m.is_null() {
+            return None;
+        }
+        let (r, exc) = il2cpp::runtime_invoke_exc(m, tf as il2cpp::Object, &mut []);
+        if !exc.is_null() || r.is_null() {
+            return None;
+        }
+        Some(*((r as usize + 0x10) as *const i32))
+    }
+
+    pub unsafe fn object_path(component: *mut c_void) -> String {
+        let Some(mut tf) = component_transform(component) else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        for _ in 0..12 {
+            if !plausible(tf) {
+                break;
+            }
+            let k = il2cpp::object_class(tf as il2cpp::Object);
+            parts.push(plain_string(invoke0(tf, k, "get_name")));
+            tf = invoke0(tf, k, "get_parent");
+        }
+        parts.reverse();
+        parts.join("/")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sweepy::format_decision;
+    use serde_json::json;
+
+    #[test]
+    fn manual_pause_gate_catches_alarm_clock_and_manual_screens() {
+        assert!(manual_pause_reason(&AdviceAction::ManualPause {
+            reason: "BUY SKILLS (3)".into()
+        })
+        .is_some());
+        assert!(manual_pause_reason(&AdviceAction::RacePrediction {
+            predicted_rank: 4,
+            clock_limit: 1,
+            alarm_clock: true,
+        })
+        .is_some());
+        assert!(manual_pause_reason(&AdviceAction::RacePrediction {
+            predicted_rank: 1,
+            clock_limit: 1,
+            alarm_clock: false,
+        })
+        .is_none());
+        assert!(manual_pause_reason(&AdviceAction::Training {
+            facility_idx: 0,
+            command_id: 101,
+            is_summer: false,
+        })
+        .is_none());
+        assert!(manual_pause_reason(&AdviceAction::Wisdom).is_none());
+    }
+
+    #[test]
+    fn right_sidebar_paths_are_excluded() {
+        assert!(is_right_sidebar_path(
+            "UIManager/SteamUIManager(Clone)/RightUIRoot/GameCanvas/DialogCanvas/MenuRoot/JukeBoxRoot/LikeButton"
+        ));
+        assert!(is_right_sidebar_path(
+            "RightDialogBaseRoot/RightDialogCanvas/DialogCommonSteam(Clone)/Footer/Buttons/ButtonCenter"
+        ));
+        assert!(!is_right_sidebar_path(
+            "Gallop.GameSystem/SystemManagerRoot/SystemSingleton/UIManager/GameCanvas/MainCanvas/SingleModeMainView(Clone)/ContentsRoot/Bottom/SingleModeMainViewStablesPanel/Top/TrainingButton"
+        ));
+        assert!(!is_right_sidebar_path(
+            "Gallop.GameSystem/SystemManagerRoot/SystemSingleton/UIManager/GameCanvas/MainCanvas/StoryView(Clone)/ContentsRoot/Choice/StoryViewChoiceButton01"
+        ));
+    }
+
+    #[test]
+    fn format_decision_emits_typed_actions_for_gm_flows() {
+        let state = json!({
+            "chara_info": { "turn": 24, "scenario_id": 5 },
+            "venus_data_set": {
+                "venus_spirit_active_effect_info_array": [{ "chara_id": 9040 }]
+            },
+            "unchecked_event_array": [{
+                "event_id": 1001,
+                "story_id": 501001510,
+                "event_contents_info": {
+                    "choice_array": [{ "select_index": 1 }, { "select_index": 2 }]
+                }
+            }]
+        });
+
+        let train = format_decision(
+            &json!({"op": "rpc_step", "params": {"endpoint": "/single_mode/exec_command", "payload": {"command_id": 101}}}),
+            &state,
+            false,
+        );
+        assert_eq!(
+            train.action,
+            AdviceAction::Training {
+                facility_idx: 0,
+                command_id: 101,
+                is_summer: false,
+            }
+        );
+
+        let wisdom = format_decision(
+            &json!({"op": "rpc_step", "params": {"endpoint": "/single_mode_venus/spirit_use", "payload": {}}}),
+            &state,
+            false,
+        );
+        assert_eq!(wisdom.action, AdviceAction::Wisdom);
+
+        let outing = format_decision(
+            &json!({"op": "rpc_step", "params": {"endpoint": "/single_mode/exec_command", "payload": {"command_id": 390, "select_id": 2002}}}),
+            &state,
+            false,
+        );
+        assert_eq!(
+            outing.action,
+            AdviceAction::Outing {
+                is_pal: true,
+                select_id: 2002,
+                is_summer: false,
+            }
+        );
+
+        let choice = format_decision(
+            &json!({"op": "rpc_step", "params": {"endpoint": "/single_mode/check_event", "payload": {"choice_number": 2}}}),
+            &state,
+            false,
+        );
+        assert_eq!(
+            choice.action,
+            AdviceAction::EventChoice {
+                slot: 2,
+                choice_count: 2,
+            }
+        );
+
+        let vrace = format_decision(
+            &json!({"op": "venus_race_macro", "params": {"phase": "entry", "running_style": 1}}),
+            &state,
+            true,
+        );
+        assert_eq!(
+            vrace.action,
+            AdviceAction::VenusRace {
+                phase: "entry".into(),
+                running_style: 1,
+            }
+        );
+
+        let finish = format_decision(&json!({"op": "terminal_finish", "params": {}}), &state, false);
+        assert!(manual_pause_reason(&finish.action).is_some());
+    }
+
+    #[test]
+    fn autoplay_defaults_off_and_toggles_cleanly() {
+        set_enabled(false, "test reset");
+        assert!(!is_enabled());
+        set_enabled(true, "test on");
+        assert!(is_enabled());
+        set_enabled(false, "test pause");
+        assert!(!is_enabled());
+        assert!(status().contains("test pause"));
+    }
+}

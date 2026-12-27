@@ -187,6 +187,8 @@ unsafe extern "C" fn on_button_update(this: *mut c_void, m: *mut c_void) {
         // Team Trials auto-player: same per-button tick, same reason - the screens it walks have
         // no controller we detour. Two atomic loads and a name compare when idle.
         crate::ttplay::on_button_update(this);
+        // Sweepy Career Autoplay: observes live Home/Race/Skip buttons (1 atomic load when idle).
+        crate::sweepy::autoplay::on_button_update(this);
         // Race summary: reveal the pending post-race window once the result panel is on screen.
         crate::race_summary::on_button_update(this);
     }

@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+pub mod autoplay;
 pub mod catalog;
 pub mod client;
 pub mod stripper;
@@ -110,6 +111,8 @@ pub struct SweepyConfig {
     pub auto_ask: bool,
     pub mode: String, // "scoremaxxer" | "parent_farmer"
     pub parent_config: ParentConfig,
+    pub autoplay_dry_run: bool,
+    pub autoplay_delay_ms: u64,
 }
 
 fn generate_salt() -> String {
@@ -134,6 +137,8 @@ impl Default for SweepyConfig {
             auto_ask: true,
             mode: "scoremaxxer".into(),
             parent_config: ParentConfig::default(),
+            autoplay_dry_run: false,
+            autoplay_delay_ms: 650,
         }
     }
 }
@@ -287,6 +292,7 @@ fn load_config() -> SweepyConfig {
         "scoremaxxer".into()
     };
     cfg.parent_config = normalize_parent_config(&cfg.parent_config);
+    cfg.autoplay_delay_ms = cfg.autoplay_delay_ms.clamp(250, 3000);
     cfg
 }
 
@@ -330,6 +336,7 @@ pub struct TelemetrySnap {
     pub gm_fragments: usize,
     pub live_perf: [i64; 5],
     pub live_mastered: usize,
+    pub running_style: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -345,6 +352,65 @@ pub struct EventViewSnap {
     pub choices: Vec<EventChoiceSnap>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AdviceAction {
+    #[default]
+    None,
+    Searching,
+    Training {
+        facility_idx: usize,
+        command_id: i64,
+        is_summer: bool,
+    },
+    Rest {
+        is_summer: bool,
+    },
+    Infirmary,
+    Outing {
+        is_pal: bool,
+        select_id: i64,
+        is_summer: bool,
+    },
+    EventChoice {
+        slot: i32,
+        choice_count: usize,
+    },
+    ContinueEvent,
+    Wisdom,
+    Race {
+        phase: String,
+        program_id: i64,
+        race_name: String,
+        running_style: i64,
+        mandatory: bool,
+        clock_limit: i64,
+    },
+    VenusRace {
+        phase: String,
+        running_style: i64,
+    },
+    RacePrediction {
+        predicted_rank: i32,
+        clock_limit: i32,
+        alarm_clock: bool,
+    },
+    RaceEnd {
+        result_rank: i32,
+    },
+    ChangeRunningStyle {
+        running_style: i64,
+    },
+    LiveConcert,
+    LiveSquare {
+        square_id: i64,
+        slot: Option<i64>,
+        title: String,
+    },
+    ManualPause {
+        reason: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct AdviceSnap {
     pub category: String,
@@ -353,6 +419,7 @@ pub struct AdviceSnap {
     pub extra_lines: Vec<String>,
     pub highlight_facility: Option<usize>, // 0=Spd, 1=Sta, 2=Pow, 3=Gut, 4=Wit
     pub highlight_choice_slot: Option<i32>,
+    pub action: AdviceAction,
 }
 
 impl Default for AdviceSnap {
@@ -364,6 +431,7 @@ impl Default for AdviceSnap {
             extra_lines: Vec::new(),
             highlight_facility: None,
             highlight_choice_slot: None,
+            action: AdviceAction::None,
         }
     }
 }
@@ -433,9 +501,14 @@ fn set_brain_status(status: &str, detail: impl Into<String>) {
 }
 
 fn set_advice(adv: AdviceSnap) {
-    if let Ok(mut u) = ui_lock().lock() {
-        u.advice = adv;
-    }
+    let (turn, scen_id, running_style) = ui_lock()
+        .lock()
+        .map(|mut u| {
+            u.advice = adv.clone();
+            (u.telemetry.turn, u.telemetry.scenario_id, u.telemetry.running_style)
+        })
+        .unwrap_or((0, 0, 0));
+    autoplay::notify_advice(adv, turn, scen_id, running_style);
 }
 
 pub fn get_config() -> SweepyConfig {
@@ -462,6 +535,7 @@ pub fn update_config<F: FnOnce(&mut SweepyConfig)>(f: F, reset_session: bool, re
     if let Ok(mut c) = config_lock().lock() {
         f(&mut c);
         c.parent_config = normalize_parent_config(&c.parent_config);
+        c.autoplay_delay_ms = c.autoplay_delay_ms.clamp(250, 3000);
         c.api_key = c.api_key.trim().to_string();
         c.api_url = c.api_url.trim().trim_end_matches('/').to_string();
         if c.api_url.is_empty() {
@@ -1208,6 +1282,7 @@ impl EngineState {
 
         // Update UI telemetry & event view
         self.publish_telemetry();
+        autoplay::notify_state_advanced();
         if data_block.contains_key("unchecked_event_array") || has_wrapper {
             self.publish_event_view(&current_events);
         }
@@ -1260,6 +1335,11 @@ impl EngineState {
                                 category: "infirmary".into(),
                                 headline: format!("PREDICTED FINISH: P{rank} — USE ALARM CLOCK!"),
                                 subline: format!("Goal requires P{clock_limit} or better"),
+                                action: AdviceAction::RacePrediction {
+                                    predicted_rank: rank,
+                                    clock_limit,
+                                    alarm_clock: true,
+                                },
                                 ..Default::default()
                             }
                         } else {
@@ -1267,6 +1347,11 @@ impl EngineState {
                                 category: "race".into(),
                                 headline: format!("RACE RUNNING · PREDICTED FINISH: P{rank}"),
                                 subline: "Wait for race to finish and tap through results".into(),
+                                action: AdviceAction::RacePrediction {
+                                    predicted_rank: rank,
+                                    clock_limit,
+                                    alarm_clock: false,
+                                },
                                 ..Default::default()
                             }
                         };
@@ -1286,6 +1371,7 @@ impl EngineState {
                     category: "race".into(),
                     headline: format!("RACE FINISHED: P{rr}"),
                     subline: "Tap Next to return to career screen".into(),
+                    action: AdviceAction::RaceEnd { result_rank: rr as i32 },
                     ..Default::default()
                 });
                 return;
@@ -1404,6 +1490,7 @@ impl EngineState {
             gm_fragments: gm_frags,
             live_perf,
             live_mastered,
+            running_style: j_i64(chara.get("running_style")),
         };
 
         if let Ok(mut u) = ui_lock().lock() {
@@ -1487,6 +1574,7 @@ impl EngineState {
                     category: "continue".into(),
                     headline: "CONTINUE EVENT (TAP THROUGH)".into(),
                     subline: sub,
+                    action: AdviceAction::ContinueEvent,
                     ..Default::default()
                 });
                 return;
@@ -1750,6 +1838,7 @@ fn run_decide_worker(
                     category: "searching".into(),
                     headline: "SWEEPY THINKING...".into(),
                     subline: sub,
+                    action: AdviceAction::Searching,
                     ..Default::default()
                 });
             },
@@ -1776,6 +1865,9 @@ fn run_decide_worker(
                             category: "finish".into(),
                             headline: "CAREER COMPLETE!".into(),
                             subline: "Finish your career on the final screen".into(),
+                            action: AdviceAction::ManualPause {
+                                reason: "Career complete".into(),
+                            },
                             ..Default::default()
                         });
                         set_brain_status("ready", format!("T{turn} Complete"));
@@ -1849,6 +1941,7 @@ fn run_decide_worker(
                     category: "searching".into(),
                     headline: "SKIPPING SKILL BUY...".into(),
                     subline: format!("Asking Sweepy for non-skill action (T{turn})"),
+                    action: AdviceAction::Searching,
                     ..Default::default()
                 });
                 continue;
@@ -1863,6 +1956,13 @@ fn run_decide_worker(
                     category: if turn >= 78 { "finish".into() } else { "info".into() },
                     headline: if turn >= 78 { "FINISH CAREER".into() } else { "PROCEED (SKILL BUY SKIPPED)".into() },
                     subline: "Advise Skills is OFF — pick skills yourself or continue".into(),
+                    action: AdviceAction::ManualPause {
+                        reason: if turn >= 78 {
+                            "Career finish / final skills".into()
+                        } else {
+                            "Skill buy skipped — review manually".into()
+                        },
+                    },
                     ..Default::default()
                 });
                 set_brain_status("ready", format!("T{turn} OK"));
@@ -1886,6 +1986,9 @@ fn run_decide_worker(
             category: "error".into(),
             headline: "SWEEPY SERVER ERROR".into(),
             subline: msg.clone(),
+            action: AdviceAction::ManualPause {
+                reason: format!("Sweepy server error: {msg}"),
+            },
             ..Default::default()
         });
         set_brain_status("error", msg.chars().take(80).collect::<String>());
@@ -2048,6 +2151,9 @@ fn format_skill_list(raw_arr: Option<&J>, title_prefix: &str) -> AdviceSnap {
             category: "skills".into(),
             headline: "NO SKILLS TO BUY".into(),
             subline: "Proceed without buying skills".into(),
+            action: AdviceAction::ManualPause {
+                reason: "Skill screen (no skills to buy)".into(),
+            },
             ..Default::default()
         };
     }
@@ -2067,9 +2173,10 @@ fn format_skill_list(raw_arr: Option<&J>, title_prefix: &str) -> AdviceSnap {
     };
     AdviceSnap {
         category: "skills".into(),
-        headline,
+        headline: headline.clone(),
         subline,
         extra_lines: names,
+        action: AdviceAction::ManualPause { reason: headline },
         ..Default::default()
     }
 }
@@ -2129,6 +2236,14 @@ fn format_race_macro(op: &str, params: &JsonMap<String, J>, state: &J, burn_cloc
         category: "race".into(),
         headline,
         subline,
+        action: AdviceAction::Race {
+            phase: phase.to_string(),
+            program_id: pid,
+            race_name: info.name,
+            running_style: style_id,
+            mandatory,
+            clock_limit,
+        },
         ..Default::default()
     }
 }
@@ -2176,7 +2291,9 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                 category = "outing".into();
                 if eff_cmd == 390 || select_id > 0 {
                     headline = "PAL / GROUP OUTING".into();
-                    if select_id > 0 {
+                    if matches!(select_id, 9040..=9042) {
+                        format!("Choose Recreation -> {}", goddess_label(select_id))
+                    } else if select_id > 0 {
                         format!("Choose Recreation -> Pal / Date outing (slot {select_id})")
                     } else {
                         "Choose Recreation -> Pal / Group outing".into()
@@ -2196,40 +2313,122 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                 String::new()
             };
 
+            let is_summer = matches!(eff_cmd, 601..=605 | 304)
+                || matches!(
+                    state.get("chara_info").map(|c| j_i64(c.get("turn"))).unwrap_or(0),
+                    37..=40 | 61..=64
+                );
+            let action = if let Some(idx) = fac_idx {
+                AdviceAction::Training {
+                    facility_idx: idx,
+                    command_id: eff_cmd,
+                    is_summer,
+                }
+            } else if category == "outing" || cmd_type == 3 {
+                if eff_cmd == 304 && select_id == 0 {
+                    AdviceAction::Rest { is_summer: true }
+                } else {
+                    AdviceAction::Outing {
+                        is_pal: eff_cmd == 390 || select_id > 0,
+                        select_id,
+                        is_summer,
+                    }
+                }
+            } else if category == "rest" {
+                AdviceAction::Rest { is_summer }
+            } else if category == "infirmary" {
+                AdviceAction::Infirmary
+            } else if category == "race" {
+                AdviceAction::Race {
+                    phase: "entry".into(),
+                    program_id: 0,
+                    race_name: String::new(),
+                    running_style: 0,
+                    mandatory: true,
+                    clock_limit: if burn_clocks { 1 } else { 18 },
+                }
+            } else {
+                AdviceAction::ManualPause {
+                    reason: headline.clone(),
+                }
+            };
+
             return AdviceSnap {
                 category,
                 headline,
                 subline,
                 highlight_facility: fac_idx,
+                action,
                 ..Default::default()
             };
         }
 
         if endpoint.ends_with("/check_event") {
-            let choice_num = j_i64(payload.get("choice_number")) as i32;
+            let mut choice_num = j_i64(payload.get("choice_number")) as i32;
             let ev = state
                 .get("unchecked_event_array")
                 .and_then(|a| a.as_array())
                 .and_then(|a| a.first());
+            let choice_count = ev.map(|e| event_choices(e).len()).unwrap_or(2);
             let sid = ev.map(|e| j_i64(e.get("story_id"))).unwrap_or(0);
             let ev_name = if sid > 0 {
                 catalog().story_name(sid)
             } else {
                 format!("Event #{}", j_i64(payload.get("event_id")))
             };
+            // Honor user event_locks locally in BOTH Scoremaxxer and Parent Farmer modes!
+            let mut locked_override = false;
+            if sid > 0 && choice_count >= 2 {
+                let cfg = get_config();
+                let locks = &cfg.parent_config.event_locks;
+                if !locks.is_empty() {
+                    let card_id = state
+                        .get("chara_info")
+                        .map(|c| j_i64(c.get("card_id")))
+                        .unwrap_or(0);
+                    let sup_ids: Vec<i64> = state
+                        .get("chara_info")
+                        .and_then(|c| c.get("support_card_array"))
+                        .and_then(|a| a.as_array())
+                        .map(|a| a.iter().map(|r| j_i64(r.get("support_card_id"))).filter(|&x| x > 0).collect())
+                        .unwrap_or_default();
+                    let matched_ci = locks
+                        .get(&format!("{sid}:{card_id}"))
+                        .copied()
+                        .or_else(|| {
+                            sup_ids
+                                .iter()
+                                .find_map(|sc| locks.get(&format!("{sid}:{sc}")).copied())
+                        })
+                        .or_else(|| locks.get(&sid.to_string()).copied());
+                    if let Some(ci) = matched_ci {
+                        let slot = ci + 1;
+                        if slot >= 1 && (slot as usize) <= choice_count {
+                            choice_num = slot;
+                            locked_override = true;
+                        }
+                    }
+                }
+            }
             if choice_num <= 0 {
                 return AdviceSnap {
                     category: "continue".into(),
                     headline: "CONTINUE EVENT".into(),
                     subline: ev_name,
+                    action: AdviceAction::ContinueEvent,
                     ..Default::default()
                 };
             }
+            let lock_tag = if locked_override { " [LOCKED]" } else { "" };
             return AdviceSnap {
                 category: "event".into(),
-                headline: format!("PICK CHOICE #{choice_num}"),
+                headline: format!("PICK CHOICE #{choice_num}{lock_tag}"),
                 subline: format!("Event: {ev_name} (Choice {choice_num} from top)"),
                 highlight_choice_slot: Some(choice_num),
+                action: AdviceAction::EventChoice {
+                    slot: choice_num,
+                    choice_count,
+                },
                 ..Default::default()
             };
         }
@@ -2276,6 +2475,11 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                 category: "lesson".into(),
                 headline: format!("BUY {kind_word}: {title}{slot_txt}"),
                 subline: if effect.is_empty() { format!("Square ID {sq_id}") } else { effect },
+                action: AdviceAction::LiveSquare {
+                    square_id: sq_id,
+                    slot: slot_num,
+                    title,
+                },
                 ..Default::default()
             };
         }
@@ -2285,6 +2489,7 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                 category: "concert".into(),
                 headline: "START GRAND LIVE CONCERT".into(),
                 subline: "Tap the Concert button to perform now".into(),
+                action: AdviceAction::LiveConcert,
                 ..Default::default()
             };
         }
@@ -2295,6 +2500,7 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                 category: "wisdom".into(),
                 headline: format!("ACTIVATE {}", g.to_uppercase()),
                 subline: "Use Goddess Wisdom on the home screen before training".into(),
+                action: AdviceAction::Wisdom,
                 ..Default::default()
             };
         }
@@ -2319,6 +2525,9 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                     headline: format!("EVOLVE {} SKILL(S)", names.len()),
                     subline: names.join(", "),
                     extra_lines: names,
+                    action: AdviceAction::ManualPause {
+                        reason: "Skill evolution screen".into(),
+                    },
                     ..Default::default()
                 };
             }
@@ -2326,6 +2535,9 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                 category: "evolve".into(),
                 headline: "CONFIRM SKILL EVOLUTION".into(),
                 subline: "Confirm / skip evolution screen".into(),
+                action: AdviceAction::ManualPause {
+                    reason: "Skill evolution confirmation".into(),
+                },
                 ..Default::default()
             };
         }
@@ -2335,6 +2547,9 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                 category: "minigame".into(),
                 headline: "PLAY MINIGAME".into(),
                 subline: "Complete the minigame (Claw Machine, etc.)".into(),
+                action: AdviceAction::ManualPause {
+                    reason: "Minigame (Claw Machine, etc.)".into(),
+                },
                 ..Default::default()
             };
         }
@@ -2344,6 +2559,9 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                 category: "finish".into(),
                 headline: "FINISH CAREER".into(),
                 subline: "Complete the career and roll sparks".into(),
+                action: AdviceAction::ManualPause {
+                    reason: "Career finish screen".into(),
+                },
                 ..Default::default()
             };
         }
@@ -2362,6 +2580,7 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                     if sname.is_empty() { format!("STYLE #{sid}") } else { sname.to_uppercase() }
                 ),
                 subline: "Change running strategy before starting the race".into(),
+                action: AdviceAction::ChangeRunningStyle { running_style: sid },
                 ..Default::default()
             };
         }
@@ -2370,6 +2589,9 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
             category: "info".into(),
             headline: format!("STEP: {endpoint}"),
             subline: String::new(),
+            action: AdviceAction::ManualPause {
+                reason: format!("Unknown step: {endpoint}"),
+            },
             ..Default::default()
         };
     }
@@ -2380,6 +2602,7 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
 
     if op == "venus_race_macro" {
         let phase = params.get("phase").and_then(|v| v.as_str()).unwrap_or("entry");
+        let style_id = j_i64(params.get("running_style"));
         let clock_note = if burn_clocks { " · Use Clock if not 1st" } else { "" };
         let (headline, subline) = match phase {
             "entry" => (
@@ -2399,6 +2622,10 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
             category: "race".into(),
             headline,
             subline,
+            action: AdviceAction::VenusRace {
+                phase: phase.to_string(),
+                running_style: style_id,
+            },
             ..Default::default()
         };
     }
@@ -2416,6 +2643,9 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
             category: "finish".into(),
             headline: "FINISH CAREER".into(),
             subline: "Complete the career on the final screen".into(),
+            action: AdviceAction::ManualPause {
+                reason: "Career finish screen".into(),
+            },
             ..Default::default()
         };
     }
@@ -2424,6 +2654,9 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
         category: "info".into(),
         headline: format!("ACTION: {op}"),
         subline: String::new(),
+        action: AdviceAction::ManualPause {
+            reason: format!("Unsupported action: {op}"),
+        },
         ..Default::default()
     }
 }

@@ -10,6 +10,7 @@ use crate::overlay::{
     accent, btn, btn_primary, chip_choice, dpi, help_icon, opt_chip, opt_semibold, panel_style,
     status_dot, text_wrapped_colored, toggle_row, BAD, BLUE, DIM, GOLD, GOOD, PINK, TEXT, WARN,
 };
+use crate::sweepy::autoplay;
 use crate::sweepy::catalog::catalog;
 use crate::sweepy::{
     check_brain, get_config, get_ui_snapshot, is_hud_open, reask_now, request_free_key,
@@ -123,6 +124,53 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
         update_config(|c| c.advise_skills = nxt, false, false);
         reask_now();
     }
+
+    ui.dummy([0.0, 6.0]);
+    ui.separator();
+    ui.dummy([0.0, 4.0]);
+    {
+        let _f = opt_semibold(ui, false);
+        ui.text_colored(GOLD, "Career Autoplay (Native IL2CPP · F8 Toggle)");
+    }
+    let ap_on = autoplay::is_enabled();
+    if toggle_row(
+        ui,
+        "##sw_ap_en",
+        "Autoplay active (starts OFF on launch, F8)",
+        ap_on,
+        w,
+    ) {
+        autoplay::set_enabled(!ap_on, "menu toggle");
+    }
+    if toggle_row(
+        ui,
+        "##sw_ap_dry",
+        "Dry-run mode (log clicks without clicking)",
+        cfg.autoplay_dry_run,
+        w,
+    ) {
+        let nxt = !cfg.autoplay_dry_run;
+        update_config(|c| c.autoplay_dry_run = nxt, false, false);
+    }
+    let mut delay_ms = cfg.autoplay_delay_ms as i32;
+    ui.set_next_item_width((w - 140.0).max(120.0));
+    if ui.slider_config("Action delay (ms)##sw_ap_delay", 250, 2500).build(&mut delay_ms) {
+        let d = delay_ms.clamp(250, 2500) as u64;
+        update_config(|c| c.autoplay_delay_ms = d, false, false);
+    }
+    let ap_st = autoplay::status();
+    if !ap_st.is_empty() {
+        let st_col = if ap_on {
+            if cfg.autoplay_dry_run { WARN } else { GOOD }
+        } else if ap_st.starts_with("Paused:") {
+            WARN
+        } else {
+            DIM
+        };
+        text_wrapped_colored(ui, st_col, &format!("Autoplay: {ap_st}"));
+    }
+    ui.dummy([0.0, 4.0]);
+    ui.separator();
 
     ui.dummy([0.0, 6.0]);
 
@@ -648,6 +696,32 @@ pub(crate) fn draw_hud_window(ui: &Ui) {
             ui.dummy([0.0, 4.0]);
             ui.separator();
             ui.dummy([0.0, 2.0]);
+            let ap_on = autoplay::is_enabled();
+            let ap_lbl = if ap_on {
+                if cfg.autoplay_dry_run {
+                    "AUTO: DRY [F8]##sw_q_ap"
+                } else {
+                    "AUTO: ON [F8]##sw_q_ap"
+                }
+            } else {
+                "AUTO: OFF [F8]##sw_q_ap"
+            };
+            {
+                let btn_col = if ap_on {
+                    if cfg.autoplay_dry_run {
+                        [0.45, 0.34, 0.08, 1.0]
+                    } else {
+                        [0.10, 0.44, 0.22, 1.0]
+                    }
+                } else {
+                    [0.20, 0.22, 0.26, 1.0]
+                };
+                let _c = ui.push_style_color(StyleColor::Button, btn_col);
+                if ui.small_button(ap_lbl) {
+                    autoplay::toggle("HUD button");
+                }
+            }
+            ui.same_line();
             if ui.small_button("Re-ask##sw_q_reask") {
                 reask_now();
             }
@@ -657,9 +731,9 @@ pub(crate) fn draw_hud_window(ui: &Ui) {
             }
             ui.same_line();
             let mode_lbl = if cfg.mode == "parent_farmer" {
-                "Mode: Parent##sw_q_mode"
+                "Parent##sw_q_mode"
             } else {
-                "Mode: Score##sw_q_mode"
+                "Score##sw_q_mode"
             };
             if ui.small_button(mode_lbl) {
                 let nxt = if cfg.mode == "parent_farmer" { "scoremaxxer" } else { "parent_farmer" };
@@ -677,6 +751,15 @@ pub(crate) fn draw_hud_window(ui: &Ui) {
             if ui.small_button(ck_lbl) {
                 let nxt = !cfg.burn_clocks;
                 update_config(|c| c.burn_clocks = nxt, false, false);
+            }
+            let ap_st = autoplay::status();
+            if ap_on || ap_st.starts_with("Paused:") {
+                let st_col = if ap_on {
+                    if cfg.autoplay_dry_run { WARN } else { GOOD }
+                } else {
+                    WARN
+                };
+                text_wrapped_colored(ui, st_col, &format!("Auto: {ap_st}"));
             }
         });
 }
