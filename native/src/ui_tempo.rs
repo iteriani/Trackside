@@ -87,6 +87,7 @@ unsafe extern "C" fn update_hook(update_type: i32, mut dt: f32, mut idt: f32, mi
     crate::seh::guard_void("ttplay::pump", crate::ttplay::pump); // Team Trials auto-player: race back to back until RP runs out (no-op if idle)
     crate::crashlog::step("tween:skillbuyer-pump");
     crate::seh::guard_void("skill_buyer::pump", crate::skill_buyer::pump); // Apply Optimal scan/selection driver (guarded, no-op if idle)
+    crate::plugin_api::dispatch_main_thread();
     #[cfg(feature = "banner")]
     {
         crate::crashlog::step("tween:icondump-pump");

@@ -17,7 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use serde::Deserialize;
 
 /// Current exported C-ABI version.
-pub const PLUGIN_API_VERSION: u32 = 1;
+pub const PLUGIN_API_VERSION: u32 = 2;
 
 /// Packet observer callback signature (decrypted msgpack bytes, valid only for the call duration).
 pub type PacketCallback = unsafe extern "C" fn(data: *const u8, len: usize, user_data: *mut c_void);
@@ -25,6 +25,12 @@ pub type PacketCallback = unsafe extern "C" fn(data: *const u8, len: usize, user
 /// Button/action callback signature (UTF-8 action identifier, valid only for the call duration).
 pub type ActionCallback =
     unsafe extern "C" fn(action_ptr: *const u8, action_len: usize, user_data: *mut c_void);
+
+/// Main-thread per-frame callback (invoked from the UI tween update hook under SEH guard).
+pub type MainThreadCallback = unsafe extern "C" fn(user_data: *mut c_void);
+
+/// `ButtonCommon.Update` observer callback (invoked when not inside the overlay menu).
+pub type ButtonUpdateCallback = unsafe extern "C" fn(btn: *mut c_void, user_data: *mut c_void);
 
 #[derive(Clone, Copy)]
 struct PacketSub {
@@ -239,6 +245,72 @@ unsafe fn read_utf8<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
     std::str::from_utf8(bytes).ok()
 }
 
+// ── Main-thread & ButtonCommon.Update subscribers (v2) ─────────────────────────────────
+
+#[derive(Clone, Copy)]
+struct MainSub {
+    id: u64,
+    cb: MainThreadCallback,
+    user_data: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ButtonSub {
+    id: u64,
+    cb: ButtonUpdateCallback,
+    user_data: usize,
+}
+
+static MAIN_COUNT: AtomicUsize = AtomicUsize::new(0);
+static BTN_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+static MAIN_SUBS: OnceLock<Mutex<Vec<MainSub>>> = OnceLock::new();
+static BTN_SUBS: OnceLock<Mutex<Vec<ButtonSub>>> = OnceLock::new();
+
+fn main_subs() -> &'static Mutex<Vec<MainSub>> {
+    MAIN_SUBS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn btn_subs() -> &'static Mutex<Vec<ButtonSub>> {
+    BTN_SUBS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Dispatch the main-thread tick to all registered plugin subscribers.
+pub fn dispatch_main_thread() {
+    if MAIN_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let snapshot: Vec<MainSub> = match main_subs().lock() {
+        Ok(list) => list.clone(),
+        Err(_) => return,
+    };
+    for sub in snapshot {
+        let cb = sub.cb;
+        let ud = sub.user_data as *mut c_void;
+        crate::seh::guard_void("plugin_api::main_thread_cb", || unsafe {
+            cb(ud);
+        });
+    }
+}
+
+/// Dispatch a `ButtonCommon.Update` tick to all registered plugin subscribers.
+pub fn dispatch_button_update(btn: *mut c_void) {
+    if btn.is_null() || BTN_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let snapshot: Vec<ButtonSub> = match btn_subs().lock() {
+        Ok(list) => list.clone(),
+        Err(_) => return,
+    };
+    for sub in snapshot {
+        let cb = sub.cb;
+        let ud = sub.user_data as *mut c_void;
+        crate::seh::guard_void("plugin_api::button_update_cb", || unsafe {
+            cb(btn, ud);
+        });
+    }
+}
+
 // ── Exported C ABI ─────────────────────────────────────────────────────────────────────
 
 #[no_mangle]
@@ -360,6 +432,112 @@ pub unsafe extern "C" fn trackside_unregister_action_cb(id_ptr: *const u8, id_le
     }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn trackside_register_main_thread_cb(
+    cb: MainThreadCallback,
+    user_data: *mut c_void,
+) -> u64 {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut list) = main_subs().lock() {
+        list.push(MainSub {
+            id,
+            cb,
+            user_data: user_data as usize,
+        });
+        MAIN_COUNT.store(list.len(), Ordering::Relaxed);
+        id
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn trackside_unregister_main_thread_cb(id: u64) -> bool {
+    if id == 0 {
+        return false;
+    }
+    if let Ok(mut list) = main_subs().lock() {
+        let before = list.len();
+        list.retain(|s| s.id != id);
+        let removed = list.len() != before;
+        MAIN_COUNT.store(list.len(), Ordering::Relaxed);
+        removed
+    } else {
+        false
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn trackside_register_button_update_cb(
+    cb: ButtonUpdateCallback,
+    user_data: *mut c_void,
+) -> u64 {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut list) = btn_subs().lock() {
+        list.push(ButtonSub {
+            id,
+            cb,
+            user_data: user_data as usize,
+        });
+        BTN_COUNT.store(list.len(), Ordering::Relaxed);
+        id
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn trackside_unregister_button_update_cb(id: u64) -> bool {
+    if id == 0 {
+        return false;
+    }
+    if let Ok(mut list) = btn_subs().lock() {
+        let before = list.len();
+        list.retain(|s| s.id != id);
+        let removed = list.len() != before;
+        BTN_COUNT.store(list.len(), Ordering::Relaxed);
+        removed
+    } else {
+        false
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn trackside_ui_click(btn: *mut c_void) -> bool {
+    if btn.is_null()
+        || crate::hooks::in_heaven()
+        || crate::ui_input::BUSY.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    crate::ui_input::click_now(btn)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn trackside_ui_make_pointer_event() -> *mut c_void {
+    crate::ui_input::make_pointer_event()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn trackside_ui_is_busy() -> bool {
+    crate::ui_input::BUSY.load(Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn trackside_ui_set_busy(busy: bool) {
+    crate::ui_input::BUSY.store(busy, Ordering::SeqCst);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn trackside_is_streamer_mode() -> bool {
+    crate::settings::streamer_mode()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn trackside_in_overlay() -> bool {
+    crate::hooks::in_heaven()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,7 +562,7 @@ mod tests {
         let mut resp_bytes = 0usize;
         let mut req_bytes = 0usize;
         unsafe {
-            assert_eq!(trackside_plugin_api_version(), 1);
+            assert_eq!(trackside_plugin_api_version(), 2);
             let rid = trackside_register_response_cb(capture_len, &mut resp_bytes as *mut _ as *mut c_void);
             let qid = trackside_register_request_cb(capture_len, &mut req_bytes as *mut _ as *mut c_void);
             assert!(rid > 0 && qid > 0);
@@ -446,5 +624,36 @@ mod tests {
             assert!(trackside_hud_clear(id.as_ptr(), id.len()));
             assert!(!active_huds().iter().any(|(k, _)| k == "test_hud_plugin"));
         }
+    }
+
+    unsafe extern "C" fn count_main(ud: *mut c_void) {
+        if !ud.is_null() {
+            *(ud as *mut usize) += 1;
+        }
+    }
+
+    unsafe extern "C" fn count_btn(btn: *mut c_void, ud: *mut c_void) {
+        if !btn.is_null() && !ud.is_null() {
+            *(ud as *mut usize) += btn as usize;
+        }
+    }
+
+    #[test]
+    fn v2_main_thread_and_button_callbacks() {
+        let mut main_hits = 0usize;
+        let mut btn_sum = 0usize;
+        unsafe {
+            let mid = trackside_register_main_thread_cb(count_main, &mut main_hits as *mut _ as *mut c_void);
+            let bid = trackside_register_button_update_cb(count_btn, &mut btn_sum as *mut _ as *mut c_void);
+            assert!(mid > 0 && bid > 0);
+            dispatch_main_thread();
+            dispatch_button_update(42 as *mut c_void);
+            assert!(trackside_unregister_main_thread_cb(mid));
+            assert!(trackside_unregister_button_update_cb(bid));
+            dispatch_main_thread();
+            dispatch_button_update(99 as *mut c_void);
+        }
+        assert_eq!(main_hits, 1);
+        assert_eq!(btn_sum, 42);
     }
 }

@@ -130,7 +130,7 @@ All plugin callbacks are invoked inside Tokei's SEH guard so a faulting plugin c
 typedef void (*TracksidePacketCb)(const uint8_t* data, size_t len, void* user_data);
 typedef void (*TracksideActionCb)(const uint8_t* action_ptr, size_t action_len, void* user_data);
 
-uint32_t trackside_plugin_api_version(void); // returns 1
+uint32_t trackside_plugin_api_version(void); // returns 2
 
 // Subscribe to decrypted msgpack responses / requests (buffer valid only during callback).
 uint64_t trackside_register_response_cb(TracksidePacketCb cb, void* user_data);
@@ -147,6 +147,22 @@ bool     trackside_hud_clear(const uint8_t* id_ptr, size_t id_len);
 bool     trackside_register_action_cb(const uint8_t* id_ptr, size_t id_len,
                                       TracksideActionCb cb, void* user_data);
 bool     trackside_unregister_action_cb(const uint8_t* id_ptr, size_t id_len);
+
+// Plugin API v2: main-thread UI automation & overlay state helpers.
+typedef void (*TracksideMainThreadCb)(void* user_data);
+typedef void (*TracksideButtonUpdateCb)(void* btn, void* user_data);
+
+uint64_t trackside_register_main_thread_cb(TracksideMainThreadCb cb, void* user_data);
+bool     trackside_unregister_main_thread_cb(uint64_t id);
+uint64_t trackside_register_button_update_cb(TracksideButtonUpdateCb cb, void* user_data);
+bool     trackside_unregister_button_update_cb(uint64_t id);
+
+bool     trackside_ui_click(void* btn);
+void*    trackside_ui_make_pointer_event(void);
+bool     trackside_ui_is_busy(void);
+void     trackside_ui_set_busy(bool busy);
+bool     trackside_is_streamer_mode(void);
+bool     trackside_in_overlay(void);
 ```
 
 ### HUD JSON Schema
