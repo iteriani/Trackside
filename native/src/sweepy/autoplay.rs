@@ -37,8 +37,10 @@ static STATE_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_ACTION_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PROGRESS_MS: AtomicU64 = AtomicU64::new(0);
 static RACE_SKIP_SEEN_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_DIALOG_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 
 const SETTLE_MS: u64 = 250;
+const DIALOG_CLOSE_SETTLE_MS: u64 = 750;
 const LEARN_AFTER_MS: u64 = 5_000;
 const STUCK_PAUSE_MS: u64 = 16_000;
 const BTN_FRESH_MS: u64 = 600;
@@ -653,9 +655,16 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
     //     dialog's OWN enclosing `DialogCommon(Clone)` so a stacked confirmation dialog NEVER
     //     clicks the buried Insight Tree's ButtonRight, and a closing/pooled Wisdom dialog NEVER
     //     clicks Cancel (ButtonLeft) on an unrelated dialog (like Race Entry Confirm!).
-    //     CRITICAL: If any Goddess dialog is active in the play pane, ALWAYS wait (`return false`)
-    //     if its button is transiently locked/stale rather than falling through to click Home
-    //     buttons (`RaceButton` / `TrainingButton`) behind the modal's InputBlock!
+    //     CRITICAL:
+    //       1) While the Goddess Wisdom activation Flash (`PartsSingleModeScenarioVenusSpiritTreeFlashPlayer`)
+    //          is playing, WAIT (`return false`) — closing `SpiritTree` or clicking Home mid-Flash
+    //          leaves `DialogManager`'s camera blur & input-lock permanently stuck ON!
+    //       2) If any Goddess dialog is active in the play pane, ALWAYS wait (`return false`)
+    //          if its button is transiently locked/stale rather than falling through to Home!
+    if bridge::has_venus_flash_playing() {
+        LAST_DIALOG_SEEN_MS.store(now_ms(), Ordering::Relaxed);
+        return false;
+    }
     for (cls, r_lbl, l_lbl, r_st, l_st) in [
         (
             "Gallop.DialogSingleModeScenarioVenusSpiritActivateConfirm",
@@ -680,6 +689,7 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
         ),
     ] {
         if has_active_play_dialog_class(cls) {
+            LAST_DIALOG_SEEN_MS.store(now_ms(), Ordering::Relaxed);
             let side = if want_wisdom { DialogSide::Right } else { DialogSide::Left };
             let lbl = if want_wisdom { r_lbl } else { l_lbl };
             if click_dialog_btn_for_class(cls, btns, side, lbl) {
@@ -1840,14 +1850,24 @@ fn has_any_play_dialog_buttons(btns: &[LiveBtn]) -> bool {
     !play_dialog_footer_buttons(btns).is_empty()
 }
 
-/// True if any modal `DialogCommon(Clone)` or its `InputBlock` is currently live on `DialogCanvas`
-/// in the play pane (used to prevent clicking Home buttons behind an open modal).
-fn has_open_play_dialog(btns: &[LiveBtn]) -> bool {
-    btns.iter().any(|b| {
+/// True if any play-pane modal (`DialogManager.get_IsShowDialog()`, `DialogCommon(Clone)`,
+/// `InputBlock`, or Goddess Wisdom Flash) is currently active OR closed less than
+/// `DIALOG_CLOSE_SETTLE_MS` ago. Prevents clicking Home buttons (`TrainingButton`, `RaceButton`,
+/// etc.) while `DialogManager` is still closing/unblurring, which can permanently softlock the
+/// camera blur and training footer lock!
+unsafe fn has_open_play_dialog(btns: &[LiveBtn]) -> bool {
+    let now = now_ms();
+    let btn_modal = btns.iter().any(|b| {
         b.path.contains("DialogCanvas")
             && !is_right_sidebar_path(&b.path)
             && (b.path.contains("DialogCommon") || b.name == "InputBlock")
-    })
+    });
+    if btn_modal || bridge::is_show_dialog() || bridge::has_venus_flash_playing() {
+        LAST_DIALOG_SEEN_MS.store(now, Ordering::Relaxed);
+        return true;
+    }
+    let last = LAST_DIALOG_SEEN_MS.load(Ordering::Relaxed);
+    last > 0 && now < last.saturating_add(DIALOG_CLOSE_SETTLE_MS)
 }
 
 /// True if `class_name` has at least one active instance inside a play-pane `DialogCommon(Clone)`.
@@ -2084,6 +2104,27 @@ mod bridge {
 
     pub unsafe fn first_of_class(class_name: &str) -> Option<*mut c_void> {
         all_of_class(class_name).into_iter().next()
+    }
+
+    /// True when Umamusume's play-pane `Gallop.DialogManager.get_IsShowDialog()` is active
+    /// (stays true until the modal's close animation & camera blur fade have actually finished).
+    pub unsafe fn is_show_dialog() -> bool {
+        let k_dm = il2cpp::class("Gallop.DialogManager");
+        if k_dm.is_null() {
+            return false;
+        }
+        let m = il2cpp::method(k_dm, "get_IsShowDialog", 0);
+        if m.is_null() {
+            return false;
+        }
+        let (ret, exc) = il2cpp::runtime_invoke_exc(m, std::ptr::null_mut(), &mut []);
+        exc.is_null() && unbox_i64(ret).unwrap_or(0) != 0
+    }
+
+    /// True while the Grand Masters Goddess Wisdom activation Flash overlay is playing.
+    pub unsafe fn has_venus_flash_playing() -> bool {
+        first_of_class("Gallop.PartsSingleModeScenarioVenusSpiritTreeFlashPlayer").is_some()
+            || first_of_class("Gallop.PartsSingleModeScenarioVenusGetSpiritFlashPlayer").is_some()
     }
 
     pub unsafe fn check_danger_screens() -> Option<String> {
