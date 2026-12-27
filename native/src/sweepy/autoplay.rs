@@ -38,9 +38,10 @@ static LAST_ACTION_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PROGRESS_MS: AtomicU64 = AtomicU64::new(0);
 static RACE_SKIP_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_DIALOG_SEEN_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WISDOM_FLASH_MS: AtomicU64 = AtomicU64::new(0);
 
 const SETTLE_MS: u64 = 250;
-const DIALOG_CLOSE_SETTLE_MS: u64 = 750;
+const DIALOG_CLOSE_SETTLE_MS: u64 = 850;
 const LEARN_AFTER_MS: u64 = 5_000;
 const STUCK_PAUSE_MS: u64 = 16_000;
 const BTN_FRESH_MS: u64 = 600;
@@ -381,8 +382,22 @@ pub fn pump() {
     // 2) Stuck watchdog — pause cleanly and leave `[stuck-probe]` button paths in the log
     let idle_ms = now.saturating_sub(LAST_PROGRESS_MS.load(Ordering::Relaxed));
     if idle_ms >= STUCK_PAUSE_MS {
+        let diag = unsafe {
+            let show_dlg = bridge::is_show_dialog();
+            let vflash = bridge::has_venus_flash_playing();
+            let ff = bridge::forefront_dialog_transform()
+                .map(|tf| bridge::object_path(tf))
+                .unwrap_or_default();
+            let train_en = bridge::first_of_class("Gallop.SingleModeMainViewTrainingFooter")
+                .and_then(|f| {
+                    let fk = il2cpp::object_class(f as il2cpp::Object);
+                    il2cpp::field_offset(fk, "_onClickEnable")
+                        .map(|o| *((f as usize + o) as *const u8) != 0)
+                });
+            format!("is_show_dialog={show_dlg} vflash={vflash} forefront='{ff}' train_onClickEnable={train_en:?}")
+        };
         alog(&format!(
-            "Stuck for {idle_ms}ms on '{}' — pausing cleanly ({} live play-pane buttons; see [stuck-probe] above)",
+            "Stuck for {idle_ms}ms on '{}' — pausing cleanly ({} live play-pane buttons; {diag})",
             pend.advice.headline,
             live_btns.len()
         ));
@@ -652,22 +667,27 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
     }
 
     // 0b) Handle Grand Masters Goddess Wisdom popups/dialogs first — STRICTLY scoped to each
-    //     dialog's OWN enclosing `DialogCommon(Clone)` so a stacked confirmation dialog NEVER
-    //     clicks the buried Insight Tree's ButtonRight, and a closing/pooled Wisdom dialog NEVER
-    //     clicks Cancel (ButtonLeft) on an unrelated dialog (like Race Entry Confirm!).
+    //     dialog's OWN enclosing `DialogCommon(Clone)` AND gated on `DialogManager.GetForeFrontDialog()`
+    //     so we NEVER click a dialog while another dialog is still closing/pushing on top of it.
     //     CRITICAL:
     //       1) While the Goddess Wisdom activation Flash (`PartsSingleModeScenarioVenusSpiritTreeFlashPlayer`)
-    //          is playing, WAIT (`return false`) — closing `SpiritTree` or clicking Home mid-Flash
-    //          leaves `DialogManager`'s camera blur & input-lock permanently stuck ON!
-    //       2) If any Goddess dialog is active in the play pane, ALWAYS wait (`return false`)
-    //          if its button is transiently locked/stale rather than falling through to Home!
+    //          is playing, WAIT (`return false`) + record `LAST_WISDOM_FLASH_MS` so we also wait
+    //          for its post-flash settle before closing Insight Tree.
+    //       2) For `DialogSingleModeScenarioVenusSpiritAcquired` ("Wisdom Acquired!"), ALWAYS dismiss
+    //          it via `ButtonLeft` ("Close") first — NEVER chain-open `SpiritTree` via `ButtonRight`
+    //          (`PushDialogSequence` with `closePrevDialog`), which leaked `DialogManager`'s camera
+    //          blur & locked the Training footer! Once closed cleanly, `step_wisdom` opens the
+    //          Insight Tree from Home (`PartsSingleModeScenarioVenusMainStablesPanelButton`) cleanly.
     if bridge::has_venus_flash_playing() {
-        LAST_DIALOG_SEEN_MS.store(now_ms(), Ordering::Relaxed);
+        let now = now_ms();
+        LAST_DIALOG_SEEN_MS.store(now, Ordering::Relaxed);
+        LAST_WISDOM_FLASH_MS.store(now, Ordering::Relaxed);
         return false;
     }
-    for (cls, r_lbl, l_lbl, r_st, l_st) in [
+    for (cls, want_right, r_lbl, l_lbl, r_st, l_st) in [
         (
             "Gallop.DialogSingleModeScenarioVenusSpiritActivateConfirm",
+            want_wisdom,
             "Confirm Absorb Wisdom",
             "Close Wisdom Confirm",
             "Absorbing Goddess Wisdom (confirm)",
@@ -675,6 +695,7 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
         ),
         (
             "Gallop.DialogSingleModeScenarioVenusSpiritTree",
+            want_wisdom,
             "Insight Tree Absorb",
             "Close Insight Tree",
             "Clicking Insight Tree Absorb",
@@ -682,6 +703,7 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
         ),
         (
             "Gallop.DialogSingleModeScenarioVenusSpiritAcquired",
+            false, // ALWAYS close first; step_wisdom opens Insight Tree cleanly from Home!
             "Wisdom Acquired Confirm",
             "Dismiss Wisdom Acquired",
             "Opening Insight Tree from popup",
@@ -689,14 +711,23 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
         ),
     ] {
         if has_active_play_dialog_class(cls) {
-            LAST_DIALOG_SEEN_MS.store(now_ms(), Ordering::Relaxed);
-            let side = if want_wisdom { DialogSide::Right } else { DialogSide::Left };
-            let lbl = if want_wisdom { r_lbl } else { l_lbl };
+            let now = now_ms();
+            LAST_DIALOG_SEEN_MS.store(now, Ordering::Relaxed);
+            // After Wisdom absorption Flash ends, wait briefly before closing Insight Tree
+            // so its post-activation UI refresh & blur state settle cleanly.
+            if !want_right && cls.ends_with("VenusSpiritTree") {
+                let last_flash = LAST_WISDOM_FLASH_MS.load(Ordering::Relaxed);
+                if last_flash > 0 && now < last_flash.saturating_add(1200) {
+                    return false;
+                }
+            }
+            let side = if want_right { DialogSide::Right } else { DialogSide::Left };
+            let lbl = if want_right { r_lbl } else { l_lbl };
             if click_dialog_btn_for_class(cls, btns, side, lbl) {
-                set_status(if want_wisdom { r_st } else { l_st });
+                set_status(if want_right { r_st } else { l_st });
                 return true;
             }
-            // Dialog is still animating/opening/closing — wait instead of clicking behind it!
+            // Dialog is still animating/opening/closing or not forefront yet — wait!
             return false;
         }
     }
@@ -1928,10 +1959,18 @@ unsafe fn click_dialog_btn_for_class(
     if all_footer.is_empty() {
         return false;
     }
+    let forefront_tf = bridge::forefront_dialog_transform();
     for comp in comps {
         let Some(dlg_root) = bridge::dialog_common_root(comp) else {
             continue;
         };
+        // If DialogManager reports a forefront dialog, ONLY click if THIS dialog IS the forefront
+        // (never click a dialog that is behind another dialog or still mid-push/mid-close!).
+        if let Some(ff_tf) = forefront_tf {
+            if dlg_root != ff_tf {
+                continue;
+            }
+        }
         let root_path = bridge::object_path(dlg_root);
         if root_path.is_empty() || is_right_sidebar_path(&root_path) {
             continue;
@@ -2128,6 +2167,24 @@ mod bridge {
     pub unsafe fn has_venus_flash_playing() -> bool {
         first_of_class("Gallop.PartsSingleModeScenarioVenusSpiritTreeFlashPlayer").is_some()
             || first_of_class("Gallop.PartsSingleModeScenarioVenusGetSpiritFlashPlayer").is_some()
+    }
+
+    /// Transform of `Gallop.DialogManager.GetForeFrontDialog()` (the topmost active `DialogCommon`),
+    /// if any play-pane dialog is currently forefront.
+    pub unsafe fn forefront_dialog_transform() -> Option<*mut c_void> {
+        let k_dm = il2cpp::class("Gallop.DialogManager");
+        if k_dm.is_null() {
+            return None;
+        }
+        let m = il2cpp::method(k_dm, "GetForeFrontDialog", 0);
+        if m.is_null() {
+            return None;
+        }
+        let (ret, exc) = il2cpp::runtime_invoke_exc(m, std::ptr::null_mut(), &mut []);
+        if !exc.is_null() || !plausible(ret as *mut c_void) {
+            return None;
+        }
+        component_transform(ret as *mut c_void)
     }
 
     pub unsafe fn check_danger_screens() -> Option<String> {
