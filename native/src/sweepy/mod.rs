@@ -11,6 +11,8 @@ pub mod autoplay;
 pub mod catalog;
 pub mod client;
 pub mod gemini;
+pub mod local_ev;
+pub mod memory;
 pub mod stripper;
 pub mod ui;
 
@@ -110,7 +112,8 @@ pub struct SweepyConfig {
     pub burn_clocks: bool,
     pub advise_skills: bool,
     pub auto_ask: bool,
-    pub mode: String, // "scoremaxxer" | "parent_farmer"
+    pub brain_engine: String, // "sweepy_rl" | "local_ev"
+    pub mode: String,         // "scoremaxxer" | "parent_farmer"
     pub force_schedule_in_scoremaxxer: bool,
     pub parent_config: ParentConfig,
     pub strategy_coach: gemini::StrategyCoachConfig,
@@ -140,6 +143,7 @@ impl Default for SweepyConfig {
             burn_clocks: false,
             advise_skills: false,
             auto_ask: true,
+            brain_engine: "sweepy_rl".into(),
             mode: "scoremaxxer".into(),
             force_schedule_in_scoremaxxer: false,
             parent_config: ParentConfig::default(),
@@ -275,7 +279,7 @@ pub fn build_parent_brain_options(raw: &ParentConfig) -> JsonMap<String, J> {
     m
 }
 
-fn config_path() -> std::path::PathBuf {
+pub(crate) fn config_path() -> std::path::PathBuf {
     crate::paths::local_file("trackside-sweepy.json")
 }
 
@@ -909,6 +913,7 @@ impl EngineState {
         self.saw_first_inspo = false;
         self.paused_after_first_inspo = false;
         self.last_logged_pace_cp = 0;
+        memory::on_new_career(&get_config());
         gemini::reset_session();
     }
 
@@ -1302,8 +1307,21 @@ impl EngineState {
             }
         }
 
-        // Update UI telemetry & event view
+        // Update UI telemetry, cross-run ledger & event view
         self.publish_telemetry();
+        {
+            let cfg_now = get_config();
+            let state_j = J::Object(self.state.clone());
+            memory::note_state(&state_j, self.scenario_id, &cfg_now.strategy_coach.blueprint);
+            if self
+                .state
+                .get("single_mode_finish_common")
+                .map(|v| v.is_object())
+                .unwrap_or(false)
+            {
+                memory::finalize_current_run(true, &cfg_now);
+            }
+        }
         autoplay::notify_state_advanced();
         if data_block.contains_key("unchecked_event_array") || has_wrapper {
             self.publish_event_view(&current_events);
@@ -1727,11 +1745,12 @@ impl EngineState {
         }
         self.last_fingerprint = Some(fp);
 
-        if cfg.api_key.trim().is_empty() {
+        let use_local_ev = cfg.brain_engine == "local_ev";
+        if !use_local_ev && cfg.api_key.trim().is_empty() {
             set_advice(AdviceSnap {
                 category: "error".into(),
                 headline: "NO SWEEPY API KEY".into(),
-                subline: "Open Insert -> Gameplay -> Sweepy Advisor -> Get Free Key".into(),
+                subline: "Open Insert -> Gameplay -> Sweepy Advisor -> Get Free Key (or switch to Local EV)".into(),
                 ..Default::default()
             });
             return;
@@ -1783,7 +1802,7 @@ impl EngineState {
         let mode_tag = if eff_mode == "parent_farmer" { "Parent Farmer" } else { "Scoremaxxer" };
         set_advice(AdviceSnap {
             category: "searching".into(),
-            headline: "ASKING SWEEPY...".into(),
+            headline: if use_local_ev { "LOCAL EV THINKING...".into() } else { "ASKING SWEEPY...".into() },
             subline: format!("Turn {cur_turn} · {} · {mode_tag}", scenario_label(self.scenario_id)),
             ..Default::default()
         });
@@ -1898,8 +1917,15 @@ fn run_decide_worker(
     let mut probe_resets = 0u32;
     let mut skill_skips = 0u32;
     let mut decision: Option<J> = None;
+    let mut local_decision: Option<local_ev::LocalDecision> = None;
     let mut last_err: Option<BrainError> = None;
 
+    let cfg_start = get_config();
+    if cfg_start.brain_engine == "local_ev" {
+        let ld = local_ev::decide(&state_snapshot, scen_id, turn, &cfg_start);
+        decision = Some(ld.decision.clone());
+        local_decision = Some(ld);
+    } else {
     loop {
         if is_stale() {
             return;
@@ -2070,6 +2096,7 @@ fn run_decide_worker(
         decision = Some(candidate);
         break;
     }
+    }
 
     if is_stale() {
         return;
@@ -2172,11 +2199,24 @@ fn run_decide_worker(
         scen_id,
         &cfg_now,
         &cancel,
+        local_decision.as_ref(),
     );
     if is_stale() {
         return;
     }
     let adv = coach_res.advice;
+    let was_override = coach_res
+        .note
+        .as_deref()
+        .map(|n| n.contains("OVERRIDE") || n.contains("HARD HOLD"))
+        .unwrap_or(false);
+    memory::note_decision(&adv.action, was_override);
+    if matches!(
+        &adv.action,
+        AdviceAction::ManualPause { reason } if reason.contains("Career finish") || reason.contains("Career complete")
+    ) {
+        memory::finalize_current_run(true, &cfg_now);
+    }
     if let Some(coach_note) = coach_res.note {
         push_log(format!("T{turn}: {coach_note}"));
     }

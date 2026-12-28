@@ -202,6 +202,21 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
 
     ui.dummy([0.0, 6.0]);
 
+    // Brain Engine selector: Sweepy RL (server) vs Local EV Heuristic (0ms offline + AGY Coach)
+    let eng_idx = if cfg.brain_engine == "local_ev" { 1 } else { 0 };
+    ui.text_colored(DIM, "Brain Engine:");
+    if let Some(pick) = chip_choice(
+        ui,
+        "##sw_engine",
+        &["Sweepy RL (Server)", "Local EV (0ms Offline)"],
+        eng_idx,
+    ) {
+        let nxt = if pick == 1 { "local_ev" } else { "sweepy_rl" };
+        update_config(|c| c.brain_engine = nxt.into(), false, false);
+        reask_now();
+    }
+    ui.dummy([0.0, 4.0]);
+
     // Mode selector: Scoremaxxer / Parent Farmer
     let mode_idx = if cfg.mode == "parent_farmer" { 1 } else { 0 };
     if let Some(pick) = chip_choice(ui, "##sw_mode", &["Scoremaxxer", "Parent Farmer (GM)"], mode_idx) {
@@ -240,29 +255,37 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
 
     ui.dummy([0.0, 8.0]);
 
-    // API Key row
+    // API Key row (only needed for Sweepy RL Server engine)
     let Ok(mut st) = ui_state().lock() else { return };
-    if !st.key_initialized || (st.key_buf.is_empty() && !cfg.api_key.is_empty()) {
-        st.key_buf = cfg.api_key.clone();
-        st.key_initialized = true;
-    }
-    ui.text_colored(DIM, "Sweepy API Key:");
-    let input_w = (w - 175.0).max(120.0);
-    ui.set_next_item_width(input_w);
-    ui.input_text("##sw_key", &mut st.key_buf)
-        .password(true)
-        .hint("Paste key or click Free Key")
-        .build();
-    ui.same_line();
-    if btn(ui, "##sw_save_key", "Save") {
-        let k = st.key_buf.trim().to_string();
-        update_config(|c| c.api_key = k, false, true);
-    }
-    ui.same_line();
-    if btn(ui, "##sw_free_key", "Free Key") {
-        st.key_buf.clear();
-        st.key_initialized = false;
-        request_free_key();
+    if cfg.brain_engine == "local_ev" {
+        status_dot(
+            ui,
+            GOOD,
+            "Local EV Heuristic active (0ms, no Sweepy server/API key needed)",
+        );
+    } else {
+        if !st.key_initialized || (st.key_buf.is_empty() && !cfg.api_key.is_empty()) {
+            st.key_buf = cfg.api_key.clone();
+            st.key_initialized = true;
+        }
+        ui.text_colored(DIM, "Sweepy API Key:");
+        let input_w = (w - 175.0).max(120.0);
+        ui.set_next_item_width(input_w);
+        ui.input_text("##sw_key", &mut st.key_buf)
+            .password(true)
+            .hint("Paste key or click Free Key")
+            .build();
+        ui.same_line();
+        if btn(ui, "##sw_save_key", "Save") {
+            let k = st.key_buf.trim().to_string();
+            update_config(|c| c.api_key = k, false, true);
+        }
+        ui.same_line();
+        if btn(ui, "##sw_free_key", "Free Key") {
+            st.key_buf.clear();
+            st.key_initialized = false;
+            request_free_key();
+        }
     }
 
     // ── Strategy Coach (Hybrid RL Baseline + Goal-Conditioned Decision Model) ──
@@ -550,6 +573,43 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                     bp.target_distance,
                 ),
             );
+
+            // Cross-Run Learning Memory viewer (persistent across runs via trackside-sweepy-memory.json)
+            if let Some(tmem) = crate::sweepy::memory::get_trainee_memory(snap.telemetry.card_id) {
+                let hdr = format!(
+                    "Cross-Run Memory ({} run(s) · {} lesson(s))##sw_xmem",
+                    tmem.recent_runs.len(),
+                    tmem.learned_lessons.len()
+                );
+                if ui.collapsing_header(&hdr, hudhook::imgui::TreeNodeFlags::empty()) {
+                    for l in &tmem.learned_lessons {
+                        text_wrapped_colored(ui, TEXT, &format!("• {l}"));
+                    }
+                    if let Some(last) = tmem.recent_runs.last() {
+                        text_wrapped_colored(
+                            ui,
+                            DIM,
+                            &format!(
+                                "Last Run #{}: T{} {}/{}/{}/{}/{} · SP {} · R{}/B{}/Y{}",
+                                last.run_id,
+                                last.end_turn,
+                                last.final_stats[0],
+                                last.final_stats[1],
+                                last.final_stats[2],
+                                last.final_stats[3],
+                                last.final_stats[4],
+                                last.sp,
+                                last.goddess_levels[0],
+                                last.goddess_levels[1],
+                                last.goddess_levels[2],
+                            ),
+                        );
+                    }
+                    if btn(ui, "##sw_clear_mem", "Clear Trainee Memory") {
+                        crate::sweepy::memory::clear_trainee_memory(snap.telemetry.card_id);
+                    }
+                }
+            }
             if btn(
                 ui,
                 "##sw_tog_bp",

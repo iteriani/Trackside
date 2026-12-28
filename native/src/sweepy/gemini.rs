@@ -891,14 +891,14 @@ pub fn parse_gm_pyramid(state: &J) -> Option<GmPyramid> {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct AncestorsState {
-    partner_pos: Option<i64>,
-    passion_active: bool,
-    outing_unlocked: bool,
-    dates_remaining: Option<i64>, // Some(0..=5) when evaluation row is present
+pub(crate) struct AncestorsState {
+    pub partner_pos: Option<i64>,
+    pub passion_active: bool,
+    pub outing_unlocked: bool,
+    pub dates_remaining: Option<i64>, // Some(0..=5) when evaluation row is present
 }
 
-fn detect_ancestors_state(state: &J) -> AncestorsState {
+pub(crate) fn detect_ancestors_state(state: &J) -> AncestorsState {
     let Some(chara) = state.get("chara_info").and_then(|v| v.as_object()) else {
         return AncestorsState::default();
     };
@@ -954,7 +954,7 @@ fn detect_ancestors_state(state: &J) -> AncestorsState {
     }
 }
 
-fn mandatory_goal_race_on_turn(state: &J, turn: i64) -> Option<(i64, String, i64)> {
+pub(crate) fn mandatory_goal_race_on_turn(state: &J, turn: i64) -> Option<(i64, String, i64)> {
     let chara = state.get("chara_info");
     let card_id = j_i64(chara.and_then(|c| c.get("card_id")));
     let cat = catalog();
@@ -1213,7 +1213,7 @@ pub fn available_voluntary_races(state: &J, turn: i64) -> Vec<AvailableRace> {
     out
 }
 
-fn is_summer_turn(turn: i64) -> bool {
+pub(crate) fn is_summer_turn(turn: i64) -> bool {
     matches!(turn, 37..=40 | 61..=64)
 }
 
@@ -1614,7 +1614,7 @@ fn fallback_hold_red_move(
     build_override_training(orig, best.facility_idx, is_sum, state, "GM Rule", &reason)
 }
 
-fn extract_bad_conditions(state: &J) -> Vec<&'static str> {
+pub(crate) fn extract_bad_conditions(state: &J) -> Vec<&'static str> {
     let mut out = Vec::new();
     let Some(arr) = state
         .get("chara_info")
@@ -1643,7 +1643,7 @@ fn extract_bad_conditions(state: &J) -> Vec<&'static str> {
     out
 }
 
-fn current_stats_arr(state: &J) -> [i64; 5] {
+pub(crate) fn current_stats_arr(state: &J) -> [i64; 5] {
     let c = state.get("chara_info");
     [
         j_i64(c.and_then(|x| x.get("speed"))),
@@ -1654,7 +1654,7 @@ fn current_stats_arr(state: &J) -> [i64; 5] {
     ]
 }
 
-fn max_stats_arr(state: &J) -> [i64; 5] {
+pub(crate) fn max_stats_arr(state: &J) -> [i64; 5] {
     let c = state.get("chara_info");
     [
         j_i64(c.and_then(|x| x.get("max_speed"))).max(1200),
@@ -1960,7 +1960,8 @@ You receive the exact decrypted live turn state, the player's Career Ace Bluepri
 
 CORE DECISION PHILOSOPHY:
 - Follow `blueprint.user_goal_prompt` as your primary strategic objective, and factor in `upcoming_career_goals` (mandatory goal races consume that turn and grant 2 random-color fragments — plan Goddess locks and energy around back-to-back mandatory races!).
-- Treat Sweepy RL's pick as a strong raw-EV prior. Choose \"follow_sweepy\" on close coinflips or when Sweepy already serves the Career Blueprint well.
+- When `cross_run_memory` is present, actively apply its `learned_lessons` from previous runs of this trainee so you correct recurring stat deficits, Goddess imbalances, or missed anchors!
+- Treat `sweepy_rl_pick` as a strong raw-EV prior (when `baseline_engine == \"local_ev_heuristic\"`, inspect `local_ev_ranking` — the pre-computed numeric EV scores already factoring stats, bond snowball, energy curve, fail risk, and shards — so you don't need to redo raw arithmetic and can focus purely on macro strategy, custom notes, and tight tie-breaks!). Choose \"follow_sweepy\" on close coinflips or when the baseline already serves the Career Blueprint well.
 - OVERRIDE Sweepy ONLY when a concrete strategic gain exists:
   0. CUSTOM USER DIRECTIVES — HIGHEST PRIORITY (OVERRIDES DEFAULT RULES 2-3):
      - ALWAYS obey explicit trainee-specific timing rules, secret events, or goal race directives in `blueprint.user_goal_prompt`! For example, if the user asks to save/hold a specific Goddess color (e.g. BLUE for an upcoming mood-down / Practice Poor event, or RED for a specific goal/secret race in a named month/turn), treat that turn as a MANDATORY custom anchor!
@@ -2227,6 +2228,12 @@ pub fn build_turn_context_json(
         },
         "legal_decisions": legal,
     });
+
+    if let Some(mem_j) = crate::sweepy::memory::context_json_for_card(card_id) {
+        if let Some(obj) = ctx.as_object_mut() {
+            obj.insert("cross_run_memory".into(), mem_j);
+        }
+    }
 
     if let Some(p) = pyr {
         let (ms_target, lagging) = goddess_milestone_info(turn, p.levels);
@@ -2677,6 +2684,42 @@ TURN STATE:\n{turn_str}"
     }
 }
 
+/// One-shot async post-run reflection via a temporary hidden `AgySession`.
+/// Never touches the live gameplay session; returns 1..=8 distilled cross-run lessons.
+pub(crate) fn reflect_on_run_via_agy(model: &str, payload: &J) -> Result<Vec<String>, String> {
+    let bin = find_agy_binary().ok_or_else(|| "agy CLI not found".to_string())?;
+    let prompt = format!(
+        "You are an expert Umamusume: Pretty Derby Grand Masters coach performing a post-run review.\n\
+CRITICAL CONSTRAINTS:\n\
+- Do NOT call any tools, do NOT read or edit files, do NOT run commands.\n\
+- Review `latest_run` vs `blueprint_goal` and merge/refine `previous_learned_lessons` into 3 to 6 crisp, actionable, non-redundant rules (<= 115 chars each) for the NEXT run of this trainee.\n\
+- Focus on concrete adjustments: which stat lagged, which Goddess color overshot/undershot, missed Red anchors, excessive training fails, or pacing.\n\
+- Reply ONLY with raw JSON: {{\"lessons\": [\"rule 1\", \"rule 2\", ...]}}\n\n\
+RUN REPORT:\n{}",
+        payload
+    );
+    let cancel = AtomicBool::new(false);
+    let mut sess = AgySession::spawn(&bin, model)?;
+    let raw_res = sess.ask(&prompt, &prompt, &cancel);
+    sess.close();
+    let raw_text = raw_res?;
+    let trimmed = raw_text.trim();
+    let start = trimmed.find('{').ok_or_else(|| "no JSON object in reflection reply".to_string())?;
+    let end = trimmed.rfind('}').ok_or_else(|| "unclosed JSON object in reflection reply".to_string())?;
+    let parsed: J = serde_json::from_str(&trimmed[start..=end])
+        .map_err(|e| format!("bad reflection JSON: {e}"))?;
+    let arr = parsed
+        .get("lessons")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "missing lessons array".to_string())?;
+    let lessons: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(lessons)
+}
+
 // ── Public Entry Point (called from `mod.rs::run_decide_worker`) ─────────────
 
 pub struct CoachResult {
@@ -2691,6 +2734,7 @@ pub fn maybe_review_decision(
     scen_id: i64,
     cfg: &SweepyConfig,
     cancel: &Arc<AtomicBool>,
+    local_ev: Option<&crate::sweepy::local_ev::LocalDecision>,
 ) -> CoachResult {
     let coach = &cfg.strategy_coach;
     if !coach.enabled {
@@ -2722,8 +2766,22 @@ pub fn maybe_review_decision(
     let hard_hold_red = tier1.hold_red_hint && turns_left <= 4 && matches!(orig.action, AdviceAction::Wisdom);
 
     // Check gating & LLM pause state
-    let (should_call, gate_reason) =
+    let (mut should_call, mut gate_reason) =
         should_invoke_llm(&orig, state, turn, scen_id, pyr.as_ref(), coach, tier1.hold_red_hint);
+    // In Local EV mode, also wake AGY on close-EV ties (top-2 within 14 EV) from Classic onward
+    // (respecting pacing_mode, user locks, and Rules-Only backend).
+    let local_close = local_ev.map(|d| d.close_call).unwrap_or(false);
+    if !should_call
+        && local_close
+        && coach.backend != "rules"
+        && !orig.headline.contains("[SCHED]")
+        && !orig.headline.contains("[LOCKED]")
+        && turn >= 25
+        && !(coach.pacing_mode == "post_summer1" && turn < 41)
+    {
+        should_call = true;
+        gate_reason = "local-ev-close-call";
+    }
 
     let llm_paused = get_runtime_status().llm_paused;
     if !should_call || llm_paused {
@@ -2741,11 +2799,12 @@ pub fn maybe_review_decision(
             }
         }
         if !llm_paused {
+            let base_lbl = if local_ev.is_some() { "Local EV" } else { "Sweepy" };
             let msg = match gate_reason {
-                "phase1-junior-fast-rl" => format!("T{turn} Phase 1 Fast RL (Goddess T25+, Full T41+)"),
-                "phase2-fast-rl" => format!("T{turn} Phase 2 Fast RL (Full Coach T41+)"),
-                "fast-early-phase" => format!("T{turn} Fast RL (Coach T41+)"),
-                _ => format!("T{turn} Sweepy OK ({gate_reason})"),
+                "phase1-junior-fast-rl" => format!("T{turn} Phase 1 Fast {base_lbl} (Goddess T25+, Full T41+)"),
+                "phase2-fast-rl" => format!("T{turn} Phase 2 Fast {base_lbl} (Full Coach T41+)"),
+                "fast-early-phase" => format!("T{turn} Fast {base_lbl} (Coach T41+)"),
+                _ => format!("T{turn} {base_lbl} OK ({gate_reason})"),
             };
             set_runtime_status("ready", msg, None);
         }
@@ -2762,8 +2821,27 @@ pub fn maybe_review_decision(
         };
     }
 
-    let (ctx_json, legal) =
+    let (mut ctx_json, legal) =
         build_turn_context_json(&orig, state, turn, scen_id, pyr.as_ref(), coach, tier1.hold_red_hint);
+    if let Some(ld) = local_ev {
+        if !ld.candidates.is_empty() {
+            if let Some(obj) = ctx_json.as_object_mut() {
+                let ranked: Vec<J> = ld
+                    .candidates
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "decision": c.key,
+                            "ev": (c.ev * 10.0).round() / 10.0,
+                            "detail": c.summary,
+                        })
+                    })
+                    .collect();
+                obj.insert("local_ev_ranking".into(), json!(ranked));
+                obj.insert("baseline_engine".into(), json!("local_ev_heuristic"));
+            }
+        }
+    }
     let t0 = Instant::now();
 
     let (reply_res, src_tag): (Result<CoachJsonReply, (Option<u16>, String)>, &str) =
