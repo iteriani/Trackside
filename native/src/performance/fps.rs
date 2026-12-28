@@ -13,7 +13,7 @@
 #![allow(dead_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use retour::RawDetour;
@@ -30,10 +30,22 @@ static VSYNC_MI: AtomicUsize = AtomicUsize::new(0);
 static TARGET_ICALL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static VSYNC_ICALL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static CURRENT: AtomicI32 = AtomicI32::new(0); // requested cap (0 = off)
+static UNFOCUSED_CAP: AtomicI32 = AtomicI32::new(0); // cap when unfocused (0 = off)
+static IS_UNFOCUSED: AtomicBool = AtomicBool::new(false);
 // Requested vSync: 0 = don't force (let the cap/game decide), 1 = on (sync to refresh),
 // 2 = half refresh. When on, it WINS over the cap's force-off (below) — vSync is what the
 // player wants for a tear-free image, and it caps to the monitor anyway.
 static VSYNC: AtomicI32 = AtomicI32::new(0);
+
+#[inline]
+fn effective_cap() -> i32 {
+    let uf = UNFOCUSED_CAP.load(Ordering::Relaxed);
+    if IS_UNFOCUSED.load(Ordering::Relaxed) && uf > 0 {
+        uf
+    } else {
+        CURRENT.load(Ordering::Relaxed)
+    }
+}
 
 pub fn vsync() -> i32 {
     VSYNC.load(Ordering::Relaxed)
@@ -46,7 +58,7 @@ fn resolve_vsync(incoming: i32) -> i32 {
     let vs = VSYNC.load(Ordering::Relaxed);
     if vs > 0 {
         vs
-    } else if CURRENT.load(Ordering::Relaxed) != 0 {
+    } else if effective_cap() != 0 {
         0
     } else {
         incoming
@@ -62,6 +74,56 @@ pub fn current() -> i32 {
     CURRENT.load(Ordering::Relaxed)
 }
 
+pub fn unfocused_cap() -> i32 {
+    UNFOCUSED_CAP.load(Ordering::Relaxed)
+}
+
+#[inline]
+unsafe fn write_target(value: i32) {
+    let ti = TARGET_ICALL_TRAMP.load(Ordering::Relaxed);
+    if ti != 0 {
+        let f: SetIntIcall = std::mem::transmute(ti);
+        f(value);
+    } else {
+        call_tramp(&TARGET_TRAMP, &TARGET_MI, value);
+    }
+}
+
+pub fn set_unfocused_cap(value: i32) {
+    let v = value.max(0);
+    UNFOCUSED_CAP.store(v, Ordering::Relaxed);
+    if IS_UNFOCUSED.load(Ordering::Relaxed) {
+        let eff = effective_cap();
+        unsafe {
+            write_vsync(resolve_vsync(0));
+            write_target(if eff == 0 { 60 } else { eff });
+        }
+    }
+}
+
+/// Poll whether this process currently owns the foreground window. Called once per overlay frame.
+/// When focus flips and an unfocused cap is configured, immediately applies or restores the cap.
+pub fn poll_focus() {
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    let mut pid: u32 = 0;
+    if fg != 0 {
+        unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+    }
+    let unfocused = fg == 0 || pid != std::process::id();
+    let prev = IS_UNFOCUSED.swap(unfocused, Ordering::Relaxed);
+    if prev != unfocused && UNFOCUSED_CAP.load(Ordering::Relaxed) > 0 {
+        let eff = effective_cap();
+        unsafe {
+            write_vsync(resolve_vsync(0));
+            write_target(if eff == 0 { 60 } else { eff });
+        }
+    }
+}
+
 #[inline]
 unsafe fn call_tramp(tramp: &AtomicUsize, mi: &AtomicUsize, value: i32) {
     let t = tramp.load(Ordering::Relaxed);
@@ -74,7 +136,7 @@ unsafe fn call_tramp(tramp: &AtomicUsize, mi: &AtomicUsize, value: i32) {
 /// Clamp-guard on Application.set_targetFrameRate: while a cap is active, every
 /// call (ours or the game's) is forced to our value. cap 0 → pass through.
 unsafe extern "C" fn target_hook(incoming: i32, mi: *mut c_void) {
-    let cap = CURRENT.load(Ordering::Relaxed);
+    let cap = effective_cap();
     let value = if cap == 0 { incoming } else { cap };
     let t = TARGET_TRAMP.load(Ordering::Relaxed);
     if t != 0 {
@@ -89,7 +151,7 @@ unsafe extern "C" fn target_hook(incoming: i32, mi: *mut c_void) {
 /// after the 2026-07-01 update and the fps dropped to 30. Hooking the icall covers that path too.
 /// Signature is `void(i32)` — the icall gets NO trailing MethodInfo*.
 unsafe extern "C" fn target_icall_hook(incoming: i32) {
-    let cap = CURRENT.load(Ordering::Relaxed);
+    let cap = effective_cap();
     let value = if cap == 0 { incoming } else { cap };
     let t = TARGET_ICALL_TRAMP.load(Ordering::Relaxed);
     if t != 0 {
@@ -139,7 +201,8 @@ unsafe fn write_vsync(value: i32) {
 /// vSync-forced-on (see `set_vsync`) overrides the force-off.
 pub fn set_cap(value: i32) {
     CURRENT.store(value, Ordering::Relaxed);
-    if value == 0 {
+    let eff = effective_cap();
+    if eff == 0 {
         // Cap off: still honour a forced vSync, else let the game's values pass through.
         if VSYNC.load(Ordering::Relaxed) > 0 {
             unsafe { write_vsync(VSYNC.load(Ordering::Relaxed)) };
@@ -148,7 +211,7 @@ pub fn set_cap(value: i32) {
     }
     unsafe {
         write_vsync(resolve_vsync(0)); // 0 unless vSync is forced on
-        call_tramp(&TARGET_TRAMP, &TARGET_MI, value);
+        write_target(eff);
     }
 }
 

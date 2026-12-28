@@ -194,6 +194,33 @@ pub enum HudBlock {
     Buttons {
         items: Vec<HudButton>,
     },
+    /// Compact split row: vertically centered headline (+ optional detail) on the left
+    /// and a strictly aligned 2-column button grid on the right.
+    HeroGrid {
+        headline: String,
+        #[serde(default)]
+        detail: String,
+        #[serde(default)]
+        tone: String,
+        #[serde(default)]
+        buttons: Vec<HudButton>,
+    },
+    /// Recessed dark box for contextual lists (e.g. multi-choice event options).
+    Panel {
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        title_tone: String,
+        #[serde(default)]
+        lines: Vec<HudLine>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct HudLine {
+    pub text: String,
+    #[serde(default)]
+    pub tone: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

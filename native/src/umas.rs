@@ -170,6 +170,15 @@ pub fn exporting() -> bool {
     EXPORTING.load(Ordering::Relaxed)
 }
 
+/// Open `trackside_umas` in Explorer on a worker thread (never blocks the render thread).
+pub fn open_folder() {
+    std::thread::spawn(|| {
+        let dir = crate::paths::local_dir_migrated("trackside_umas", "heaven_umas");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+    });
+}
+
 static EXPORTING: AtomicBool = AtomicBool::new(false);
 
 fn set_vet_status(msg: String) {

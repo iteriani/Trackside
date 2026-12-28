@@ -44,6 +44,8 @@ pub struct Settings {
     pub skip_scene_cutt: bool,
     pub race_result: bool,
     pub fps: i32,
+    #[serde(default)]
+    pub unfocused_fps: i32,
     // vSync: 0 = off (game/cap decides), 1 = on (tear-free, sync to refresh), 2 = half.
     #[serde(default)]
     pub vsync: i32,
@@ -257,6 +259,7 @@ impl Default for Settings {
             // fresh install. Private has no `races_on`, so this stays false there.
             race_result: cfg!(feature = "races_on"),
             fps: 0,
+            unfocused_fps: 0,
             vsync: 0,
             aa: 0,
             ui_tempo: 1.0,
@@ -486,6 +489,7 @@ pub fn save_current() {
     let skip_scene_cutt = skip::is_scene_enabled();
     let race_result = skip::is_race_result_enabled();
     let fps = fps::current();
+    let unfocused_fps = fps::unfocused_cap();
     let ui_tempo = crate::ui_tempo::tempo();
     if let Ok(mut c) = cache().lock() {
         c.skip_training = skip_training;
@@ -495,6 +499,7 @@ pub fn save_current() {
         c.skip_scene_cutt = skip_scene_cutt;
         c.race_result = race_result;
         c.fps = fps;
+        c.unfocused_fps = unfocused_fps;
         c.ui_tempo = ui_tempo;
         write_file(&c);
     }
