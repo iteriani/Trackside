@@ -28,6 +28,23 @@ const MAX_HIGHLIGHTS: usize = 8;
 const MAX_OVERRIDE_NOTES: usize = 10;
 const MIN_REFLECT_TURN: i64 = 37; // Reflect on completed runs OR abandoned runs that reached Summer 1+
 
+static REFLECT_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True while an async post-run AGY reflection thread (`sweepy-reflect-*`) is actively running.
+/// Used by the auto-restart loop to wait cleanly before starting Run N+1 so Run N's updated
+/// lessons & bug flags are guaranteed to be persisted first.
+pub fn reflection_in_flight() -> bool {
+    REFLECT_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+struct ReflectInFlightGuard;
+impl Drop for ReflectInFlightGuard {
+    fn drop(&mut self) {
+        REFLECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RunSummary {
@@ -394,9 +411,11 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
         let recent_snapshot = get_trainee_memory(snap.card_id)
             .map(|m| m.recent_runs)
             .unwrap_or_else(|| vec![run_summary.clone()]);
-        std::thread::Builder::new()
+        REFLECT_IN_FLIGHT.store(true, std::sync::atomic::Ordering::Release);
+        let spawned = std::thread::Builder::new()
             .name(format!("sweepy-reflect-{}", run_summary.run_id))
             .spawn(move || {
+                let _guard = ReflectInFlightGuard;
                 let recent_compact: Vec<J> = recent_snapshot
                     .iter()
                     .rev()
@@ -462,8 +481,10 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
                     }
                     Err(e) => mlog(&format!("AGY reflection skipped: {e}")),
                 }
-            })
-            .ok();
+            });
+        if spawned.is_err() {
+            REFLECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 

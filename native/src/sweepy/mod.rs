@@ -123,6 +123,18 @@ pub struct SweepyConfig {
     pub pause_on_restart_pace: bool,
     pub autoplay_dry_run: bool,
     pub autoplay_delay_ms: u64,
+    // Mid-run Ramonu skill auto-buy + Full Same-Parent Auto-Loop (all opt-in, default OFF)
+    pub auto_buy_ramonu_skills: bool,
+    pub ramonu_skill_count: u32,
+    pub ramonu_max_sp: i32,
+    pub ramonu_distance_filter: String, // "long" | "medium" | "mile" | "sprint" | ""
+    pub auto_loop_careers: bool,
+    pub auto_loop_max_runs: u32, // 0 = unlimited until TP/borrow/high-roll/F8 stop
+    pub terminal_skill_mode: String, // "skip" | "optimal" | "parent_targets"
+    pub auto_retire_on_brick: bool,
+    pub high_roll_pause_sum: i32, // 0 = disabled; requires FCM 3/3/3
+    pub high_roll_pause_sp: i32,  // 0 = disabled; requires FCM 3/3/3
+    pub high_roll_pause_fast_learner: bool,
 }
 
 fn generate_salt() -> String {
@@ -155,6 +167,17 @@ impl Default for SweepyConfig {
             pause_on_restart_pace: false,
             autoplay_dry_run: false,
             autoplay_delay_ms: 650,
+            auto_buy_ramonu_skills: false,
+            ramonu_skill_count: 5,
+            ramonu_max_sp: 900,
+            ramonu_distance_filter: "long".into(),
+            auto_loop_careers: false,
+            auto_loop_max_runs: 5,
+            terminal_skill_mode: "optimal".into(),
+            auto_retire_on_brick: false,
+            high_roll_pause_sum: 5650,
+            high_roll_pause_sp: 2900,
+            high_roll_pause_fast_learner: true,
         }
     }
 }
@@ -310,7 +333,62 @@ fn load_config() -> SweepyConfig {
     cfg.parent_config = normalize_parent_config(&cfg.parent_config);
     gemini::normalize_coach_config(&mut cfg.strategy_coach);
     cfg.autoplay_delay_ms = cfg.autoplay_delay_ms.clamp(250, 3000);
+    cfg.ramonu_skill_count = cfg.ramonu_skill_count.clamp(1, 10);
+    cfg.ramonu_max_sp = cfg.ramonu_max_sp.clamp(150, 2500);
+    if !matches!(cfg.terminal_skill_mode.as_str(), "skip" | "optimal" | "parent_targets") {
+        cfg.terminal_skill_mode = "optimal".into();
+    }
     cfg
+}
+
+static LAST_STATE_FOR_GUARD: OnceLock<Mutex<Option<J>>> = OnceLock::new();
+
+pub(crate) fn latest_state_for_guard() -> Option<J> {
+    LAST_STATE_FOR_GUARD
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+/// High-Roll Ace Pause Guard: checked before auto-finishing / auto-buying terminal skills so
+/// keeper CM aces (high stats + FCM 3/3/3, huge SP + FCM 3/3/3, or Fast Learner) pause cleanly
+/// for manual CM skill selection & spark reroll.
+pub fn is_high_roll_ace_guard(state: &J, cfg: &SweepyConfig) -> Option<String> {
+    let cur = gemini::current_stats_arr(state);
+    let stat_sum: i32 = cur.iter().map(|&x| x as i32).sum();
+    let sp = j_i64(state.get("chara_info").and_then(|c| c.get("skill_point"))) as i32;
+    let pyr = gemini::parse_gm_pyramid(state);
+    let has_fcm = pyr
+        .as_ref()
+        .map(|p| p.levels[0] >= 3 && p.levels[1] >= 3 && p.levels[2] >= 3)
+        .unwrap_or(false);
+    let has_fl = state
+        .get("chara_info")
+        .and_then(|c| c.get("chara_effect_id_array"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().any(|x| matches!(j_i64(Some(x)), 7 | 9)))
+        .unwrap_or(false)
+        || crate::skill_advisor::has_fast_learner();
+
+    if cfg.high_roll_pause_fast_learner && has_fl {
+        return Some(format!(
+            "HIGH-ROLL ACE (Fast Learner, Sum {stat_sum}, SP {sp}) — review CM skills & sparks!"
+        ));
+    }
+    if has_fcm && cfg.high_roll_pause_sum > 0 && stat_sum >= cfg.high_roll_pause_sum {
+        return Some(format!(
+            "HIGH-ROLL ACE (Sum {stat_sum} >= {} + FCM 3/3/3) — review CM skills & sparks!",
+            cfg.high_roll_pause_sum
+        ));
+    }
+    if has_fcm && cfg.high_roll_pause_sp > 0 && sp >= cfg.high_roll_pause_sp {
+        return Some(format!(
+            "HIGH-ROLL ACE (SP {sp} >= {} + FCM 3/3/3) — review CM skills & sparks!",
+            cfg.high_roll_pause_sp
+        ));
+    }
+    None
 }
 
 fn save_config_async(cfg: &SweepyConfig) {
@@ -1313,9 +1391,25 @@ impl EngineState {
 
         // Update UI telemetry, cross-run ledger & event view
         self.publish_telemetry();
+        let finish_or_factor_now = self
+            .state
+            .get("single_mode_finish_common")
+            .map(|v| v.is_object())
+            .unwrap_or(false)
+            || self
+                .state
+                .get("single_mode_factor_select_common")
+                .map(|v| v.is_object())
+                .unwrap_or(false);
         {
             let cfg_now = get_config();
             let state_j = J::Object(self.state.clone());
+            if let Ok(mut g) = LAST_STATE_FOR_GUARD
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+            {
+                *g = Some(state_j.clone());
+            }
             memory::note_state(&state_j, self.scenario_id, &cfg_now.strategy_coach.blueprint);
             if self
                 .state
@@ -1324,6 +1418,27 @@ impl EngineState {
                 .unwrap_or(false)
             {
                 memory::finalize_current_run(true, &cfg_now);
+            }
+            let turn_now = self
+                .state
+                .get("chara_info")
+                .map(|c| j_i64(c.get("turn")))
+                .unwrap_or(0);
+            if (finish_or_factor_now || turn_now > 78)
+                && cfg_now.auto_loop_careers
+                && autoplay::is_enabled()
+                && !autoplay::has_active_loop_task()
+            {
+                if let Some(reason) = is_high_roll_ace_guard(&state_j, &cfg_now) {
+                    autoplay::set_enabled(false, &reason);
+                    push_log(format!("T{turn_now}: {reason}"));
+                } else {
+                    autoplay::start_finish_and_loop(cfg_now.terminal_skill_mode.clone());
+                    push_log(format!(
+                        "T{turn_now}: Auto-Loop finishing career (terminal skills: {}) -> wait AGY reflection -> restart with same parents",
+                        cfg_now.terminal_skill_mode
+                    ));
+                }
             }
         }
         autoplay::notify_state_advanced();
@@ -1337,7 +1452,7 @@ impl EngineState {
             .map(|c| j_i64(c.get("turn")))
             .unwrap_or(0);
 
-        // Pause Autoplay right after First Inspiration (Classic Early Apr, T30->T31) to buy Ramonu skills
+        // After First Inspiration (Classic Early Apr, T30->T31): auto-buy Ramonu skills OR pause!
         if cur_turn > 0 && cur_turn <= 36 {
             let inspo_now = current_events.iter().any(|ev| {
                 let eid = j_i64(ev.get("event_id"));
@@ -1351,7 +1466,19 @@ impl EngineState {
             } else if self.saw_first_inspo && !self.paused_after_first_inspo && current_events.is_empty() {
                 self.paused_after_first_inspo = true;
                 let cfg = get_config();
-                if cfg.pause_after_first_inspo && autoplay::is_enabled() {
+                if cfg.auto_buy_ramonu_skills && autoplay::is_enabled() {
+                    autoplay::start_ramonu_skill_buy(
+                        cfg.ramonu_skill_count as usize,
+                        cfg.ramonu_max_sp,
+                        cfg.ramonu_distance_filter.clone(),
+                    );
+                    push_log(format!(
+                        "T{cur_turn}: First Inspiration complete — auto-buying up to {} cheap '{}' skills (max {} SP) for Ramonu",
+                        cfg.ramonu_skill_count,
+                        if cfg.ramonu_distance_filter.is_empty() { "any" } else { &cfg.ramonu_distance_filter },
+                        cfg.ramonu_max_sp
+                    ));
+                } else if cfg.pause_after_first_inspo && autoplay::is_enabled() {
                     autoplay::set_enabled(
                         false,
                         "First Inspiration complete — buy Ramonu skills (F8 to resume)",
@@ -1364,7 +1491,7 @@ impl EngineState {
         }
 
         // Log Live NN V(s) Run Quality at key milestones (T21, T24, T30, T36, T48, T60, T72)
-        // & optionally auto-pause on Door / Brick alert (T21-24 structural brick or T36/T48/T60 Bottom-12% V(s))!
+        // & optionally auto-pause OR auto-retire+restart on Door / Brick alert!
         let cp_opt = ui_lock()
             .lock()
             .ok()
@@ -1377,11 +1504,19 @@ impl EngineState {
                 self.last_logged_pace_cp = cur_turn;
                 push_log(format!("T{cur_turn} PACE: {} — {}", cp.headline, cp.detail));
                 let cfg = get_config();
-                if is_door_pause_turn && cfg.pause_on_restart_pace && autoplay::is_enabled() {
-                    autoplay::set_enabled(
-                        false,
-                        &format!("{} — review or restart run (F8 to resume)", cp.headline),
-                    );
+                if is_door_pause_turn && autoplay::is_enabled() {
+                    if cfg.auto_loop_careers && cfg.auto_retire_on_brick {
+                        autoplay::start_retire_and_restart(&cp.headline);
+                        push_log(format!(
+                            "T{cur_turn}: Auto-Loop retiring brick run ({}) & restarting with same parents",
+                            cp.headline
+                        ));
+                    } else if cfg.pause_on_restart_pace {
+                        autoplay::set_enabled(
+                            false,
+                            &format!("{} — review or restart run (F8 to resume)", cp.headline),
+                        );
+                    }
                 }
             }
         }

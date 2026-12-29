@@ -185,6 +185,149 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
         let nxt = !cfg.pause_on_restart_pace;
         update_config(|c| c.pause_on_restart_pace = nxt, false, false);
     }
+
+    // Collapsible Auto-Buy Skills & Full Same-Parent Auto-Loop controls (all opt-in, safe defaults)
+    ui.dummy([0.0, 2.0]);
+    if ui.collapsing_header(
+        "Auto-Buy Skills & Auto-Loop (Same Parents)###sw_autoloop_hdr",
+        hudhook::imgui::TreeNodeFlags::empty(),
+    ) {
+        if toggle_row(
+            ui,
+            "##sw_ramonu_auto",
+            "Auto-buy cheap skills after First Inspo (Ramonu unique)",
+            cfg.auto_buy_ramonu_skills,
+            w,
+        ) {
+            let nxt = !cfg.auto_buy_ramonu_skills;
+            update_config(|c| c.auto_buy_ramonu_skills = nxt, false, false);
+        }
+        if cfg.auto_buy_ramonu_skills {
+            let mut cnt = cfg.ramonu_skill_count as i32;
+            ui.set_next_item_width((w - 165.0).max(110.0));
+            if ui.slider_config("Skills to buy##sw_ram_cnt", 1, 8).build(&mut cnt) {
+                let v = cnt.clamp(1, 8) as u32;
+                update_config(|c| c.ramonu_skill_count = v, false, false);
+            }
+            let mut msp = cfg.ramonu_max_sp;
+            ui.set_next_item_width((w - 165.0).max(110.0));
+            if ui.slider_config("Max SP cap##sw_ram_sp", 200, 1800).build(&mut msp) {
+                let v = msp.clamp(200, 1800);
+                update_config(|c| c.ramonu_max_sp = v, false, false);
+            }
+            let d_idx = match cfg.ramonu_distance_filter.as_str() {
+                "long" => 0,
+                "medium" => 1,
+                "mile" => 2,
+                "sprint" => 3,
+                _ => 4,
+            };
+            ui.text_colored(DIM, "Ramonu Skill Filter:");
+            if let Some(pick) = chip_choice(
+                ui,
+                "##sw_ram_dist",
+                &["Long", "Med", "Mile", "Sprint", "Any"],
+                d_idx,
+            ) {
+                let nxt = match pick {
+                    0 => "long",
+                    1 => "medium",
+                    2 => "mile",
+                    3 => "sprint",
+                    _ => "",
+                };
+                update_config(|c| c.ramonu_distance_filter = nxt.into(), false, false);
+            }
+        }
+
+        ui.dummy([0.0, 4.0]);
+        if toggle_row(
+            ui,
+            "##sw_autoloop_en",
+            "Auto-loop careers (Finish -> AGY Reflect -> Same-Parent Restart)",
+            cfg.auto_loop_careers,
+            w,
+        ) {
+            let nxt = !cfg.auto_loop_careers;
+            update_config(|c| c.auto_loop_careers = nxt, false, false);
+        }
+        if cfg.auto_loop_careers {
+            let done_runs = autoplay::auto_loop_runs_completed();
+            let cap_lbl = if cfg.auto_loop_max_runs == 0 {
+                "∞".to_string()
+            } else {
+                cfg.auto_loop_max_runs.to_string()
+            };
+            ui.text_colored(GOLD, format!("Session runs looped: {done_runs} / {cap_lbl}"));
+            ui.same_line();
+            if btn(ui, "##sw_loop_rst", "Reset") {
+                autoplay::reset_auto_loop_runs();
+            }
+            let mut max_r = cfg.auto_loop_max_runs as i32;
+            ui.set_next_item_width((w - 165.0).max(110.0));
+            if ui.slider_config("Max runs (0=inf)##sw_loop_max", 0, 20).build(&mut max_r) {
+                let v = max_r.clamp(0, 20) as u32;
+                update_config(|c| c.auto_loop_max_runs = v, false, false);
+            }
+            let t_idx = match cfg.terminal_skill_mode.as_str() {
+                "skip" => 0,
+                "parent_targets" => 2,
+                _ => 1,
+            };
+            ui.text_colored(DIM, "End-of-Run Skills:");
+            if let Some(pick) = chip_choice(
+                ui,
+                "##sw_term_sk",
+                &["Skip", "Optimal Rating", "Parent Targets"],
+                t_idx,
+            ) {
+                let nxt = match pick {
+                    0 => "skip",
+                    2 => "parent_targets",
+                    _ => "optimal",
+                };
+                update_config(|c| c.terminal_skill_mode = nxt.into(), false, false);
+            }
+            if toggle_row(
+                ui,
+                "##sw_brick_retire",
+                "Auto-retire & restart on NN Door / Brick alert",
+                cfg.auto_retire_on_brick,
+                w,
+            ) {
+                let nxt = !cfg.auto_retire_on_brick;
+                update_config(|c| c.auto_retire_on_brick = nxt, false, false);
+            }
+            ui.text_colored(DIM, "High-Roll Ace Pause Guard (pauses before skills/sparks):");
+            let mut hr_sum = cfg.high_roll_pause_sum;
+            ui.set_next_item_width((w - 165.0).max(110.0));
+            if ui.slider_config("Pause Sum >= (FCM)##sw_hr_sum", 0, 6200).build(&mut hr_sum) {
+                let v = hr_sum.clamp(0, 6200);
+                update_config(|c| c.high_roll_pause_sum = v, false, false);
+            }
+            let mut hr_sp = cfg.high_roll_pause_sp;
+            ui.set_next_item_width((w - 165.0).max(110.0));
+            if ui.slider_config("Pause SP >= (FCM)##sw_hr_sp", 0, 4000).build(&mut hr_sp) {
+                let v = hr_sp.clamp(0, 4000);
+                update_config(|c| c.high_roll_pause_sp = v, false, false);
+            }
+            if toggle_row(
+                ui,
+                "##sw_hr_fl",
+                "Pause on Fast Learner",
+                cfg.high_roll_pause_fast_learner,
+                w,
+            ) {
+                let nxt = !cfg.high_roll_pause_fast_learner;
+                update_config(|c| c.high_roll_pause_fast_learner = nxt, false, false);
+            }
+            text_wrapped_colored(
+                ui,
+                DIM,
+                "Safety: never spends Carats. Auto-pauses on TP empty, 5/day friend borrow limit, High-Roll Ace, Veteran box full, Error dialog, or F8.",
+            );
+        }
+    }
     let mut delay_ms = cfg.autoplay_delay_ms as i32;
     ui.set_next_item_width((w - 140.0).max(120.0));
     if ui.slider_config("Action delay (ms)##sw_ap_delay", 250, 2500).build(&mut delay_ms) {

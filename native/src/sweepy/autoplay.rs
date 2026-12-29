@@ -66,6 +66,50 @@ struct LiveBtn {
     last_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SkillBuyPhase {
+    OpenShop,
+    WaitShopAndApply,
+    WaitApplyDone,
+    ClickDecide,
+    ConfirmPopup,
+    LeaveShop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FinishPhase {
+    TerminalSkills(SkillBuyPhase),
+    ClickFinishScreens,
+    StartNextCareer,
+    WaitRestartDone,
+}
+
+#[derive(Debug, Clone, Default)]
+enum LoopTask {
+    #[default]
+    None,
+    BuyRamonuSkills {
+        phase: SkillBuyPhase,
+        target_count: usize,
+        max_sp: i32,
+        distance: String,
+        applied_count: usize,
+        wait_ticks: u32,
+    },
+    FinishAndLoop {
+        phase: FinishPhase,
+        terminal_skill_mode: String,
+        applied_count: usize,
+        wait_ticks: u32,
+    },
+    RetireAndRestart {
+        launched: bool,
+        reason: String,
+    },
+}
+
+static AUTO_LOOP_RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 #[derive(Debug, Default)]
 struct DriverState {
     pending: Option<PendingAdvice>,
@@ -78,6 +122,8 @@ struct DriverState {
     /// True while driving a Grand Masters scenario race (Growth Race / WBC / SWBC / GM Final)
     /// so the Result-screen safety net always hands over to the player if we don't finish 1st.
     in_venus_race: bool,
+    /// Optional multi-screen side task (T31 Ramonu skill buy, Terminal finish + loop, or Brick retire).
+    loop_task: LoopTask,
     /// Cached Transform paths for every `ButtonCommon` seen recently (keyed by pointer).
     path_cache: HashMap<usize, (String, String)>,
     /// Live play-pane buttons seen in the last `BTN_FRESH_MS` (excludes Steam's RightUIRoot!).
@@ -112,6 +158,65 @@ pub fn status() -> String {
     driver().lock().map(|g| g.status.clone()).unwrap_or_default()
 }
 
+pub fn auto_loop_runs_completed() -> u32 {
+    AUTO_LOOP_RUNS.load(Ordering::Relaxed)
+}
+
+pub fn reset_auto_loop_runs() {
+    AUTO_LOOP_RUNS.store(0, Ordering::Relaxed);
+}
+
+pub fn has_active_loop_task() -> bool {
+    driver()
+        .lock()
+        .map(|g| !matches!(g.loop_task, LoopTask::None))
+        .unwrap_or(false)
+}
+
+pub fn start_ramonu_skill_buy(target_count: usize, max_sp: i32, distance: String) {
+    LAST_PROGRESS_MS.store(now_ms(), Ordering::Relaxed);
+    if let Ok(mut g) = driver().lock() {
+        g.loop_task = LoopTask::BuyRamonuSkills {
+            phase: SkillBuyPhase::OpenShop,
+            target_count,
+            max_sp,
+            distance,
+            applied_count: 0,
+            wait_ticks: 0,
+        };
+        g.status = format!("Auto-buying up to {target_count} Ramonu skills...");
+    }
+}
+
+pub fn start_finish_and_loop(terminal_skill_mode: String) {
+    LAST_PROGRESS_MS.store(now_ms(), Ordering::Relaxed);
+    let init_phase = if terminal_skill_mode == "skip" {
+        FinishPhase::ClickFinishScreens
+    } else {
+        FinishPhase::TerminalSkills(SkillBuyPhase::OpenShop)
+    };
+    if let Ok(mut g) = driver().lock() {
+        g.loop_task = LoopTask::FinishAndLoop {
+            phase: init_phase,
+            terminal_skill_mode,
+            applied_count: 0,
+            wait_ticks: 0,
+        };
+        g.status = "Auto-loop: finishing career...".into();
+    }
+}
+
+pub fn start_retire_and_restart(reason: &str) {
+    LAST_PROGRESS_MS.store(now_ms(), Ordering::Relaxed);
+    if let Ok(mut g) = driver().lock() {
+        g.loop_task = LoopTask::RetireAndRestart {
+            launched: false,
+            reason: reason.to_string(),
+        };
+        g.status = format!("Auto-loop retiring brick ({reason})...");
+    }
+}
+
 pub fn set_enabled(on: bool, reason: &str) {
     if on && crate::settings::streamer_mode() {
         set_status("Blocked by Streamer Mode");
@@ -142,6 +247,7 @@ pub fn set_enabled(on: bool, reason: &str) {
         }
     } else {
         if let Ok(mut g) = driver().lock() {
+            g.loop_task = LoopTask::None;
             g.path_cache.clear();
             g.live_buttons.clear();
             g.learned_paths.clear();
@@ -370,15 +476,72 @@ pub fn pump() {
         return;
     }
 
-    let (pending, live_btns, in_venus_race) = match driver().lock() {
+    let (pending, live_btns, in_venus_race, active_loop_task) = match driver().lock() {
         Ok(mut g) => {
             g.live_buttons
                 .retain(|_, b| now.saturating_sub(b.last_ms) <= BTN_FRESH_MS);
             let btns: Vec<LiveBtn> = g.live_buttons.values().cloned().collect();
-            (g.pending.clone(), btns, g.in_venus_race)
+            (g.pending.clone(), btns, g.in_venus_race, g.loop_task.clone())
         }
         Err(_) => return,
     };
+
+    // 0a) Auto-Loop trigger when `Gallop.SingleModeConfirmCompleteViewController` appears at end of T78
+    //     (BEFORE `single_mode_finish_common` arrives, so High-Roll Ace guard pauses BEFORE skills/finish!)
+    if matches!(active_loop_task, LoopTask::None)
+        && cfg.auto_loop_careers
+        && unsafe { bridge::first_of_class("Gallop.SingleModeConfirmCompleteViewController").is_some() }
+    {
+        if let Some(st) = crate::sweepy::latest_state_for_guard() {
+            if let Some(reason) = crate::sweepy::is_high_roll_ace_guard(&st, &cfg) {
+                set_enabled(false, &reason);
+                crate::sweepy::push_log(reason);
+                return;
+            }
+        }
+        start_finish_and_loop(cfg.terminal_skill_mode.clone());
+        crate::sweepy::push_log(format!(
+            "End-of-career ConfirmComplete detected — starting Auto-Loop (terminal skills: {})",
+            cfg.terminal_skill_mode
+        ));
+        return;
+    }
+
+    // 0) Active Auto-Loop / Ramonu Skill-Buy multi-screen side task (runs even across Home/Wizard!)
+    if !matches!(active_loop_task, LoopTask::None) {
+        let allow_skill = matches!(
+            active_loop_task,
+            LoopTask::BuyRamonuSkills { .. }
+                | LoopTask::FinishAndLoop {
+                    phase: FinishPhase::TerminalSkills(_),
+                    ..
+                }
+        );
+        let allow_retire = matches!(active_loop_task, LoopTask::RetireAndRestart { .. });
+        if let Some(danger) = check_danger_screens_scoped(
+            &live_btns,
+            pending.as_ref(),
+            in_venus_race,
+            allow_skill,
+            allow_retire,
+        ) {
+            set_enabled(false, &danger);
+            return;
+        }
+        let mut next_task = active_loop_task;
+        let acted = unsafe { step_loop_task(&mut next_task, &live_btns) };
+        if let Ok(mut g) = driver().lock() {
+            if ENABLED.load(Ordering::Relaxed) {
+                g.loop_task = next_task;
+            }
+        }
+        if acted {
+            LAST_ACTION_MS.store(now, Ordering::Relaxed);
+            LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
+        }
+        return;
+    }
+
     let Some(pend) = pending else {
         set_status("Active — waiting for Sweepy");
         return;
@@ -490,6 +653,16 @@ fn check_danger_screens(
     pend: &PendingAdvice,
     in_venus_race: bool,
 ) -> Option<String> {
+    check_danger_screens_scoped(live_btns, Some(pend), in_venus_race, false, false)
+}
+
+fn check_danger_screens_scoped(
+    live_btns: &[LiveBtn],
+    pend: Option<&PendingAdvice>,
+    in_venus_race: bool,
+    allow_skill_screen: bool,
+    allow_retire_dialog: bool,
+) -> Option<String> {
     // 1) Check live play-pane button paths for critical modals/screens
     let mut has_continue_btn = false;
     let mut has_next_btn = false;
@@ -507,10 +680,14 @@ fn check_danger_screens(
         if b.name == "NextButton" || b.name == "SingleModeNextButton" {
             has_next_btn = true;
         }
-        if pl.contains("singlemodeskilllearningview") || pl.contains("skilllearningview") {
+        if !allow_skill_screen
+            && (pl.contains("singlemodeskilllearningview") || pl.contains("skilllearningview"))
+        {
             return Some("Skill Learning screen open".into());
         }
-        if pl.contains("dialogsinglemodedeleteconfirm") || pl.contains("dialogdecideretire") {
+        if !allow_retire_dialog
+            && (pl.contains("dialogsinglemodedeleteconfirm") || pl.contains("dialogdecideretire"))
+        {
             return Some("Retire confirmation dialog open".into());
         }
         if pl.contains("dialogerror") || pl.contains("errordialog") {
@@ -519,26 +696,511 @@ fn check_danger_screens(
     }
     // 1b) Result-screen Alarm Clock ("Try Again" = `ContinueButton`) hand-off for GM races & failed goals
     if has_continue_btn {
-        #[cfg(feature = "raceread")]
-        let (place, continues) = (
-            crate::race::player_finish_order(),
-            crate::race::continues_available(),
-        );
-        #[cfg(not(feature = "raceread"))]
-        let (place, continues) = (0, -1);
-        if let Some(reason) = race_continue_pause_reason(
-            has_continue_btn,
-            has_next_btn,
-            place,
-            continues,
-            &pend.advice.action,
-            in_venus_race,
-        ) {
-            return Some(reason);
+        if let Some(p) = pend {
+            #[cfg(feature = "raceread")]
+            let (place, continues) = (
+                crate::race::player_finish_order(),
+                crate::race::continues_available(),
+            );
+            #[cfg(not(feature = "raceread"))]
+            let (place, continues) = (0, -1);
+            if let Some(reason) = race_continue_pause_reason(
+                has_continue_btn,
+                has_next_btn,
+                place,
+                continues,
+                &p.advice.action,
+                in_venus_race,
+            ) {
+                return Some(reason);
+            }
         }
     }
     // 2) Also check DialogManager.get_IsShowErrorDialog() & Continue MonoBehaviours
-    unsafe { bridge::check_danger_screens() }
+    unsafe { bridge::check_danger_screens_scoped(allow_skill_screen, allow_retire_dialog) }
+}
+
+/// Pure safety filter for post-T78 finish-screen buttons: strictly rejects ANY Carat/Jewel,
+/// Spark Reroll, Continue/Clock, Shop, Transfer/Delete, or Cancel/Back button!
+pub(crate) fn is_safe_finish_button_path(name: &str, path: &str) -> bool {
+    let nl = name.to_ascii_lowercase();
+    let pl = path.to_ascii_lowercase();
+    for forbidden in [
+        "reroll",
+        "changefactor",
+        "factorreroll",
+        "jewel",
+        "carat",
+        "shop",
+        "purchase",
+        "recovertp",
+        "continue",
+        "clock",
+        "transfer",
+        "delete",
+        "retire",
+        "cancel",
+        "left",
+        "back",
+        "skill",
+        "menu",
+        "option",
+        "help",
+        "detail",
+        "info",
+    ] {
+        if nl.contains(forbidden) || pl.contains(forbidden) {
+            return false;
+        }
+    }
+    matches!(
+        nl.as_str(),
+        "nextbutton"
+            | "singlemodenextbutton"
+            | "completebutton"
+            | "finishbutton"
+            | "decidebutton"
+            | "okbutton"
+            | "closebutton"
+            | "skipbutton"
+            | "homebutton"
+            | "returntohomebutton"
+            | "gotohomebutton"
+            | "buttonright"
+            | "buttoncenter"
+    ) || nl.contains("complete")
+        || nl.contains("finish")
+        || nl.contains("tohome")
+        || nl.contains("returnhome")
+        || nl.contains("nextbutton")
+}
+
+/// Execute one paced UI step of an active `LoopTask` (T31 Ramonu skill buy, Terminal finish + loop,
+/// or Brick auto-retire + restart). Main thread only.
+unsafe fn step_loop_task(task: &mut LoopTask, btns: &[LiveBtn]) -> bool {
+    match task {
+        LoopTask::None => false,
+
+        LoopTask::BuyRamonuSkills {
+            phase,
+            target_count,
+            max_sp,
+            distance,
+            applied_count,
+            wait_ticks,
+        } => {
+            let done = step_skill_buy_subflow(
+                phase,
+                btns,
+                false,
+                *target_count,
+                *max_sp,
+                distance,
+                "",
+                applied_count,
+                wait_ticks,
+            );
+            if done {
+                let n = *applied_count;
+                alog(&format!("Ramonu skill buy complete ({n} skill(s)) — resuming career"));
+                crate::sweepy::push_log(format!(
+                    "Ramonu auto-buy finished ({n} skill(s)) — resuming career"
+                ));
+                *task = LoopTask::None;
+                set_status("Ramonu skills bought — resuming career");
+            }
+            true
+        }
+
+        LoopTask::FinishAndLoop {
+            phase,
+            terminal_skill_mode,
+            applied_count,
+            wait_ticks,
+        } => {
+            // Hard safety pause if Veteran box full / Transfer prompt appears!
+            if btns.iter().any(|b| {
+                let pl = b.path.to_ascii_lowercase();
+                pl.contains("transfer") || pl.contains("boxfull") || pl.contains("trainedcharalimit")
+            }) {
+                set_enabled(false, "Veteran box full / transfer prompt — clean up manually");
+                return false;
+            }
+            match phase {
+                FinishPhase::TerminalSkills(sb_phase) => {
+                    let done = step_skill_buy_subflow(
+                        sb_phase,
+                        btns,
+                        true,
+                        0,
+                        0,
+                        "",
+                        terminal_skill_mode,
+                        applied_count,
+                        wait_ticks,
+                    );
+                    if done {
+                        alog(&format!(
+                            "Terminal skill buy complete ({} skill(s)) — proceeding to finish career",
+                            *applied_count
+                        ));
+                        *phase = FinishPhase::ClickFinishScreens;
+                        *wait_ticks = 0;
+                    }
+                    true
+                }
+                FinishPhase::ClickFinishScreens => {
+                    // Check if we're back on Home (`Gallop.HomeTrainingButton` live)!
+                    if bridge::first_of_class("Gallop.HomeTrainingButton").is_some() {
+                        *phase = FinishPhase::StartNextCareer;
+                        *wait_ticks = 0;
+                        set_status("Auto-loop: back on Home — preparing next run");
+                        return true;
+                    }
+                    // Dismiss any safe finish/evolution confirm dialog (never Carat/Reroll/TP!)
+                    if let Some(b) = find_btn(btns, |b| {
+                        let pl = b.path.to_ascii_lowercase();
+                        !pl.contains("reroll")
+                            && !pl.contains("changefactor")
+                            && !pl.contains("jewel")
+                            && !pl.contains("recovertp")
+                            && !pl.contains("transfer")
+                            && is_safe_finish_button_path(&b.name, &b.path)
+                    }) {
+                        if press_or_click_live(b, "Auto-Loop Finish Next") {
+                            set_status(format!("Auto-loop finishing ({})", b.name));
+                            *wait_ticks = 0;
+                            return true;
+                        }
+                    }
+                    // Fallback tap on Story/Result full-screen TouchSprite if present
+                    if let Some(b) = find_btn(btns, |b| {
+                        b.name == "TouchSprite"
+                            && (b.path.contains("StoryView") || b.path.contains("Result"))
+                    }) {
+                        if click_live(b, "Auto-Loop Result Tap") {
+                            *wait_ticks = 0;
+                            return true;
+                        }
+                    }
+                    *wait_ticks += 1;
+                    if *wait_ticks % 20 == 10 {
+                        let sample: Vec<String> =
+                            btns.iter().take(8).map(|b| format!("{}@{}", b.name, b.path)).collect();
+                        alog(&format!(
+                            "[auto-loop-finish-probe] waiting ({} ticks); live btns={:?}",
+                            *wait_ticks, sample
+                        ));
+                    }
+                    if *wait_ticks >= 90 {
+                        set_enabled(
+                            false,
+                            "Auto-loop finish screen unrecognized — check trackside-native.log [auto-loop-finish-probe]",
+                        );
+                    }
+                    false
+                }
+                FinishPhase::StartNextCareer => {
+                    let cfg = get_config();
+                    let done_runs = AUTO_LOOP_RUNS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if cfg.auto_loop_max_runs > 0 && done_runs >= cfg.auto_loop_max_runs {
+                        set_enabled(
+                            false,
+                            &format!("Auto-loop complete ({done_runs}/{} runs)", cfg.auto_loop_max_runs),
+                        );
+                        *task = LoopTask::None;
+                        return false;
+                    }
+                    alog(&format!(
+                        "Auto-loop launching Run #{done_runs} from Home (same parents & deck, waiting for AGY reflection)"
+                    ));
+                    crate::reset_run::request_start_from_home(true);
+                    *phase = FinishPhase::WaitRestartDone;
+                    *wait_ticks = 0;
+                    set_status("Auto-loop: restarting next career (same parents)...");
+                    true
+                }
+                FinishPhase::WaitRestartDone => {
+                    if crate::reset_run::is_active() {
+                        let st = crate::reset_run::last_status();
+                        if !st.is_empty() {
+                            set_status(format!("Auto-loop: {st}"));
+                        }
+                        LAST_PROGRESS_MS.store(now_ms(), Ordering::Relaxed);
+                        return false;
+                    }
+                    let code = crate::reset_run::last_status_code();
+                    if code == crate::reset_run::status::STARTED {
+                        alog("Auto-loop: next career started — resuming turn autoplay!");
+                        crate::sweepy::push_log(
+                            "Auto-loop: next career started with same parents & deck!".into(),
+                        );
+                        *task = LoopTask::None;
+                        set_status("Auto-loop: new career active");
+                    } else {
+                        let msg = crate::reset_run::last_status();
+                        let reason = if msg.is_empty() {
+                            format!("Auto-loop restart stopped (code {code})")
+                        } else {
+                            format!("Auto-loop stopped: {msg}")
+                        };
+                        set_enabled(false, &reason);
+                        *task = LoopTask::None;
+                    }
+                    false
+                }
+            }
+        }
+
+        LoopTask::RetireAndRestart { launched, reason } => {
+            if !*launched {
+                let cfg = get_config();
+                let done_runs = AUTO_LOOP_RUNS.load(Ordering::Relaxed);
+                if cfg.auto_loop_max_runs > 0 && done_runs >= cfg.auto_loop_max_runs {
+                    set_enabled(
+                        false,
+                        &format!("Auto-loop run cap reached ({done_runs}/{})", cfg.auto_loop_max_runs),
+                    );
+                    *task = LoopTask::None;
+                    return false;
+                }
+                alog(&format!("Auto-loop retiring brick ({reason}) -> restarting with same parents"));
+                crate::reset_run::request_retire_and_restart(true);
+                *launched = true;
+                set_status(format!("Auto-loop retiring brick ({reason})..."));
+                return true;
+            }
+            if crate::reset_run::is_active() {
+                let st = crate::reset_run::last_status();
+                if !st.is_empty() {
+                    set_status(format!("Auto-loop: {st}"));
+                }
+                LAST_PROGRESS_MS.store(now_ms(), Ordering::Relaxed);
+                return false;
+            }
+            let code = crate::reset_run::last_status_code();
+            if code == crate::reset_run::status::STARTED {
+                AUTO_LOOP_RUNS.fetch_add(1, Ordering::Relaxed);
+                alog("Auto-loop: brick retired & fresh career started!");
+                crate::sweepy::push_log("Auto-loop: brick retired & fresh career started!".into());
+                *task = LoopTask::None;
+                set_status("Auto-loop: fresh career active");
+            } else {
+                let msg = crate::reset_run::last_status();
+                let stop = if msg.is_empty() {
+                    format!("Auto-retire stopped (code {code})")
+                } else {
+                    format!("Auto-retire stopped: {msg}")
+                };
+                set_enabled(false, &stop);
+                *task = LoopTask::None;
+            }
+            false
+        }
+    }
+}
+
+/// Shared paced UI sub-machine for BOTH T31 Ramonu skill buy and End-of-Run terminal skill buy.
+/// Returns `true` once we have exited the Skill Learning screen cleanly.
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_skill_buy_subflow(
+    phase: &mut SkillBuyPhase,
+    btns: &[LiveBtn],
+    is_terminal: bool,
+    target_count: usize,
+    max_sp: i32,
+    ramonu_dist: &str,
+    terminal_mode: &str,
+    applied_count: &mut usize,
+    wait_ticks: &mut u32,
+) -> bool {
+    match phase {
+        SkillBuyPhase::OpenShop => {
+            if crate::skill_buyer::on_learn_screen() {
+                *phase = SkillBuyPhase::WaitShopAndApply;
+                *wait_ticks = 0;
+                return false;
+            }
+            if !is_terminal && leave_training_if_open(btns) {
+                return false;
+            }
+            // Click the Skill button on Career Home (`SingleModeMainViewStablesPanel`) or ConfirmComplete
+            if let Some(b) = find_btn(btns, |b| {
+                let nl = b.name.to_ascii_lowercase();
+                let pl = b.path.to_ascii_lowercase();
+                nl.contains("skill")
+                    && !nl.contains("race")
+                    && (pl.contains("stablespanel")
+                        || pl.contains("confirmcomplete")
+                        || pl.contains("mainview")
+                        || pl.contains("footer"))
+            }) {
+                if click_live(b, "Open Skill Learning Screen") {
+                    set_status("Opening Skills screen...");
+                    *phase = SkillBuyPhase::WaitShopAndApply;
+                    *wait_ticks = 0;
+                    return false;
+                }
+            }
+            *wait_ticks += 1;
+            if *wait_ticks >= 30 {
+                alog("Could not find Skill button — skipping auto skill buy");
+                return true;
+            }
+            false
+        }
+
+        SkillBuyPhase::WaitShopAndApply => {
+            if !crate::skill_buyer::on_learn_screen() {
+                *wait_ticks += 1;
+                if *wait_ticks >= 35 {
+                    alog("Skill Learning screen did not open — skipping auto skill buy");
+                    return true;
+                }
+                return false;
+            }
+            let costs = crate::skill_buyer::offered_skill_costs();
+            if costs.is_empty() && *wait_ticks < 8 {
+                *wait_ticks += 1;
+                return false;
+            }
+            let picks: Vec<i32> = if !is_terminal {
+                crate::skill_advisor::pick_ramonu_skills(
+                    &costs,
+                    target_count,
+                    max_sp,
+                    ramonu_dist,
+                    "",
+                )
+            } else {
+                let cfg = get_config();
+                let dist = crate::settings::skill_filter_distance();
+                let style = crate::settings::skill_filter_style();
+                let preset = crate::settings::skill_filter_preset();
+                let extra: Vec<i32> = if terminal_mode == "parent_targets" {
+                    cfg.parent_config.target_skills.iter().map(|&id| id as i32).collect()
+                } else {
+                    Vec::new()
+                };
+                crate::skill_advisor::recommend_for_terminal(&dist, &style, preset, &extra)
+                    .map(|r| r.apply_ids())
+                    .unwrap_or_default()
+            };
+
+            if picks.is_empty() {
+                alog("Auto skill buy: 0 eligible skills to buy — leaving Skills screen");
+                *applied_count = 0;
+                *phase = SkillBuyPhase::LeaveShop;
+                *wait_ticks = 0;
+                return false;
+            }
+            *applied_count = picks.len();
+            alog(&format!("Auto skill buy: applying {} skill(s): {:?}", picks.len(), picks));
+            set_status(format!("Selecting {} skill(s)...", picks.len()));
+            crate::skill_buyer::request_apply(picks);
+            *phase = SkillBuyPhase::WaitApplyDone;
+            *wait_ticks = 0;
+            false
+        }
+
+        SkillBuyPhase::WaitApplyDone => {
+            if crate::skill_buyer::apply_in_flight() {
+                return false;
+            }
+            *wait_ticks += 1;
+            if *wait_ticks < 2 {
+                // 1-2 paced ticks so RemainingPoint & selection UI settle
+                return false;
+            }
+            if crate::skill_buyer::live_selected_ids().is_empty() {
+                alog("Auto skill buy: no skills remained selected after affordability check — leaving");
+                *phase = SkillBuyPhase::LeaveShop;
+                *wait_ticks = 0;
+                return false;
+            }
+            crate::skill_buyer::request_click_decide();
+            set_status("Confirming skill purchase (Decide)...");
+            *phase = SkillBuyPhase::ClickDecide;
+            *wait_ticks = 0;
+            false
+        }
+
+        SkillBuyPhase::ClickDecide => {
+            let res = crate::skill_buyer::take_decide_result();
+            if res == 1 {
+                *phase = SkillBuyPhase::ConfirmPopup;
+                *wait_ticks = 0;
+                return false;
+            }
+            if res == 2 || *wait_ticks >= 4 {
+                // Fallback: click visible Decide / Learn / Confirm ButtonCommon on the Skill view
+                if let Some(b) = find_btn(btns, |b| {
+                    let nl = b.name.to_ascii_lowercase();
+                    let pl = b.path.to_ascii_lowercase();
+                    pl.contains("skilllearning")
+                        && (nl.contains("decide") || nl.contains("confirm") || nl.contains("learn"))
+                }) {
+                    if press_or_click_live(b, "Skill Learning Decide") {
+                        *phase = SkillBuyPhase::ConfirmPopup;
+                        *wait_ticks = 0;
+                        return false;
+                    }
+                }
+            }
+            *wait_ticks += 1;
+            if *wait_ticks >= 18 {
+                set_enabled(false, "Could not press Decide on Skill Learning screen — confirm manually");
+            }
+            false
+        }
+
+        SkillBuyPhase::ConfirmPopup => {
+            if has_open_play_dialog(btns) {
+                if click_play_dialog_btn(btns, DialogSide::Right, "Confirm Learn Skills") {
+                    set_status("Learning selected skills...");
+                    *wait_ticks = 0;
+                    return false;
+                }
+            }
+            if crate::skill_buyer::live_selected_ids().is_empty() && !has_open_play_dialog(btns) {
+                *phase = SkillBuyPhase::LeaveShop;
+                *wait_ticks = 0;
+                return false;
+            }
+            *wait_ticks += 1;
+            if *wait_ticks >= 24 {
+                *phase = SkillBuyPhase::LeaveShop;
+                *wait_ticks = 0;
+            }
+            false
+        }
+
+        SkillBuyPhase::LeaveShop => {
+            if !crate::skill_buyer::on_learn_screen() {
+                return true;
+            }
+            if has_open_play_dialog(btns) {
+                let _ = click_single_info_dialog(btns);
+                return false;
+            }
+            if let Some(b) = find_btn(btns, |b| {
+                let nl = b.name.to_ascii_lowercase();
+                nl == "backbutton"
+                    || nl == "returnbutton"
+                    || (b.path.to_ascii_lowercase().contains("skilllearning")
+                        && (nl.contains("back") || nl.contains("close")))
+            }) {
+                let _ = click_live(b, "Leave Skill Learning Screen");
+                set_status("Returning from Skills screen...");
+            }
+            *wait_ticks += 1;
+            if *wait_ticks >= 25 {
+                alog("Timed out leaving Skills screen — continuing");
+                return true;
+            }
+            false
+        }
+    }
 }
 
 fn click_button_or_dry(btn: *mut c_void, label: &str) -> bool {
@@ -2387,6 +3049,13 @@ mod bridge {
     }
 
     pub unsafe fn check_danger_screens() -> Option<String> {
+        check_danger_screens_scoped(false, false)
+    }
+
+    pub unsafe fn check_danger_screens_scoped(
+        allow_skill_screen: bool,
+        allow_retire_dialog: bool,
+    ) -> Option<String> {
         let k_dm = il2cpp::class("Gallop.DialogManager");
         if !k_dm.is_null() {
             let m_err = il2cpp::method(k_dm, "get_IsShowErrorDialog", 0);
@@ -2407,11 +3076,12 @@ mod bridge {
                 return Some("Alarm Clock / Continue dialog — decide manually".into());
             }
         }
-        if first_of_class("Gallop.SingleModeSkillLearningViewController").is_some() {
+        if !allow_skill_screen && first_of_class("Gallop.SingleModeSkillLearningViewController").is_some() {
             return Some("Skill Learning screen open".into());
         }
-        if first_of_class("Gallop.DialogSingleModeDeleteConfirm").is_some()
-            || first_of_class("Gallop.DialogDecideRetire").is_some()
+        if !allow_retire_dialog
+            && (first_of_class("Gallop.DialogSingleModeDeleteConfirm").is_some()
+                || first_of_class("Gallop.DialogDecideRetire").is_some())
         {
             return Some("Retire confirmation dialog open".into());
         }
@@ -2730,5 +3400,70 @@ mod tests {
         set_enabled(false, "test pause");
         assert!(!is_enabled());
         assert!(status().contains("test pause"));
+    }
+
+    #[test]
+    fn auto_loop_finish_filter_and_high_roll_guard_are_safe() {
+        // Safe finish buttons allowed
+        assert!(is_safe_finish_button_path("NextButton", "GameCanvas/SingleModeResultView/NextButton"));
+        assert!(is_safe_finish_button_path("CompleteButton", "GameCanvas/SingleModeConfirmCompleteView/CompleteButton"));
+        assert!(is_safe_finish_button_path("ButtonRight", "DialogCanvas/DialogCommon/ButtonRight"));
+        // Dangerous Carat / Reroll / Transfer / Continue / Left / Cancel buttons MUST be rejected!
+        assert!(!is_safe_finish_button_path("RerollButton", "GameCanvas/FactorResult/RerollButton"));
+        assert!(!is_safe_finish_button_path("ButtonRight", "DialogCanvas/DialogChangeFactor/ButtonRight"));
+        assert!(!is_safe_finish_button_path("ButtonRight", "DialogCanvas/DialogRecoverTp/ButtonRight"));
+        assert!(!is_safe_finish_button_path("ButtonRight", "DialogCanvas/DialogPurchaseJewel/ButtonRight"));
+        assert!(!is_safe_finish_button_path("ContinueButton", "GameCanvas/RaceResult/ContinueButton"));
+        assert!(!is_safe_finish_button_path("ButtonLeft", "DialogCanvas/DialogCommon/ButtonLeft"));
+        assert!(!is_safe_finish_button_path("TransferButton", "GameCanvas/VeteranBox/TransferButton"));
+
+        // High-Roll Ace Pause Guard checks
+        let cfg = crate::sweepy::SweepyConfig::default();
+        let high_roll = json!({
+            "chara_info": {
+                "speed": 1440, "stamina": 1200, "power": 1120, "guts": 880, "wiz": 1120,
+                "skill_point": 2600, "chara_effect_id_array": []
+            },
+            "venus_data_set": {
+                "venus_chara_info_array": [
+                    {"chara_id": 9040, "venus_level": 5},
+                    {"chara_id": 9041, "venus_level": 3},
+                    {"chara_id": 9042, "venus_level": 3}
+                ]
+            }
+        });
+        assert!(crate::sweepy::is_high_roll_ace_guard(&high_roll, &cfg).is_some());
+
+        // Same high stats WITHOUT FCM 3/3/3 (Blue Lv2) -> NOT a keeper CM ace, safe to auto-loop!
+        let no_fcm = json!({
+            "chara_info": {
+                "speed": 1440, "stamina": 1200, "power": 1120, "guts": 880, "wiz": 1120,
+                "skill_point": 2600, "chara_effect_id_array": []
+            },
+            "venus_data_set": {
+                "venus_chara_info_array": [
+                    {"chara_id": 9040, "venus_level": 5},
+                    {"chara_id": 9041, "venus_level": 2},
+                    {"chara_id": 9042, "venus_level": 3}
+                ]
+            }
+        });
+        assert!(crate::sweepy::is_high_roll_ace_guard(&no_fcm, &cfg).is_none());
+
+        // Mediocre UG8 run with FCM 3/3/3 -> safe to auto-loop!
+        let mediocre = json!({
+            "chara_info": {
+                "speed": 1280, "stamina": 1200, "power": 1080, "guts": 820, "wiz": 1010,
+                "skill_point": 2360, "chara_effect_id_array": []
+            },
+            "venus_data_set": {
+                "venus_chara_info_array": [
+                    {"chara_id": 9040, "venus_level": 5},
+                    {"chara_id": 9041, "venus_level": 3},
+                    {"chara_id": 9042, "venus_level": 3}
+                ]
+            }
+        });
+        assert!(crate::sweepy::is_high_roll_ace_guard(&mediocre, &cfg).is_none());
     }
 }
