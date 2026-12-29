@@ -737,7 +737,16 @@ fn parse_gm_pyramid_obs(state: &J) -> GmPyramidObs {
     }
     pyr.slot1 = bottom_slots.get(&1).copied();
     pyr.slot5 = bottom_slots.get(&5).copied();
-    if pyr.active_goddess.is_none() && (apex_color.is_some() || pyr.bottom_count >= 8) {
+    if pyr.active_goddess.is_some() {
+        // Match `gm_sim::Pyramid::pop_burst()`: once a Goddess burst is active on the current
+        // turn, the sim has already cleared the bottom pyramid to 0/8 (slots = None). Live API
+        // responses keep the 8 old fragments in `spirit_info_array` until the turn resolves, so
+        // leaving bottom_count = 8 sends an out-of-distribution (active != None, 8/8) state!
+        pyr.bottom_count = 0;
+        pyr.slot1 = None;
+        pyr.slot5 = None;
+        pyr.ready_burst = None;
+    } else if apex_color.is_some() || pyr.bottom_count >= 8 {
         if let Some(ac) = apex_color {
             pyr.ready_burst = Some(ac);
         } else if let (Some(s1), Some(s5)) = (pyr.slot1, pyr.slot5) {
@@ -983,21 +992,35 @@ pub fn extract_obs_and_mask(
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().map(|x| j_i64(Some(x))).filter(|&p| p > 0).collect())
                 .unwrap_or_default();
+            // Match `gm_sim`: `partners_count` / `unbonded_partners` ONLY count deck support
+            // cards (`1..=6`), NOT Director (`102`) or Reporter (`103`), so an empty facility
+            // with only Reporter doesn't look like a support-card training.
+            let support_partners: Vec<i64> = partners_vec
+                .iter()
+                .copied()
+                .filter(|&p| (1..=6).contains(&p))
+                .collect();
             let mut unbonded = 0usize;
             let mut bonded_non_anc = 0usize;
-            for &pid in &partners_vec {
-                if let Some(b) = eval_by_partner.get(&pid).copied() {
-                    if b < 80 {
-                        unbonded += 1;
-                    } else if (1..=6).contains(&pid) && anc_pos != Some(pid) {
-                        bonded_non_anc += 1;
-                    }
-                } else if (1..=6).contains(&pid) {
+            let mut non_anc_supports = 0usize;
+            for &pid in &support_partners {
+                let is_anc = anc_pos == Some(pid);
+                if !is_anc {
+                    non_anc_supports += 1;
+                }
+                let b = eval_by_partner.get(&pid).copied().unwrap_or(0);
+                if b < 80 {
                     unbonded += 1;
+                } else if !is_anc {
+                    bonded_non_anc += 1;
                 }
             }
-            let has_ancestors = anc_pos.map(|ap| partners_vec.contains(&ap)).unwrap_or(false);
-            let rainbow_count = if bonded_non_anc > 0 {
+            let has_ancestors = anc_pos.map(|ap| support_partners.contains(&ap)).unwrap_or(false);
+            let rainbow_count = if pyr.active_goddess == Some(2) {
+                // Active Yellow Wisdom (Byerley Turk) forces ALL non-Ancestors support cards
+                // into Rainbow regardless of bond < 80 (matching `gm_sim`!).
+                non_anc_supports.min(3)
+            } else if bonded_non_anc > 0 {
                 let primary_gain = gains[fac_idx];
                 let thresh = if fac_idx == 4 { 15 } else { 22 };
                 if primary_gain >= thresh {
@@ -1016,7 +1039,7 @@ pub fn extract_obs_and_mask(
                 sp,
                 energy,
                 fail_pct: j_i64(cmd.get("failure_rate")),
-                partners_count: partners_vec.len(),
+                partners_count: support_partners.len(),
                 unbonded_partners: unbonded,
                 has_ancestors,
                 rainbow_count,
@@ -1174,10 +1197,13 @@ pub fn extract_obs_and_mask(
         for f in 0..5 {
             mask[f] = facs[f].present && facs[f].enabled;
         }
-        // v6: Blue & Yellow Wisdom ONLY boost Training — never waste an active Blue/Yellow burst
-        // on Rest, Outing, Infirmary, or a voluntary Race (when at least one training is enabled)!
+        // Active Goddess Wisdom (Red Lv6 / Blue 2x crystal / Yellow forced rainbows) ONLY boosts
+        // Training on non-mandatory turns — never waste an active burst on Rest, Outing,
+        // Infirmary, or a non-emergency voluntary Race! (Mandatory Red Anchors like T48/T72/T78
+        // are already handled in the `if is_mandatory_race` branch above, and last-chance
+        // `must_race_now` fan-gate survival is re-enabled via `force_goal_race` below.)
         let any_train_enabled = (0..5).any(|f| mask[f]);
-        let training_only_burst = matches!(pyr.active_goddess, Some(1) | Some(2)) && any_train_enabled;
+        let training_only_burst = pyr.active_goddess.is_some() && any_train_enabled;
         if !training_only_burst {
             mask[5] = cmd_enabled(if is_summer { 304 } else { 701 });
             if !is_summer {
@@ -1369,8 +1395,13 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
         .unwrap_or(0.0);
 
     // Evaluate upcoming career fan / grade-placement goal urgency before building obs so
-    // obs[15] matches `gm_sim_v4` (`is_scheduled_race || needs_fan_race_now`)!
+    // obs[15] matches `gm_sim` (`is_scheduled_race || needs_fan_race_now`) — only flip obs[15]
+    // when racing is actually urgent/preferred on this turn, NOT on an early non-urgent G3!
     let goal_urg = gemini::evaluate_goal_race_urgency(state, turn);
+    let urgent_goal_race = goal_urg
+        .as_ref()
+        .map(|u| u.must_race_now || u.prefer_race_now)
+        .unwrap_or(false);
     let (obs, mut mask) = extract_obs_and_mask(
         state,
         turn,
@@ -1378,7 +1409,7 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
         bp.target_goddess_levels,
         bp.prefer_red_anchors,
         mode_parent,
-        sched_pid.is_some() || goal_urg.is_some(),
+        sched_pid.is_some() || urgent_goal_race,
         best_vol_grade,
     );
 
@@ -1995,5 +2026,40 @@ mod tests {
         st_c2["race_history"] = json!([{"turn": 67, "result_rank": 1}, {"turn": 68, "result_rank": 1}]);
         let (_obs_c2, mask_c2) = extract_obs_and_mask(&st_c2, 69, [1480, 1200, 1200, 900, 1180], [5, 4, 3], true, false, false, 1.0);
         assert!(!mask_c2[9], "3rd consecutive voluntary race must be masked out!");
+
+        // Active Yellow burst with stale 8/8 spirit_info_array + Reporter (103) on Wit + 2 unbonded cards on Speed:
+        // must clear bottom_count/slot1/slot5 to 0, NOT count Reporter 103 as a support partner,
+        // and encode both non-Ancestors cards on Speed as forced Yellow rainbows!
+        let mut st_yel = mk_satono_state(16, 1321, 10);
+        st_yel["venus_data_set"]["venus_spirit_active_effect_info_array"] = json!([{"chara_id": 9042}]);
+        st_yel["venus_data_set"]["spirit_info_array"] = json!([
+            {"spirit_num": 1, "spirit_id": 17}, {"spirit_num": 2, "spirit_id": 17},
+            {"spirit_num": 3, "spirit_id": 17}, {"spirit_num": 4, "spirit_id": 17},
+            {"spirit_num": 5, "spirit_id": 17}, {"spirit_num": 6, "spirit_id": 17},
+            {"spirit_num": 7, "spirit_id": 17}, {"spirit_num": 8, "spirit_id": 17},
+            {"spirit_num": 15, "spirit_id": 9042}
+        ]);
+        st_yel["home_info"]["command_info_array"] = json!([
+            {"command_id": 101, "is_enable": 1, "failure_rate": 1, "training_partner_array": [1, 4],
+             "params_inc_dec_info_array": [{"target_type": 1, "value": 32}, {"target_type": 3, "value": 11}, {"target_type": 30, "value": 16}, {"target_type": 10, "value": -19}]},
+            {"command_id": 106, "is_enable": 1, "failure_rate": 0, "training_partner_array": [103],
+             "params_inc_dec_info_array": [{"target_type": 1, "value": 2}, {"target_type": 5, "value": 10}, {"target_type": 30, "value": 6}, {"target_type": 10, "value": 5}]},
+            {"command_id": 401, "is_enable": 1}
+        ]);
+        let (obs_y, mask_y) = extract_obs_and_mask(&st_yel, 16, [1500, 1200, 1200, 900, 1200], [5, 3, 3], true, false, false, 0.33);
+        assert_eq!(obs_y[58], 0.0, "Active burst must clear stale 8/8 bottom_count to 0!");
+        assert_eq!(obs_y[61], 1.0, "Active Yellow one-hot must be set");
+        assert!(obs_y[65..71].iter().all(|&v| v == 0.0), "Active burst must clear stale slot1/slot5!");
+        assert!((obs_y[72 + 11] - 2.0 / 3.0).abs() < 1e-5, "Active Yellow must force 2 rainbows on Speed!");
+        assert_eq!(obs_y[72 + 4 * 16 + 8], 0.0, "Reporter 103 must NOT be counted as a support partner on Wit!");
+        assert!(!mask_y[9], "Active Yellow must mask voluntary races");
+
+        // Active Red burst on non-mandatory voluntary race turn must ALSO clear 8/8 and mask voluntary Race!
+        let mut st_red = st_yel.clone();
+        st_red["venus_data_set"]["venus_spirit_active_effect_info_array"] = json!([{"chara_id": 9040}]);
+        let (obs_r, mask_r) = extract_obs_and_mask(&st_red, 22, [1500, 1200, 1200, 900, 1200], [5, 3, 3], true, false, false, 0.33);
+        assert_eq!(obs_r[58], 0.0);
+        assert_eq!(obs_r[59], 1.0);
+        assert!(!mask_r[9], "Active Red Lv6 burst must mask non-emergency voluntary race!");
     }
 }
