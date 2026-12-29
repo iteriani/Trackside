@@ -3465,5 +3465,13 @@ mod tests {
             }
         });
         assert!(crate::sweepy::is_high_roll_ace_guard(&mediocre, &cfg).is_none());
+
+        // Ramonu Velocity-skill classification checks (icon_id 20011/20012/20013/20016 only!)
+        assert!(crate::skill_advisor::is_velocity_skill(200332)); // Corner Adept ○ (20011)
+        assert!(crate::skill_advisor::is_velocity_skill(200512)); // Homestretch Haste (20011)
+        assert!(crate::skill_advisor::is_velocity_skill(110671)); // Rain Cloud Bolt Satono unique (20013)
+        assert!(!crate::skill_advisor::is_velocity_skill(200012)); // Right-Handed ○ green (10011)
+        assert!(!crate::skill_advisor::is_velocity_skill(200352)); // Corner Recovery ○ recovery (20021)
+        assert!(!crate::skill_advisor::is_velocity_skill(200333)); // Corner Adept × purple debuff (20014)
     }
 }

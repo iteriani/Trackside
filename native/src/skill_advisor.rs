@@ -794,26 +794,49 @@ pub fn recommend_now() -> Option<RecommendResult> {
     Some(result)
 }
 
-/// Pick the cheapest unowned skills matching `only_distance` / `only_style` (e.g. `"long"`, `""`)
-/// from the live Skill Learning screen so Mejiro Ramonu Wit SSR's unique activates right after
-/// Classic April Inspiration (T31) without overspending SP.
+/// True if `skill_id` is a positive Velocity (Target Speed) skill that stacks Mejiro Ramonu
+/// Wit SSR's unique effect (`type=116, value_0=1`: +4% TrEff per Velocity skill, max 5 = +20%).
+/// Uses official `skill_data.json` `icon_id`: `20011` (white), `20012` (gold), `20013` (unique/inherit),
+/// `20016` (evolved) — excludes purple debuffs (`20014`), recovery (`2002x`), accel (`2004x`), greens (`100xx`).
+pub fn is_velocity_skill(skill_id: i32) -> bool {
+    let Some(v) = SKILL_META.get(&skill_id.to_string()) else {
+        return false;
+    };
+    let icon_id = v.get("icon_id").and_then(|x| x.as_i64()).unwrap_or(0);
+    matches!(icon_id, 20011 | 20012 | 20013 | 20016)
+}
+
+/// Pick the cheapest unowned **Velocity** skills matching `only_distance` / `only_style`
+/// (e.g. `"long"`, `""`) from the live Skill Learning screen so Mejiro Ramonu Wit SSR's unique
+/// reaches `target_total_velocity` (max 5 = +20% TrEff) right after Classic April Inspo (T31)
+/// without wasting SP on non-Velocity (green/recovery/accel) skills or overshooting 5.
 ///
-/// Deduplicates by chain `group_id` so each pick counts as a distinct skill activation, excludes
-/// purple/negative skills (`grade <= 0`), and caps total spent SP at `min(max_sp, live_rem)`.
+/// Accounts for Velocity skills already owned (including the trainee's own innate Unique if it is
+/// a Velocity skill, e.g. NY Satono Diamond's `110671`), deduplicates by chain `group_id`, and
+/// caps total spent SP at `min(max_sp, live_rem)`.
 pub fn pick_ramonu_skills(
     offered_costs: &[(i32, i32)],
-    target_new_skills: usize,
+    target_total_velocity: usize,
     max_sp: i32,
     only_distance: &str,
     only_style: &str,
 ) -> Vec<i32> {
-    if target_new_skills == 0 || max_sp <= 0 {
+    if target_total_velocity == 0 || max_sp <= 0 {
         return Vec::new();
     }
     let Some(info) = chara_slot().lock().ok().and_then(|s| s.clone()) else {
         return Vec::new();
     };
     let owned: HashSet<i32> = info.skill_array.iter().map(|s| s.skill_id).collect();
+    let owned_vel = info
+        .skill_array
+        .iter()
+        .filter(|s| is_velocity_skill(s.skill_id))
+        .count();
+    let need = target_total_velocity.saturating_sub(owned_vel);
+    if need == 0 {
+        return Vec::new();
+    }
     let live_rem = crate::skill_buyer::live_remaining().unwrap_or(info.skill_point);
     let budget = max_sp.min(live_rem.max(0));
     if budget <= 0 {
@@ -824,12 +847,11 @@ pub fn pick_ramonu_skills(
     let cost_map: HashMap<i32, i32> = offered_costs.iter().copied().collect();
     let (pool, _) = build_candidate_pool(&info, &offered_set);
 
-    // Keep cheapest usable tier per chain group so we buy distinct cheap skills (not ◎ upgrades).
+    // Keep cheapest usable single-tier Velocity skill per chain group (1 click = 1 Ramonu stack!).
     let mut by_group: HashMap<i32, (i32, i32, i32)> = HashMap::new(); // gid -> (skill_id, cost, grade)
     for it in pool {
-        // Only single-tier picks (first tier in chain) so 1 click = 1 cheap skill!
         let sid = it.chain.first().map(|c| c.skill_id).unwrap_or(it.skill_id);
-        if owned.contains(&sid) || it.grade <= 0 {
+        if owned.contains(&sid) || it.grade <= 0 || !is_velocity_skill(sid) {
             continue;
         }
         if !skill_matches_filter(&it.role, only_distance, only_style) {
@@ -855,7 +877,7 @@ pub fn pick_ramonu_skills(
     let mut picks = Vec::new();
     let mut spent = 0i32;
     for (sid, cost, _) in cands {
-        if picks.len() >= target_new_skills {
+        if picks.len() >= need {
             break;
         }
         if spent + cost <= budget {

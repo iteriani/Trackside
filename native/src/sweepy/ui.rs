@@ -195,7 +195,7 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
         if toggle_row(
             ui,
             "##sw_ramonu_auto",
-            "Auto-buy cheap skills after First Inspo (Ramonu unique)",
+            "Auto-buy cheap Velocity skills after First Inspo (Ramonu unique)",
             cfg.auto_buy_ramonu_skills,
             w,
         ) {
@@ -205,8 +205,8 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
         if cfg.auto_buy_ramonu_skills {
             let mut cnt = cfg.ramonu_skill_count as i32;
             ui.set_next_item_width((w - 165.0).max(110.0));
-            if ui.slider_config("Skills to buy##sw_ram_cnt", 1, 8).build(&mut cnt) {
-                let v = cnt.clamp(1, 8) as u32;
+            if ui.slider_config("Total Velocity (max 5)##sw_ram_cnt", 1, 5).build(&mut cnt) {
+                let v = cnt.clamp(1, 5) as u32;
                 update_config(|c| c.ramonu_skill_count = v, false, false);
             }
             let mut msp = cfg.ramonu_max_sp;
