@@ -136,6 +136,7 @@ pub struct SweepyCatalog {
     pub parent_events: HashMap<String, ParentEventMeta>,
     pub parent_overrides: HashMap<String, ParentEventMeta>,
     pub override_sids: HashSet<String>,
+    pub universal_trainee_events: HashMap<i64, ParentEventMeta>,
     pub career_goals: HashMap<i64, Vec<CareerGoalEntry>>,
 }
 
@@ -468,6 +469,85 @@ pub fn catalog() -> &'static SweepyCatalog {
             }
         }
 
+        let mut universal_trainee_events = HashMap::new();
+        // Universal 501xxxNNN trainee events shared identically across all trainees (missing from sweepy_parent_events.json).
+        universal_trainee_events.insert(
+            720,
+            ParentEventMeta {
+                sid: 720,
+                title: "Just an Acupuncturist, No Worries! ☆".into(),
+                kind: "trainee".into(),
+                owners: Vec::new(),
+                choices: vec![
+                    ParentChoiceMeta {
+                        summary: "RNG (~30%): All +20 | Fail (~70%): All -15, Mood -2, Night Owl".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "RNG (~50%): Corner Recovery ○ +1, Straightaway Recovery +1 | Fail (~50%): EN -20, Mood -2".into(),
+                        skill_ids: vec![200352, 200342],
+                    },
+                    ParentChoiceMeta {
+                        summary: "RNG (~70%): Max EN +12, EN +40, Heal debuffs | Fail (~30%): EN -20, Mood -2, Practice Poor".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "RNG (~85%): Charming ○, EN +20, Mood +1 | Fail (~15%): EN -10, Mood -1, Practice Poor".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "EN +10 (100% safe)".into(),
+                        skill_ids: Vec::new(),
+                    },
+                ],
+                down_skills: Vec::new(),
+            },
+        );
+        universal_trainee_events.insert(
+            715,
+            ParentEventMeta {
+                sid: 715,
+                title: "Extra Training".into(),
+                kind: "trainee".into(),
+                owners: Vec::new(),
+                choices: vec![
+                    ParentChoiceMeta {
+                        summary: "EN -5, Stat +5".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "EN +5".into(),
+                        skill_ids: Vec::new(),
+                    },
+                ],
+                down_skills: Vec::new(),
+            },
+        );
+        universal_trainee_events.insert(
+            102,
+            ParentEventMeta {
+                sid: 102,
+                title: "New Year's Shrine Visit".into(),
+                kind: "trainee".into(),
+                owners: Vec::new(),
+                choices: vec![
+                    ParentChoiceMeta {
+                        summary: "EN +30".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "All +5".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "SP +35".into(),
+                        skill_ids: Vec::new(),
+                    },
+                ],
+                down_skills: Vec::new(),
+            },
+        );
+
         SweepyCatalog {
             chara_names,
             races,
@@ -484,6 +564,7 @@ pub fn catalog() -> &'static SweepyCatalog {
             parent_events,
             parent_overrides,
             override_sids,
+            universal_trainee_events,
             career_goals,
         }
     })
@@ -622,7 +703,15 @@ impl SweepyCatalog {
                 return Some(ev);
             }
         }
-        self.parent_events.get(&sid_s)
+        if let Some(ev) = self.parent_events.get(&sid_s) {
+            return Some(ev);
+        }
+        if (501_000_000..502_000_000).contains(&story_id) {
+            if let Some(ev) = self.universal_trainee_events.get(&(story_id % 1000)) {
+                return Some(ev);
+            }
+        }
+        None
     }
 
     pub fn lookup_event_by_key(&self, key: &str) -> Option<&ParentEventMeta> {

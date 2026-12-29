@@ -274,6 +274,95 @@ fn score_event_choice(state: &J, turn: i64, scen_id: i64, cfg: &SweepyConfig) ->
         }
     }
 
+    // Special case: Sasami Anshinzawa ("Just an Acupuncturist, No Worries! ☆", event 7020 / 501xxx720)
+    // True probability-weighted EV across all 5 options so we NEVER blindly take the ~30% Choice #1 gamble!
+    let is_acupuncturist = choice_count >= 5
+        && (eid == 7020
+            || ((501_000_000..502_000_000).contains(&sid) && sid % 1000 == 720));
+    if is_acupuncturist {
+        let cur = current_stats_arr(state);
+        let caps = max_stats_arr(state);
+        let targets = cfg.strategy_coach.blueprint.target_stats;
+        let bond_phase = ((50 - turn).max(0) as f64) / 49.0;
+        let has_bad = !extract_bad_conditions(state).is_empty();
+        let has_charming = chara
+            .and_then(|c| c.get("chara_effect_id_array"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|x| j_i64(Some(x)) == 8))
+            .unwrap_or(false);
+        let unbonded_sups = chara
+            .and_then(|c| c.get("evaluation_info_array"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter(|r| {
+                        let tid = j_i64(r.get("target_id")).max(j_i64(r.get("training_partner_id")));
+                        let ev = j_i64(r.get("evaluation"));
+                        (1..=5).contains(&tid) && ev < 80
+                    })
+                    .count()
+            })
+            .unwrap_or(if turn <= 24 { 4 } else { 0 });
+
+        let all_stat_val = |delta: i64| -> f64 {
+            let mut sum = 0.0;
+            for i in 0..5 {
+                let w = stat_weight(i, cur[i], targets[i], caps[i], turn);
+                sum += (delta as f64) * w;
+            }
+            sum
+        };
+        let mood_gain = |delta: i64| -> f64 {
+            if delta > 0 {
+                ((5 - mood).max(0).min(delta) as f64) * 38.0
+            } else {
+                (delta as f64) * 45.0
+            }
+        };
+
+        // #1 Strength Chakra (~30%): +20 all stats | Fail (~70%): -15 all stats, -2 mood, Night Owl
+        let ev1 = 0.30 * all_stat_val(20)
+            + 0.70 * (all_stat_val(-15) + mood_gain(-2) - 55.0);
+        // #2 Winning Chakra (~50%): Corner Recovery + Straightaway Recovery | Fail (~50%): -20 EN, -2 mood
+        let mut rec_val = 24.0;
+        for sk in [200352i64, 200342i64] {
+            if cfg.parent_config.target_skills.contains(&sk) {
+                rec_val += 68.0;
+            }
+        }
+        let ev2 = 0.50 * rec_val
+            + 0.50 * (energy_delta_ev(vital, max_vital, -20, turn, false) + mood_gain(-2));
+        // #3 Health Chakra (~70%): Max EN +12, EN +40, Heal debuffs | Fail (~30%): -20 EN, -2 mood, Practice Poor
+        let max_en_val = ((78 - turn).max(0) as f64) * 0.35;
+        let heal_val = if has_bad { 65.0 } else { 0.0 };
+        let ev3 = 0.70 * (max_en_val + energy_delta_ev(vital, max_vital + 12, 40, turn, false) + heal_val)
+            + 0.30 * (energy_delta_ev(vital, max_vital, -20, turn, false) + mood_gain(-2) - 65.0);
+        // #4 Charm Chakra (~85%): Charming ○, EN +20, Mood +1 | Fail (~15%): -10 EN, -1 mood, Practice Poor
+        let charm_val = if !has_charming && unbonded_sups >= 2 && turn <= 30 {
+            (unbonded_sups as f64) * 14.0 * bond_phase
+        } else {
+            0.0
+        };
+        let ev4 = 0.85 * (charm_val + energy_delta_ev(vital, max_vital, 20, turn, false) + mood_gain(1))
+            + 0.15 * (energy_delta_ev(vital, max_vital, -10, turn, false) + mood_gain(-1) - 65.0);
+        // #5 Decline (100% safe): EN +10 (small certainty preference on ties)
+        let ev5 = energy_delta_ev(vital, max_vital, 10, turn, false) + 3.0;
+
+        let scores = [(1i64, ev1), (2, ev2), (3, ev3), (4, ev4), (5, ev5)];
+        let best_slot = scores
+            .into_iter()
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(s, _)| s)
+            .unwrap_or(5);
+        return Some(json!({
+            "op": "rpc_step",
+            "params": {
+                "endpoint": "/single_mode/check_event",
+                "payload": { "event_id": eid, "choice_number": best_slot }
+            }
+        }));
+    }
+
     // Score using embedded catalog choice descriptions (`s`) and skill IDs (`sk`)
     let mut best_slot = 1i64;
     let mut best_score = f64::NEG_INFINITY;
@@ -294,60 +383,81 @@ fn score_event_choice(state: &J, turn: i64, scen_id: i64, cfg: &SweepyConfig) ->
                     sc += 12.0;
                 }
             }
-            if ch.summary.to_ascii_lowercase().contains("ends chain") {
+            let sum_low = ch.summary.to_ascii_lowercase();
+            if sum_low.contains("ends chain") {
                 // Usually keep chains alive unless energy is desperate
                 sc -= 18.0;
             }
-            // Parse compact summary tokens like "EN +15, SPD +10, Bond +5, Mood +1, SP +20"
-            for tok in ch.summary.split(',') {
-                let t = tok.trim();
-                let tl = t.to_ascii_lowercase();
+            let is_rng_choice = sum_low.contains("rng:") || sum_low.contains("rng (");
+            // Parse compact summary tokens like "EN +15, SPD +10 · Bond +5, Mood +1, SP +20 · Debuff risk"
+            let mut token_ev = 0.0f64;
+            let mut debuff_pen = 0.0f64;
+            // If summary has an explicit "| fail" split, only score the primary branch here and penalize risk
+            let primary_part = ch.summary.split('|').next().unwrap_or(&ch.summary);
+            for raw_tok in primary_part.split([',', '·']) {
+                let mut t = raw_tok.trim();
+                let mut tl = t.to_ascii_lowercase();
+                if let Some(rest) = tl.strip_prefix("rng:") {
+                    let offset = t.len().saturating_sub(rest.len());
+                    t = t[offset..].trim();
+                    tl = t.to_ascii_lowercase();
+                } else if tl.starts_with("rng (") {
+                    if let Some(pos) = t.find("):") {
+                        t = t[pos + 2..].trim();
+                        tl = t.to_ascii_lowercase();
+                    }
+                }
                 let num = extract_signed_number(t);
-                if tl.starts_with("en ") || tl.starts_with("energy ") {
+                if tl.contains("debuff risk") {
+                    debuff_pen -= 35.0;
+                } else if tl.contains("full en") {
+                    let gain = (max_vital - vital).max(0);
+                    token_ev += energy_delta_ev(vital, max_vital, gain, turn, false);
+                } else if tl.starts_with("en ") || tl.starts_with("energy ") {
                     if let Some(n) = num {
-                        sc += energy_delta_ev(vital, max_vital, n, turn, false);
+                        token_ev += energy_delta_ev(vital, max_vital, n, turn, false);
                     }
                 } else if tl.starts_with("mood ") {
                     if let Some(n) = num {
                         if n > 0 {
                             let need = (5 - mood).max(0).min(n);
-                            sc += (need as f64) * 38.0;
+                            token_ev += (need as f64) * 38.0;
                         } else {
-                            sc += (n as f64) * 45.0;
+                            token_ev += (n as f64) * 45.0;
                         }
                     }
                 } else if tl.starts_with("bond ") {
                     if let Some(n) = num {
-                        sc += (n as f64) * (1.2 + 2.4 * bond_phase);
+                        token_ev += (n as f64) * (1.2 + 2.4 * bond_phase);
                     }
                 } else if tl.starts_with("sp ") || tl.starts_with("skill pt") {
                     if let Some(n) = num {
-                        sc += (n as f64) * 0.95;
+                        token_ev += (n as f64) * 0.95;
                     }
                 } else if tl.starts_with("spd ") || tl.starts_with("speed ") {
                     if let Some(n) = num {
-                        sc += (n as f64) * stat_weight(0, cur[0], targets[0], caps[0], turn);
+                        token_ev += (n as f64) * stat_weight(0, cur[0], targets[0], caps[0], turn);
                     }
                 } else if tl.starts_with("sta ") || tl.starts_with("stamina ") {
                     if let Some(n) = num {
-                        sc += (n as f64) * stat_weight(1, cur[1], targets[1], caps[1], turn);
+                        token_ev += (n as f64) * stat_weight(1, cur[1], targets[1], caps[1], turn);
                     }
                 } else if tl.starts_with("pow ") || tl.starts_with("power ") {
                     if let Some(n) = num {
-                        sc += (n as f64) * stat_weight(2, cur[2], targets[2], caps[2], turn);
+                        token_ev += (n as f64) * stat_weight(2, cur[2], targets[2], caps[2], turn);
                     }
                 } else if tl.starts_with("gut ") || tl.starts_with("guts ") {
                     if let Some(n) = num {
-                        sc += (n as f64) * stat_weight(3, cur[3], targets[3], caps[3], turn);
+                        token_ev += (n as f64) * stat_weight(3, cur[3], targets[3], caps[3], turn);
                     }
                 } else if tl.starts_with("wit ") || tl.starts_with("wiz ") {
                     if let Some(n) = num {
-                        sc += (n as f64) * stat_weight(4, cur[4], targets[4], caps[4], turn);
+                        token_ev += (n as f64) * stat_weight(4, cur[4], targets[4], caps[4], turn);
                     }
-                } else if tl.contains("all stats") {
+                } else if tl.contains("all stats") || tl.starts_with("all +") || tl.starts_with("all -") {
                     if let Some(n) = num {
                         for i in 0..5 {
-                            sc += (n as f64) * stat_weight(i, cur[i], targets[i], caps[i], turn);
+                            token_ev += (n as f64) * stat_weight(i, cur[i], targets[i], caps[i], turn);
                         }
                     }
                 } else if tl.contains("practice poor")
@@ -356,11 +466,15 @@ fn score_event_choice(state: &J, turn: i64, scen_id: i64, cfg: &SweepyConfig) ->
                     || tl.contains("slacker")
                     || tl.contains("migraine")
                 {
-                    sc -= 55.0;
+                    debuff_pen -= 55.0;
                 } else if tl.contains("charming") || tl.contains("fast learner") || tl.contains("practice perfect") {
-                    sc += 45.0;
+                    token_ev += 45.0;
                 }
             }
+            if is_rng_choice && token_ev > 0.0 {
+                token_ev *= 0.70;
+            }
+            sc += token_ev + debuff_pen;
             if sc > best_score {
                 best_score = sc;
                 best_slot = (idx + 1) as i64;
@@ -1396,5 +1510,114 @@ mod tests {
         st_long["chara_info"]["proper_ground_turf"] = json!(7);
         st_long["chara_info"]["proper_distance_long"] = json!(5); // C aptitude!
         assert!(crate::sweepy::scheduled_race_for_turn(&st_long, 56, &cfg).is_err());
+    }
+
+    #[test]
+    fn acupuncturist_never_gambles_choice1_and_adapts_charm_vs_safe() {
+        let cfg = SweepyConfig::default();
+        // Verify universal catalog lookup resolves 501067720 (Satono Diamond Acupuncturist) with all 5 summaries
+        let meta = catalog()
+            .lookup_event_for_story(501067720, &[])
+            .expect("universal Acupuncturist event must resolve");
+        assert_eq!(meta.choices.len(), 5);
+        assert!(meta.choices[0].summary.contains("30%"));
+        assert!(meta.choices[4].summary.contains("100% safe"));
+
+        let mk_acu = |turn: i64, vital: i64, mood: i64, evals: J, effects: J| {
+            json!({
+                "chara_info": {
+                    "turn": turn,
+                    "scenario_id": 5,
+                    "vital": vital,
+                    "max_vital": 100,
+                    "motivation": mood,
+                    "speed": 400, "stamina": 350, "power": 350, "guts": 250, "wiz": 300,
+                    "max_speed": 1500, "max_stamina": 1200, "max_power": 1200, "max_guts": 1200, "max_wiz": 1200,
+                    "support_card_array": [],
+                    "evaluation_info_array": evals,
+                    "chara_effect_id_array": effects
+                },
+                "unchecked_event_array": [{
+                    "event_id": 7020,
+                    "story_id": 501067720,
+                    "event_contents_info": {
+                        "choice_array": [
+                            {"select_index": 1}, {"select_index": 2}, {"select_index": 3},
+                            {"select_index": 4}, {"select_index": 5}
+                        ]
+                    }
+                }]
+            })
+        };
+
+        // 1) Early game (T18, 4 unbonded supports, no Charming) -> Choice #4 (Charm Chakra ~85%)
+        let st_early = mk_acu(
+            18,
+            60,
+            4,
+            json!([
+                {"target_id": 1, "evaluation": 35},
+                {"target_id": 2, "evaluation": 40},
+                {"target_id": 3, "evaluation": 45},
+                {"target_id": 4, "evaluation": 50},
+                {"target_id": 5, "evaluation": 85}
+            ]),
+            json!([]),
+        );
+        let d_early = decide(&st_early, 5, 18, &cfg);
+        assert_eq!(d_early.decision["params"]["payload"]["choice_number"], json!(4));
+
+        // 2) Already bonded (or late game T40, mood 5, healthy EN) -> Choice #5 (100% safe +10 EN), NEVER #1!
+        let st_late = mk_acu(
+            40,
+            65,
+            5,
+            json!([
+                {"target_id": 1, "evaluation": 95},
+                {"target_id": 2, "evaluation": 90},
+                {"target_id": 3, "evaluation": 85},
+                {"target_id": 4, "evaluation": 85},
+                {"target_id": 5, "evaluation": 90}
+            ]),
+            json!([]),
+        );
+        let d_late = decide(&st_late, 5, 40, &cfg);
+        assert_eq!(d_late.decision["params"]["payload"]["choice_number"], json!(5));
+
+        // 3) Early game but already has Charming ○ (effect 8) & mood 5 -> Choice #5 (100% safe +10 EN)
+        let st_has_charm = mk_acu(
+            18,
+            65,
+            5,
+            json!([
+                {"target_id": 1, "evaluation": 35},
+                {"target_id": 2, "evaluation": 40},
+                {"target_id": 3, "evaluation": 45},
+                {"target_id": 4, "evaluation": 50}
+            ]),
+            json!([8]),
+        );
+        let d_has_charm = decide(&st_has_charm, 5, 18, &cfg);
+        assert_eq!(d_has_charm.decision["params"]["payload"]["choice_number"], json!(5));
+
+        // 4) Cafeteria RNG debuff risk event (501067516: Choice 1 safe EN+10,SP+5 vs Choice 2 RNG EN+30,SP+10 · Debuff risk)
+        // At 75/100 EN, safe Choice #1 MUST beat the Slow Metabolism gamble!
+        let st_cafe = json!({
+            "chara_info": {
+                "turn": 30, "scenario_id": 5, "vital": 75, "max_vital": 100, "motivation": 5,
+                "speed": 600, "stamina": 500, "power": 500, "guts": 400, "wiz": 450,
+                "max_speed": 1500, "max_stamina": 1200, "max_power": 1200, "max_guts": 1200, "max_wiz": 1200,
+                "support_card_array": [], "evaluation_info_array": [], "chara_effect_id_array": []
+            },
+            "unchecked_event_array": [{
+                "event_id": 7000,
+                "story_id": 501067516,
+                "event_contents_info": {
+                    "choice_array": [{"select_index": 1}, {"select_index": 2}]
+                }
+            }]
+        });
+        let d_cafe = decide(&st_cafe, 5, 30, &cfg);
+        assert_eq!(d_cafe.decision["params"]["payload"]["choice_number"], json!(1));
     }
 }
