@@ -23,7 +23,9 @@ use crate::sweepy::{config_path, j_i64, AdviceAction, SweepyConfig};
 
 const MAX_RECENT_RUNS: usize = 5;
 const MAX_LESSONS: usize = 8;
+const MAX_BUG_FLAGS: usize = 6;
 const MAX_HIGHLIGHTS: usize = 8;
+const MAX_OVERRIDE_NOTES: usize = 10;
 const MIN_REFLECT_TURN: i64 = 37; // Reflect on completed runs OR abandoned runs that reached Summer 1+
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -49,6 +51,7 @@ pub struct RunSummary {
     pub bad_cond_turns: u32,
     pub stat_drops: u32,
     pub coach_overrides: u32,
+    pub override_notes: Vec<String>,
     pub highlights: Vec<String>,
 }
 
@@ -59,6 +62,7 @@ pub struct TraineeMemory {
     pub trainee_name: String,
     pub recent_runs: Vec<RunSummary>,
     pub learned_lessons: Vec<String>,
+    pub nn_bug_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -94,6 +98,7 @@ struct ActiveLedger {
     bad_cond_turns: u32,
     stat_drops: u32,
     coach_overrides: u32,
+    override_notes: Vec<String>,
     highlights: Vec<String>,
 }
 
@@ -247,8 +252,13 @@ pub fn note_state(state: &J, scen_id: i64, bp: &CareerBlueprint) {
     ld.target_goddess_levels = bp.target_goddess_levels;
 }
 
-/// Record chosen action counts (Rest / Pal Outing / Voluntary Race / Coach overrides).
-pub fn note_decision(action: &AdviceAction, was_coach_override: bool) {
+/// Record chosen action counts (Rest / Pal Outing / Voluntary Race / Coach overrides & reasons).
+pub fn note_decision(
+    turn: i64,
+    action: &AdviceAction,
+    was_coach_override: bool,
+    coach_note: Option<&str>,
+) {
     let Ok(mut ld) = ledger_lock().lock() else {
         return;
     };
@@ -257,6 +267,15 @@ pub fn note_decision(action: &AdviceAction, was_coach_override: bool) {
     }
     if was_coach_override {
         ld.coach_overrides = ld.coach_overrides.saturating_add(1);
+        if let Some(note) = coach_note {
+            let trimmed: String = note.trim().chars().take(120).collect();
+            if !trimmed.is_empty() && ld.override_notes.len() < MAX_OVERRIDE_NOTES {
+                let entry = format!("T{turn}: {trimmed}");
+                if !ld.override_notes.contains(&entry) {
+                    ld.override_notes.push(entry);
+                }
+            }
+        }
     }
     match action {
         AdviceAction::Rest { .. } => ld.rests = ld.rests.saturating_add(1),
@@ -298,7 +317,7 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
 
     let recorded_sp = snap.peak_sp.max(snap.sp);
 
-    let (run_summary, existing_lessons, card_key) = {
+    let (run_summary, existing_lessons, existing_bug_flags, card_key) = {
         let Ok(mut st) = store_lock().lock() else {
             return;
         };
@@ -325,6 +344,7 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
             bad_cond_turns: snap.bad_cond_turns,
             stat_drops: snap.stat_drops,
             coach_overrides: snap.coach_overrides,
+            override_notes: snap.override_notes.clone(),
             highlights: snap.highlights.clone(),
         };
         let key = snap.card_id.to_string();
@@ -333,6 +353,7 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
             trainee_name: snap.trainee_name.clone(),
             recent_runs: Vec::new(),
             learned_lessons: Vec::new(),
+            nn_bug_flags: Vec::new(),
         });
         entry.trainee_name = snap.trainee_name.clone();
         entry.recent_runs.push(summary.clone());
@@ -340,17 +361,21 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
             let drop_n = entry.recent_runs.len() - MAX_RECENT_RUNS;
             entry.recent_runs.drain(0..drop_n);
         }
-        // Seed deterministic fallback lessons if AGY reflection isn't enabled or fails
+        // Seed deterministic fallback lessons & bug flags if AGY reflection isn't enabled or fails
         if entry.learned_lessons.is_empty() {
             entry.learned_lessons = deterministic_lessons(&summary);
         }
+        if entry.nn_bug_flags.is_empty() {
+            entry.nn_bug_flags = deterministic_nn_bug_flags(&entry.recent_runs);
+        }
         let lessons = entry.learned_lessons.clone();
+        let bug_flags = entry.nn_bug_flags.clone();
         save_store(&st);
-        (summary, lessons, key)
+        (summary, lessons, bug_flags, key)
     };
 
     mlog(&format!(
-        "Recorded Run #{} ({} T{} {}) — Stats {:?} SP:{} GM:R{}/B{}/Y{}",
+        "Recorded Run #{} ({} T{} {}) — Stats {:?} SP:{} GM:R{}/B{}/Y{} Overrides:{}",
         run_summary.run_id,
         run_summary.trainee,
         run_summary.end_turn,
@@ -360,6 +385,7 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
         run_summary.goddess_levels[0],
         run_summary.goddess_levels[1],
         run_summary.goddess_levels[2],
+        run_summary.coach_overrides,
     ));
 
     // Spawn async 1-shot AGY post-run reflection (never blocks gameplay!)
@@ -371,35 +397,69 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
         std::thread::Builder::new()
             .name(format!("sweepy-reflect-{}", run_summary.run_id))
             .spawn(move || {
+                let recent_compact: Vec<J> = recent_snapshot
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .map(|r| {
+                        json!({
+                            "run_id": r.run_id,
+                            "end_turn": r.end_turn,
+                            "completed": r.completed,
+                            "final_stats": r.final_stats,
+                            "target_stats": r.target_stats,
+                            "sp": r.sp,
+                            "goddess_levels": r.goddess_levels,
+                            "rests": r.rests,
+                            "stat_drops": r.stat_drops,
+                            "coach_overrides": r.coach_overrides,
+                            "override_notes": r.override_notes,
+                        })
+                    })
+                    .collect();
                 let prompt_json = json!({
                     "blueprint_goal": coach.blueprint.goal_prompt,
                     "latest_run": run_summary,
-                    "recent_runs_count": recent_snapshot.len(),
+                    "recent_runs": recent_compact,
                     "previous_learned_lessons": existing_lessons,
+                    "previous_nn_bug_flags": existing_bug_flags,
                 });
                 match gemini::reflect_on_run_via_agy(&coach.model, &prompt_json) {
-                    Ok(new_lessons) if !new_lessons.is_empty() => {
-                        let cleaned: Vec<String> = new_lessons
+                    Ok(refl) => {
+                        let cleaned_lessons: Vec<String> = refl
+                            .lessons
                             .into_iter()
                             .map(|s| s.trim().chars().take(140).collect::<String>())
                             .filter(|s| !s.is_empty())
                             .take(MAX_LESSONS)
                             .collect();
-                        if !cleaned.is_empty() {
+                        let cleaned_bugs: Vec<String> = refl
+                            .nn_bug_flags
+                            .into_iter()
+                            .map(|s| s.trim().chars().take(150).collect::<String>())
+                            .filter(|s| !s.is_empty())
+                            .take(MAX_BUG_FLAGS)
+                            .collect();
+                        if !cleaned_lessons.is_empty() || refl.has_bug_flags_key {
                             if let Ok(mut st) = store_lock().lock() {
                                 if let Some(tm) = st.trainees.get_mut(&card_key) {
-                                    tm.learned_lessons = cleaned.clone();
+                                    if !cleaned_lessons.is_empty() {
+                                        tm.learned_lessons = cleaned_lessons.clone();
+                                    }
+                                    if refl.has_bug_flags_key {
+                                        tm.nn_bug_flags = cleaned_bugs.clone();
+                                    }
                                     save_store(&st);
                                 }
                             }
                             mlog(&format!(
-                                "AGY reflection updated {} lesson(s) for {}!",
-                                cleaned.len(),
+                                "AGY reflection updated {} lesson(s) & {} NN bug flag(s) for {}!",
+                                cleaned_lessons.len(),
+                                cleaned_bugs.len(),
                                 run_summary.trainee
                             ));
                         }
                     }
-                    Ok(_) => mlog("AGY reflection returned no lessons (kept existing)"),
                     Err(e) => mlog(&format!("AGY reflection skipped: {e}")),
                 }
             })
@@ -456,6 +516,75 @@ fn deterministic_lessons(r: &RunSummary) -> Vec<String> {
     }
     out.truncate(MAX_LESSONS);
     out
+}
+
+/// Deterministic fallback NN/simulator bug detector across recent runs (used when AGY reflection
+/// hasn't run yet or is disabled; AGY reflection refines/replaces these with richer diagnostics).
+fn deterministic_nn_bug_flags(runs: &[RunSummary]) -> Vec<String> {
+    let mut flags = Vec::new();
+    let Some(last) = runs.last() else {
+        return flags;
+    };
+    let names = ["SPD", "STA", "POW", "GUT", "WIT"];
+    let completed: Vec<&RunSummary> = runs.iter().filter(|r| r.completed).collect();
+    if !completed.is_empty() {
+        for i in 0..5 {
+            if last.target_stats[i] < 1000 {
+                continue;
+            }
+            let severe_cnt = completed
+                .iter()
+                .filter(|r| r.target_stats[i] - r.final_stats[i] >= 300)
+                .count();
+            if severe_cnt >= 2 || (completed.len() == 1 && last.target_stats[i] - last.final_stats[i] >= 350) {
+                flags.push(format!(
+                    "[reward] {} repeatedly starved ({}/{} in {}/{} runs) — check {} reward weight/floor",
+                    names[i],
+                    last.final_stats[i],
+                    last.target_stats[i],
+                    severe_cnt,
+                    completed.len(),
+                    names[i]
+                ));
+            }
+        }
+    }
+    if last.coach_overrides >= 5 {
+        flags.push(format!(
+            "[policy] High AGY override count ({} in Run #{}) — audit override_notes for NN blind spots",
+            last.coach_overrides, last.run_id
+        ));
+    }
+    if last.completed && last.rests >= 8 {
+        flags.push(format!(
+            "[reward] Excessive Rest clicks ({} rests in Run #{}) — NN may be under-valuing Wit rainbows",
+            last.rests, last.run_id
+        ));
+    }
+    if last.stat_drops >= 3 {
+        flags.push(format!(
+            "[policy] {} training fails in Run #{} — NN may be under-penalizing >12% fail risk",
+            last.stat_drops, last.run_id
+        ));
+    }
+    flags.truncate(MAX_BUG_FLAGS);
+    flags
+}
+
+pub fn clear_nn_bug_flags(card_id: i64) {
+    if let Ok(mut st) = store_lock().lock() {
+        if card_id > 0 {
+            if let Some(tm) = st.trainees.get_mut(&card_id.to_string()) {
+                tm.nn_bug_flags.clear();
+            }
+        } else {
+            for tm in st.trainees.values_mut() {
+                tm.nn_bug_flags.clear();
+            }
+        }
+        save_store(&st);
+    }
+    mlog(&format!("Cleared NN bug flags (card_id={card_id})"));
 }
 
 /// Compact JSON memory block injected into AGY's turn context (tiny ~150 tokens, zero bloat!).
@@ -549,5 +678,36 @@ mod tests {
         assert!(lessons.iter().any(|l| l.contains("Yellow")));
         assert!(lessons.iter().any(|l| l.contains("48")));
         assert!(lessons.iter().any(|l| l.contains("training failures")));
+
+        let r2 = RunSummary {
+            run_id: 2,
+            trainee: "Satono Diamond".into(),
+            end_turn: 78,
+            completed: true,
+            final_stats: [1474, 1207, 1127, 963, 823],
+            target_stats: [1500, 1200, 1200, 900, 1200],
+            rests: 8,
+            coach_overrides: 7,
+            stat_drops: 3,
+            ..Default::default()
+        };
+        let bugs = deterministic_nn_bug_flags(&[r, r2]);
+        assert!(bugs.iter().any(|b| b.contains("[reward]") && b.contains("WIT")));
+        assert!(bugs.iter().any(|b| b.contains("[policy]") && b.contains("override")));
+        assert!(bugs.iter().any(|b| b.contains("Excessive Rest")));
+        assert!(bugs.iter().any(|b| b.contains("training fails")));
+
+        let clean = RunSummary {
+            run_id: 3,
+            end_turn: 78,
+            completed: true,
+            final_stats: [1420, 1205, 1160, 905, 1140],
+            target_stats: [1500, 1200, 1200, 900, 1200],
+            rests: 3,
+            coach_overrides: 1,
+            stat_drops: 0,
+            ..Default::default()
+        };
+        assert!(deterministic_nn_bug_flags(&[clean]).is_empty());
     }
 }

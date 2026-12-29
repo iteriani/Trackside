@@ -2246,7 +2246,7 @@ fn run_decide_worker(
         .as_deref()
         .map(|n| n.contains("OVERRIDE") || n.contains("HARD HOLD"))
         .unwrap_or(false);
-    memory::note_decision(&adv.action, was_override);
+    memory::note_decision(turn, &adv.action, was_override, coach_res.note.as_deref());
     if matches!(
         &adv.action,
         AdviceAction::ManualPause { reason } if reason.contains("Career finish") || reason.contains("Career complete")

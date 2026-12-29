@@ -623,21 +623,38 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
 
             // Cross-Run Learning Memory viewer (persistent across runs via trackside-sweepy-memory.json)
             if let Some(tmem) = crate::sweepy::memory::get_trainee_memory(snap.telemetry.card_id) {
-                let hdr = format!(
-                    "Cross-Run Memory ({} run(s) · {} lesson(s))##sw_xmem",
-                    tmem.recent_runs.len(),
-                    tmem.learned_lessons.len()
-                );
+                let bug_cnt = tmem.nn_bug_flags.len();
+                let hdr = if bug_cnt > 0 {
+                    format!(
+                        "Cross-Run Memory ({} run(s) · {} lesson(s) · {} NN bug(s))##sw_xmem",
+                        tmem.recent_runs.len(),
+                        tmem.learned_lessons.len(),
+                        bug_cnt
+                    )
+                } else {
+                    format!(
+                        "Cross-Run Memory ({} run(s) · {} lesson(s))##sw_xmem",
+                        tmem.recent_runs.len(),
+                        tmem.learned_lessons.len()
+                    )
+                };
                 if ui.collapsing_header(&hdr, hudhook::imgui::TreeNodeFlags::empty()) {
                     for l in &tmem.learned_lessons {
                         text_wrapped_colored(ui, TEXT, &format!("• {l}"));
+                    }
+                    if !tmem.nn_bug_flags.is_empty() {
+                        ui.dummy([0.0, 3.0]);
+                        text_wrapped_colored(ui, WARN, &format!("Suspected NN / Sim Bugs ({bug_cnt}):"));
+                        for b in &tmem.nn_bug_flags {
+                            text_wrapped_colored(ui, WARN, &format!("! {b}"));
+                        }
                     }
                     if let Some(last) = tmem.recent_runs.last() {
                         text_wrapped_colored(
                             ui,
                             DIM,
                             &format!(
-                                "Last Run #{}: T{} {}/{}/{}/{}/{} · SP {} · R{}/B{}/Y{}",
+                                "Last Run #{}: T{} {}/{}/{}/{}/{} · SP {} · R{}/B{}/Y{} · {} override(s)",
                                 last.run_id,
                                 last.end_turn,
                                 last.final_stats[0],
@@ -649,8 +666,15 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                                 last.goddess_levels[0],
                                 last.goddess_levels[1],
                                 last.goddess_levels[2],
+                                last.coach_overrides,
                             ),
                         );
+                    }
+                    if !tmem.nn_bug_flags.is_empty() {
+                        if btn(ui, "##sw_clear_bugs", "Clear Bug Flags") {
+                            crate::sweepy::memory::clear_nn_bug_flags(snap.telemetry.card_id);
+                        }
+                        ui.same_line();
                     }
                     if btn(ui, "##sw_clear_mem", "Clear Trainee Memory") {
                         crate::sweepy::memory::clear_trainee_memory(snap.telemetry.card_id);

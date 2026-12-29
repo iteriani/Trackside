@@ -3208,17 +3208,24 @@ TURN STATE:\n{turn_str}"
     }
 }
 
+pub(crate) struct ReflectionOutput {
+    pub lessons: Vec<String>,
+    pub nn_bug_flags: Vec<String>,
+    pub has_bug_flags_key: bool,
+}
+
 /// One-shot async post-run reflection via a temporary hidden `AgySession`.
-/// Never touches the live gameplay session; returns 1..=8 distilled cross-run lessons.
-pub(crate) fn reflect_on_run_via_agy(model: &str, payload: &J) -> Result<Vec<String>, String> {
+/// Never touches the live gameplay session; returns distilled cross-run tactical `lessons`
+/// PLUS suspected systematic `nn_bug_flags` (reward/policy/sim/mask issues for retraining!).
+pub(crate) fn reflect_on_run_via_agy(model: &str, payload: &J) -> Result<ReflectionOutput, String> {
     let bin = find_agy_binary().ok_or_else(|| "agy CLI not found".to_string())?;
     let prompt = format!(
-        "You are an expert Umamusume: Pretty Derby Grand Masters coach performing a post-run review.\n\
+        "You are an expert Umamusume: Pretty Derby Grand Masters coach & RL engineer performing a post-run review.\n\
 CRITICAL CONSTRAINTS:\n\
 - Do NOT call any tools, do NOT read or edit files, do NOT run commands.\n\
-- Review `latest_run` vs `blueprint_goal` and merge/refine `previous_learned_lessons` into 3 to 6 crisp, actionable, non-redundant rules (<= 115 chars each) for the NEXT run of this trainee.\n\
-- Focus on concrete adjustments: which stat lagged, which Goddess color overshot/undershot, missed Red anchors, excessive training fails, or pacing.\n\
-- Reply ONLY with raw JSON: {{\"lessons\": [\"rule 1\", \"rule 2\", ...]}}\n\n\
+- 1) `lessons`: Review `latest_run` vs `blueprint_goal` and merge/refine `previous_learned_lessons` into 3 to 6 crisp, actionable tactical rules (<= 115 chars each) for the NEXT run of this trainee.\n\
+- 2) `nn_bug_flags`: Inspect `latest_run`, `recent_runs`, and `override_notes` for evidence of SYSTEMATIC bugs in the Trained NN / simulator / legal masks (e.g. a target stat repeatedly finishing 300+ short across runs, excessive Rest spam >=8, repeated AGY overrides for the same mistake like Pal Outing at >70% EN or 0-card empty clicks, high fail rates >=3, or missed Red anchors). Merge/refine `previous_nn_bug_flags` into 0 to 5 concise engineering flags (<= 140 chars each) prefixed with [reward], [policy], [sim], or [mask]. Drop flags that recent runs clearly fixed; return [] if the NN played cleanly with no systematic bug!\n\
+- Reply ONLY with raw JSON: {{\"lessons\": [\"rule 1\", ...], \"nn_bug_flags\": [\"[reward] ...\", ...]}}\n\n\
 RUN REPORT:\n{}",
         payload
     );
@@ -3241,7 +3248,22 @@ RUN REPORT:\n{}",
         .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
         .filter(|s| !s.is_empty())
         .collect();
-    Ok(lessons)
+    let has_bug_flags_key = parsed.get("nn_bug_flags").and_then(|v| v.as_array()).is_some();
+    let nn_bug_flags: Vec<String> = parsed
+        .get("nn_bug_flags")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ReflectionOutput {
+        lessons,
+        nn_bug_flags,
+        has_bug_flags_key,
+    })
 }
 
 // ── Public Entry Point (called from `mod.rs::run_decide_worker`) ─────────────
