@@ -33,6 +33,8 @@ pub struct RaceInfo {
     pub track: String,
     pub distance: i64,
     pub ground: String,
+    pub need_fans: i64,
+    pub first_place_fans: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +183,8 @@ pub fn catalog() -> &'static SweepyCatalog {
                             track: obj.get("tr").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                             distance: obj.get("d").and_then(|x| x.as_i64()).unwrap_or(0),
                             ground: obj.get("gr").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            need_fans: obj.get("nf").and_then(|x| x.as_i64()).unwrap_or(0),
+                            first_place_fans: obj.get("f1").and_then(|x| x.as_i64()).unwrap_or(0),
                         },
                     );
                 }
@@ -437,6 +441,8 @@ impl SweepyCatalog {
             track: String::new(),
             distance: 0,
             ground: String::new(),
+            need_fans: 0,
+            first_place_fans: 0,
         })
     }
 

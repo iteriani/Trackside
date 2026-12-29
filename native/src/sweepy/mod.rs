@@ -2408,6 +2408,8 @@ pub(crate) fn apply_scoremaxxer_schedule_override(
         track: String::new(),
         distance: 0,
         ground: String::new(),
+        need_fans: 0,
+        first_place_fans: 0,
     });
     let mut meta_bits = Vec::new();
     if !info.grade.is_empty() { meta_bits.push(info.grade.clone()); }
@@ -2575,6 +2577,8 @@ fn format_race_macro(op: &str, params: &JsonMap<String, J>, state: &J, burn_cloc
             track: String::new(),
             distance: 0,
             ground: String::new(),
+            need_fans: 0,
+            first_place_fans: 0,
         }
     };
     let phase = params

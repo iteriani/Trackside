@@ -972,62 +972,108 @@ fn decide_home(
         }
 
         // 8e) Voluntary Graded Race (`G1 / G2 / G3` matching aptitudes, < 2 consecutive races)
+        //     + Mandatory Career Fan/Placement Goal Guard (never fail a G1 fan gate or fan goal!)
         let consec = consecutive_races_before(state, turn);
-        if consec < 2 {
-            let races = available_voluntary_races(state, turn);
-            if let Some(top_r) = races.first() {
-                let base_r = match top_r.grade.as_str() {
-                    "G1" => 68.0,
-                    "G2" => 52.0,
-                    _ => 38.0,
-                };
-                let race_sh = pyr.and_then(|p| p.command_shards.get(&401));
-                let mut race_ev = base_r
-                    + energy_delta_ev(vital, max_vital, -15, turn, red_ready)
-                    + shard_ev(
-                        race_sh,
-                        pyr,
-                        turn,
-                        bp.target_goddess_levels,
-                        bp.prefer_red_anchors,
-                    );
-                // Don't race right before Summer if it drops energy below 75 without a Red burst
-                if matches!(turn, 36 | 60) && vital - 15 < 75 && !red_ready {
-                    race_ev -= 45.0;
+        let goal_urg = crate::sweepy::gemini::evaluate_goal_race_urgency(state, turn);
+        let force_goal_race = goal_urg
+            .as_ref()
+            .map(|u| {
+                if u.must_race_now {
+                    true
+                } else if u.prefer_race_now {
+                    let thr = if u.recommended_race.grade == "G1" { 58 } else { 48 };
+                    best_safe_train_stats < thr
+                } else {
+                    false
                 }
-                // Bonus if holding ready Red near T48/T72 so we gain SP + fans safely
-                if red_ready && next_red_anchor(turn).1 <= 5 {
-                    race_ev += 16.0;
-                }
-                scored.push((
-                    EvCandidate {
-                        key: "race".into(),
-                        ev: race_ev,
-                        summary: format!("{} {} ({}m {})", top_r.grade, top_r.name, top_r.distance, top_r.ground),
-                    },
-                    json!({
-                        "op": "race_macro",
-                        "params": {
-                            "phase": "entry",
-                            "program_id": top_r.program_id,
-                            "mandatory": false,
-                            "target_rank": 18,
-                            "running_style": run_style,
-                        }
-                    }),
-                ));
+            })
+            .unwrap_or(false);
+        let races = available_voluntary_races(state, turn);
+        let chosen_vol = if force_goal_race {
+            goal_urg.as_ref().map(|u| u.recommended_race.clone())
+        } else if consec < 2 {
+            races.first().cloned()
+        } else {
+            None
+        };
+        if let Some(top_r) = chosen_vol {
+            let base_r = match top_r.grade.as_str() {
+                "G1" => 68.0,
+                "G2" => 52.0,
+                "G3" => 38.0,
+                _ => 24.0,
+            };
+            let race_sh = pyr.and_then(|p| p.command_shards.get(&401));
+            let mut race_ev = base_r
+                + energy_delta_ev(vital, max_vital, -15, turn, red_ready)
+                + shard_ev(
+                    race_sh,
+                    pyr,
+                    turn,
+                    bp.target_goddess_levels,
+                    bp.prefer_red_anchors,
+                );
+            // Don't race right before Summer if it drops energy below 75 without a Red burst
+            if matches!(turn, 36 | 60) && vital - 15 < 75 && !red_ready && !force_goal_race {
+                race_ev -= 45.0;
             }
+            // Bonus if holding ready Red near T48/T72 so we gain SP + fans safely
+            if red_ready && next_red_anchor(turn).1 <= 5 {
+                race_ev += 16.0;
+            }
+            let mut race_summary = format!("{} {} ({}m {})", top_r.grade, top_r.name, top_r.distance, top_r.ground);
+            if let Some(ref u) = goal_urg {
+                if u.must_race_now {
+                    race_ev = 960.0;
+                    race_summary = format!(
+                        "{} {} [FAN GUARD: {} by T{}, {} backup left]",
+                        top_r.grade, top_r.name, u.goal_label, u.deadline_turn, u.eligible_future_turns
+                    );
+                } else if force_goal_race {
+                    race_ev = race_ev.max(320.0);
+                    race_summary = format!(
+                        "{} {} [GOAL RACE: {} by T{}, +{}f]",
+                        top_r.grade, top_r.name, u.goal_label, u.deadline_turn, top_r.first_place_fans
+                    );
+                }
+            }
+            scored.push((
+                EvCandidate {
+                    key: "race".into(),
+                    ev: race_ev,
+                    summary: race_summary,
+                },
+                json!({
+                    "op": "race_macro",
+                    "params": {
+                        "phase": "entry",
+                        "program_id": top_r.program_id,
+                        "mandatory": false,
+                        "target_rank": if force_goal_race { 1 } else { 18 },
+                        "running_style": run_style,
+                    }
+                }),
+            ));
         }
     }
 
     // 8f) Goddess Wisdom Activation (`spirit_use`) when a burst is ready (8/8)
-    let sched_race_will_run = cfg.force_schedule_in_scoremaxxer
-        && cfg.mode != "parent_farmer"
-        && best_safe_train_stats < 65
-        && crate::sweepy::scheduled_race_for_turn(state, turn, cfg)
-            .ok()
-            .flatten()
-            .is_some();
+    let goal_urg_block_wis = !is_sum
+        && crate::sweepy::gemini::evaluate_goal_race_urgency(state, turn)
+            .map(|u| {
+                u.must_race_now
+                    || (u.prefer_race_now
+                        && best_safe_train_stats < if u.recommended_race.grade == "G1" { 58 } else { 48 })
+            })
+            .unwrap_or(false);
+    let sched_race_will_run = goal_urg_block_wis
+        || (cfg.force_schedule_in_scoremaxxer
+            && cfg.mode != "parent_farmer"
+            && best_safe_train_stats < 65
+            && crate::sweepy::scheduled_race_for_turn(state, turn, cfg)
+                .ok()
+                .flatten()
+                .is_some());
 
     if scen_id == 5 {
         if let Some(p) = pyr {

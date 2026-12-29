@@ -10,7 +10,7 @@
 #![allow(dead_code)]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1365,10 +1365,44 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
         best_vol_grade,
     );
 
-    // Guard: if a [SCHED] race is pending and a non-Red burst is ready, mask out Wisdom so
-    // the NN never wastes a training-only Blue/Yellow burst on a scheduled race turn!
+    // Guard 1: Mandatory Career Fan / Grade-Placement Goal Guard (never fail a G1 fan gate
+    // such as Satsuki Sho 4,500 fans, Derby 6,000, Kikuka Sho 7,500, or kind==3 fan goals!).
     let is_mandatory = obs[14] > 0.5;
-    if sched_pid.is_some() && mask[10] && obs[62] < 0.5 {
+    let goal_urg = if !is_mandatory {
+        gemini::evaluate_goal_race_urgency(state, turn)
+    } else {
+        None
+    };
+    let best_safe_train_stats: i64 = (0..5)
+        .filter(|&f| mask[f] && obs[72 + f * 16 + 7] <= 0.155)
+        .map(|f| {
+            (0..5)
+                .map(|i| (obs[72 + f * 16 + i] * 100.0).round() as i64)
+                .sum::<i64>()
+        })
+        .max()
+        .unwrap_or(0);
+    let force_goal_race = goal_urg
+        .as_ref()
+        .map(|u| {
+            if u.must_race_now {
+                true
+            } else if u.prefer_race_now {
+                let thr = if u.recommended_race.grade == "G1" { 58 } else { 48 };
+                best_safe_train_stats < thr
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+
+    if force_goal_race {
+        mask[9] = true;
+    }
+
+    // Guard 2: if a [SCHED] or Fan-Guard race is pending and a non-Red burst is ready, mask out
+    // Wisdom so the NN never wastes a training-only Blue/Yellow burst on a race turn!
+    if (sched_pid.is_some() || force_goal_race) && mask[10] && obs[62] < 0.5 {
         mask[10] = false;
     }
 
@@ -1380,6 +1414,67 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
     let out = model.forward(&obs, &mask);
     let is_summer = is_summer_turn(turn);
     let run_style = best_running_style(state);
+
+    let tag_lbl = if used_key == "satono_cm24" {
+        "Satono-CM24"
+    } else {
+        "Generalist"
+    };
+
+    // If the Fan/Goal-Gate Guard triggered, force entering the recommended race right now
+    // (while still surfacing NN's top-k and V(s) for full transparency in the HUD/AGY!).
+    if force_goal_race {
+        if let Some(ref urg) = goal_urg {
+            let r = &urg.recommended_race;
+            let guard_dec = json!({
+                "op": "race_macro",
+                "params": {
+                    "phase": "entry",
+                    "program_id": r.program_id,
+                    "mandatory": false,
+                    "target_rank": 1,
+                    "running_style": run_style,
+                }
+            });
+            let mut candidates: Vec<EvCandidate> = vec![EvCandidate {
+                key: "race".into(),
+                ev: if urg.must_race_now { 100.0 } else { 95.0 },
+                summary: format!(
+                    "{} {} (+{}f) | {} [{} by T{}, {} backup left] | V(s)={:+.2} [{tag_lbl}]",
+                    r.grade,
+                    r.name,
+                    r.first_place_fans,
+                    if urg.must_race_now { "MUST FAN-GUARD" } else { "FAN-GUARD" },
+                    urg.goal_label,
+                    urg.deadline_turn,
+                    urg.eligible_future_turns,
+                    out.value
+                ),
+            }];
+            for ra in out.top_k.iter().take(4) {
+                if ra.action == 9 {
+                    continue;
+                }
+                candidates.push(EvCandidate {
+                    key: ra.name.into(),
+                    ev: (ra.prob * 100.0) as f64,
+                    summary: format!(
+                        "P={:.1}% (logit {:+.2}) | V(s)={:+.2} [{tag_lbl}]",
+                        ra.prob * 100.0,
+                        ra.logit,
+                        out.value
+                    ),
+                });
+            }
+            return LocalDecision {
+                decision: guard_dec,
+                candidates,
+                close_call: false,
+                engine_tag: format!("nn_ev_{used_key}_fan_guard"),
+                projected_value: Some(out.value),
+            };
+        }
+    }
 
     let chosen_dec = out.top_k.iter().find_map(|ra| {
         action_to_decision_json(
@@ -1404,11 +1499,6 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
         false
     };
 
-    let tag_lbl = if used_key == "satono_cm24" {
-        "Satono-CM24"
-    } else {
-        "Generalist"
-    };
     let candidates: Vec<EvCandidate> = out
         .top_k
         .iter()
@@ -1463,5 +1553,110 @@ mod tests {
         assert_eq!(resolve_profile_key("auto", 100401, false), "generalist");
         assert_eq!(resolve_profile_key("generalist", 106702, false), "generalist");
         assert_eq!(resolve_profile_key("satono_cm24", 100401, false), "satono_cm24");
+    }
+
+    fn mk_satono_state(turn: i64, fans: i64, wit_gain: i64) -> J {
+        json!({
+            "chara_info": {
+                "card_id": 106702,
+                "turn": turn,
+                "scenario_id": 5,
+                "playing_state": 1,
+                "vital": 72,
+                "max_vital": 100,
+                "motivation": 5,
+                "fans": fans,
+                "skill_point": 686,
+                "speed": 420,
+                "stamina": 320,
+                "power": 480,
+                "guts": 210,
+                "wiz": 350,
+                "max_speed": 1500,
+                "max_stamina": 1400,
+                "max_power": 1400,
+                "max_guts": 1300,
+                "max_wiz": 1300,
+                "proper_ground_turf": 7,
+                "proper_ground_dirt": 1,
+                "proper_distance_short": 1,
+                "proper_distance_mile": 5,
+                "proper_distance_middle": 7,
+                "proper_distance_long": 7,
+                "proper_running_style_nige": 2,
+                "proper_running_style_senko": 7,
+                "proper_running_style_sashi": 7,
+                "proper_running_style_oikomi": 4,
+                "support_card_array": [{"position": 6, "support_card_id": 30137}],
+                "evaluation_info_array": [{"target_id": 6, "evaluation": 80, "is_outing": 1, "story_step": 1}],
+                "chara_effect_id_array": []
+            },
+            "home_info": {
+                "command_info_array": [
+                    {"command_id": 101, "is_enable": 1, "failure_rate": 0, "training_partner_array": [1],
+                     "params_inc_dec_info_array": [{"target_type": 1, "value": 24}, {"target_type": 10, "value": -20}]},
+                    {"command_id": 105, "is_enable": 1, "failure_rate": 0, "training_partner_array": [2],
+                     "params_inc_dec_info_array": [{"target_type": 2, "value": 20}, {"target_type": 10, "value": -20}]},
+                    {"command_id": 102, "is_enable": 1, "failure_rate": 0, "training_partner_array": [],
+                     "params_inc_dec_info_array": [{"target_type": 3, "value": 18}, {"target_type": 10, "value": -20}]},
+                    {"command_id": 103, "is_enable": 1, "failure_rate": 0, "training_partner_array": [],
+                     "params_inc_dec_info_array": [{"target_type": 4, "value": 17}, {"target_type": 10, "value": -20}]},
+                    {"command_id": 106, "is_enable": 1, "failure_rate": 0, "training_partner_array": [3, 4],
+                     "params_inc_dec_info_array": [{"target_type": 5, "value": wit_gain}, {"target_type": 10, "value": 5}]},
+                    {"command_id": 701, "is_enable": 1},
+                    {"command_id": 301, "is_enable": 1},
+                    {"command_id": 390, "is_enable": 1},
+                    {"command_id": 401, "is_enable": 1}
+                ]
+            },
+            "venus_data_set": {
+                "venus_spirit_active_effect_info_array": [],
+                "spirit_info_array": []
+            },
+            "race_history": []
+        })
+    }
+
+    #[test]
+    fn satono_fan_guard_prevents_satsuki_sho_failure() {
+        let cfg = SweepyConfig::default();
+
+        // T24 with 1,321 fans (Satsuki Sho at T31 needs 4,500): normal board (+46 Wit) -> takes G1 Hopeful Stakes (625)!
+        let st_t24 = mk_satono_state(24, 1321, 46);
+        let urg24 = gemini::evaluate_goal_race_urgency(&st_t24, 24).expect("T24 fan urgency");
+        assert_eq!(urg24.deadline_turn, 31);
+        assert_eq!(urg24.target_fans, 4500);
+        assert_eq!(urg24.recommended_race.program_id, 625);
+        assert!(urg24.prefer_race_now);
+        let dec24 = local_ev::decide(&st_t24, 5, 24, &cfg);
+        assert_eq!(dec24.decision["op"], "race_macro");
+        assert_eq!(dec24.decision["params"]["program_id"], 625);
+
+        // T24 with a monster +65 Wit training: still has backup turns -> allows monster training!
+        let st_t24_big = mk_satono_state(24, 1321, 65);
+        let dec24_big = local_ev::decide(&st_t24_big, 5, 24, &cfg);
+        assert_ne!(dec24_big.decision["op"], "race_macro");
+
+        // T29 with 2,558 fans (0 backup turns left before T31 Satsuki Sho!): HARD FORCES G2 Yayoi Sho (169) even over +70 Wit!
+        let st_t29 = mk_satono_state(29, 2558, 70);
+        let urg29 = gemini::evaluate_goal_race_urgency(&st_t29, 29).expect("T29 must-race urgency");
+        assert!(urg29.must_race_now);
+        assert_eq!(urg29.eligible_future_turns, 0);
+        assert_eq!(urg29.recommended_race.program_id, 169);
+        let dec29 = local_ev::decide(&st_t29, 5, 29, &cfg);
+        assert_eq!(dec29.decision["op"], "race_macro");
+        assert_eq!(dec29.decision["params"]["program_id"], 169);
+        let dec29_nn = decide(&st_t29, 5, 29, &cfg);
+        assert_eq!(dec29_nn.decision["op"], "race_macro");
+        assert_eq!(dec29_nn.decision["params"]["program_id"], 169);
+
+        // T29 once fans >= 4,500 (e.g. 8,321 after winning Hopeful Stakes): NO urgency!
+        let st_t29_ok = mk_satono_state(29, 8321, 46);
+        assert!(gemini::evaluate_goal_race_urgency(&st_t29_ok, 29).is_none());
+
+        // Filter check: at T29 with only 1,000 fans (< 1,750 needed for Yayoi Sho), Yayoi Sho is NOT listed as eligible!
+        let st_t29_poor = mk_satono_state(29, 1000, 20);
+        let races_poor = gemini::available_voluntary_races(&st_t29_poor, 29);
+        assert!(!races_poor.iter().any(|r| r.program_id == 169));
     }
 }

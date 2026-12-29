@@ -1119,6 +1119,23 @@ pub struct AvailableRace {
     pub ground: String,
     pub ground_apt: i64,
     pub dist_apt: i64,
+    pub need_fans: i64,
+    pub first_place_fans: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GoalRaceUrgency {
+    pub deadline_turn: i64,
+    pub turns_left: i64,
+    pub goal_label: String,
+    pub fan_deficit: i64,
+    pub target_fans: i64,
+    pub placements_needed: i64,
+    pub required_max_grade: Option<i64>,
+    pub eligible_future_turns: usize,
+    pub must_race_now: bool,
+    pub prefer_race_now: bool,
+    pub recommended_race: AvailableRace,
 }
 
 fn grade_rank(g: &str) -> u8 {
@@ -1128,6 +1145,16 @@ fn grade_rank(g: &str) -> u8 {
         "G3" => 2,
         "OP" => 3,
         _ => 4,
+    }
+}
+
+fn grade_to_master_code(g: &str) -> i64 {
+    match g {
+        "G1" => 100,
+        "G2" => 200,
+        "G3" => 300,
+        "OP" => 400,
+        _ => 700,
     }
 }
 
@@ -1154,9 +1181,10 @@ pub fn consecutive_races_before(state: &J, turn: i64) -> usize {
     count
 }
 
-/// Find graded voluntary races available on `turn` that fit the trainee's live surface & distance
-/// aptitudes (Turf/Dirt >= B and Distance >= B), sorted G1 > G2 > G3 > OP then best aptitude.
-pub fn available_voluntary_races(state: &J, turn: i64) -> Vec<AvailableRace> {
+/// Find voluntary races available on `turn` that fit the trainee's live surface & distance
+/// aptitudes (Turf/Dirt >= B and Distance >= B) and fan entry requirements (`need_fans <= fans`).
+/// When `include_op` is false, only graded races (`G1 / G2 / G3`) are returned.
+fn available_voluntary_races_inner(state: &J, turn: i64, include_op: bool, min_apt: i64) -> Vec<AvailableRace> {
     if turn < 13 || turn > 72 || is_summer_turn(turn) {
         return Vec::new();
     }
@@ -1179,14 +1207,20 @@ pub fn available_voluntary_races(state: &J, turn: i64) -> Vec<AvailableRace> {
     let med_apt = j_i64(chara.and_then(|c| c.get("proper_distance_middle")));
     let long_apt = j_i64(chara.and_then(|c| c.get("proper_distance_long")));
     let has_apt_data = turf_apt > 0 || dirt_apt > 0;
+    let fans_opt = chara.and_then(|c| c.get("fans")).and_then(|v| v.as_i64());
+    let max_gr = if include_op { 3u8 } else { 2u8 };
 
-    let mut graded = Vec::new();
+    let mut out = Vec::new();
     for &pid in pids {
         let Some(info) = cat.races.get(&pid) else { continue };
-        // Only expose graded races (G1 / G2 / G3) — skip OP races (low SP/fans & entry dialogs)
         let gr = grade_rank(&info.grade);
-        if gr > 2 {
+        if gr > max_gr {
             continue;
+        }
+        if let Some(cur_fans) = fans_opt {
+            if info.need_fans > cur_fans {
+                continue;
+            }
         }
         let ground_apt = if info.ground.eq_ignore_ascii_case("Dirt") {
             dirt_apt
@@ -1202,10 +1236,10 @@ pub fn available_voluntary_races(state: &J, turn: i64) -> Vec<AvailableRace> {
         } else {
             long_apt
         };
-        if has_apt_data && (ground_apt < 6 || dist_apt < 6) {
+        if has_apt_data && (ground_apt < min_apt || dist_apt < min_apt) {
             continue;
         }
-        graded.push(AvailableRace {
+        out.push(AvailableRace {
             program_id: pid,
             name: info.name.clone(),
             grade: info.grade.clone(),
@@ -1213,18 +1247,324 @@ pub fn available_voluntary_races(state: &J, turn: i64) -> Vec<AvailableRace> {
             ground: info.ground.clone(),
             ground_apt,
             dist_apt,
+            need_fans: info.need_fans,
+            first_place_fans: info.first_place_fans,
         });
     }
 
-    let mut out = graded;
     out.sort_by(|a, b| {
         grade_rank(&a.grade)
             .cmp(&grade_rank(&b.grade))
+            .then_with(|| b.first_place_fans.cmp(&a.first_place_fans))
             .then_with(|| (b.ground_apt + b.dist_apt).cmp(&(a.ground_apt + a.dist_apt)))
             .then_with(|| a.program_id.cmp(&b.program_id))
     });
     out.truncate(5);
     out
+}
+
+/// Find graded voluntary races available on `turn` that fit the trainee's live surface & distance
+/// aptitudes (Turf/Dirt >= B and Distance >= B), sorted G1 > G2 > G3 then highest fans & aptitude.
+pub fn available_voluntary_races(state: &J, turn: i64) -> Vec<AvailableRace> {
+    available_voluntary_races_inner(state, turn, false, 6)
+}
+
+/// Evaluate whether an upcoming career goal (`kind == 1` mandatory race fan entry gate,
+/// `kind == 3` fan count goal, or `kind == 2` graded race placement goal) requires running
+/// an eligible voluntary race on `turn` so the career never fails a fan/placement gate.
+pub fn evaluate_goal_race_urgency(state: &J, turn: i64) -> Option<GoalRaceUrgency> {
+    if turn < 13 || turn > 72 || is_summer_turn(turn) {
+        return None;
+    }
+    // Race command must be enabled (not a mandatory-race or locked screen).
+    if let Some(race_row) = find_command_row(state, 401) {
+        if race_row.get("is_enable").and_then(|v| v.as_i64()) == Some(0) {
+            return None;
+        }
+    }
+    let chara = state.get("chara_info")?;
+    let card_id = j_i64(chara.get("card_id"));
+    if card_id <= 0 {
+        return None;
+    }
+    // Require live fan count to exist on state so synthetic fanless unit tests are unaffected.
+    let fans_val = chara.get("fans").and_then(|v| v.as_i64());
+    let cat = catalog();
+    let goals = cat.career_goals_for_card(card_id);
+    if goals.is_empty() {
+        return None;
+    }
+
+    // If `turn` itself is already a mandatory race goal turn, no voluntary race guard applies.
+    if goals.iter().any(|g| g.kind == 1 && g.turn == turn) {
+        return None;
+    }
+
+    let mandatory_turns: std::collections::HashSet<i64> = goals
+        .iter()
+        .filter(|g| g.kind == 1 && g.turn > turn)
+        .map(|g| g.turn)
+        .collect();
+
+    // Find the earliest unmet upcoming goal requirement (fan gate or grade placement count).
+    struct UnmetReq {
+        deadline: i64,
+        label: String,
+        fan_deficit: i64,
+        target_fans: i64,
+        placements_needed: i64,
+        req_max_grade: Option<i64>,
+    }
+
+    let mut best_req: Option<UnmetReq> = None;
+    for g in goals {
+        if g.turn <= turn {
+            continue;
+        }
+        let candidate = match g.kind {
+            1 => {
+                // Mandatory goal race: check its exact `need_fan_count` entry gate!
+                let cur_fans = match fans_val {
+                    Some(f) => f,
+                    None => continue,
+                };
+                let need = cat.races.get(&g.cond_id).map(|r| r.need_fans).unwrap_or(0);
+                if need > cur_fans {
+                    let rname = cat
+                        .races
+                        .get(&g.cond_id)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| format!("Race #{}", g.cond_id));
+                    Some(UnmetReq {
+                        deadline: g.turn,
+                        label: format!("{rname} entry ({need} fans)"),
+                        fan_deficit: need - cur_fans,
+                        target_fans: need,
+                        placements_needed: 0,
+                        req_max_grade: None,
+                    })
+                } else {
+                    None
+                }
+            }
+            3 => {
+                // Explicit fan goal ("Reach X fans by Turn T")
+                let cur_fans = match fans_val {
+                    Some(f) => f,
+                    None => continue,
+                };
+                if g.req1 > cur_fans {
+                    Some(UnmetReq {
+                        deadline: g.turn,
+                        label: format!("Reach {} fans", g.req1),
+                        fan_deficit: g.req1 - cur_fans,
+                        target_fans: g.req1,
+                        placements_needed: 0,
+                        req_max_grade: None,
+                    })
+                } else {
+                    None
+                }
+            }
+            2 => {
+                // Grade placement goal ("Place top req1 in req2 races of grade <= cond_id")
+                let max_grade = if g.cond_id > 0 { g.cond_id } else { 300 };
+                let max_rank = if g.req1 > 0 { g.req1 } else { 5 };
+                let need_cnt = g.req2.max(1);
+                let done_cnt = state
+                    .get("race_history")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|row| {
+                                let rk = j_i64(row.get("result_rank"));
+                                if rk <= 0 || rk > max_rank {
+                                    return false;
+                                }
+                                let pid = j_i64(row.get("program_id"));
+                                let r_grade = cat
+                                    .races
+                                    .get(&pid)
+                                    .map(|r| grade_to_master_code(&r.grade))
+                                    .unwrap_or_else(|| match row.get("grade") {
+                                        Some(J::String(s)) => grade_to_master_code(s),
+                                        Some(v) => j_i64(Some(v)),
+                                        None => 999,
+                                    });
+                                r_grade > 0 && r_grade <= max_grade
+                            })
+                            .count() as i64
+                    })
+                    .unwrap_or(0);
+                if done_cnt < need_cnt {
+                    let glbl = match max_grade {
+                        100 => "G1",
+                        200 => "G2+",
+                        300 => "G3+",
+                        _ => "OP+",
+                    };
+                    Some(UnmetReq {
+                        deadline: g.turn,
+                        label: format!("Top {max_rank} in {need_cnt} {glbl} ({done_cnt}/{need_cnt})"),
+                        fan_deficit: 0,
+                        target_fans: 0,
+                        placements_needed: need_cnt - done_cnt,
+                        req_max_grade: Some(max_grade),
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(req) = candidate {
+            let replace = match &best_req {
+                None => true,
+                Some(prev) => {
+                    req.deadline < prev.deadline
+                        || (req.deadline == prev.deadline && req.fan_deficit > prev.fan_deficit)
+                }
+            };
+            if replace {
+                best_req = Some(req);
+            }
+        }
+    }
+
+    let req = best_req?;
+    let turns_left = req.deadline - turn;
+    let cur_fans = fans_val.unwrap_or(0);
+
+    // Find eligible races on `turn` matching this goal requirement.
+    let mut today_races = available_voluntary_races_inner(state, turn, false, 6);
+    if let Some(mg) = req.req_max_grade {
+        today_races.retain(|r| grade_to_master_code(&r.grade) <= mg);
+    }
+    // Emergency OP / C-aptitude fallback when <= 4 turns left and zero graded races exist today!
+    if today_races.is_empty() && turns_left <= 4 {
+        let mut fallback = available_voluntary_races_inner(state, turn, true, 6);
+        if let Some(mg) = req.req_max_grade {
+            fallback.retain(|r| grade_to_master_code(&r.grade) <= mg);
+        }
+        if fallback.is_empty() && req.fan_deficit > 0 {
+            fallback = available_voluntary_races_inner(state, turn, true, 5);
+        }
+        today_races = fallback;
+    }
+    if today_races.is_empty() {
+        return None;
+    }
+
+    // Prefer the race with highest 1st-place fan gain (then best grade & aptitude).
+    today_races.sort_by(|a, b| {
+        b.first_place_fans
+            .cmp(&a.first_place_fans)
+            .then_with(|| grade_rank(&a.grade).cmp(&grade_rank(&b.grade)))
+            .then_with(|| (b.ground_apt + b.dist_apt).cmp(&(a.ground_apt + a.dist_apt)))
+            .then_with(|| a.program_id.cmp(&b.program_id))
+    });
+    let best_race = today_races[0].clone();
+
+    // Count exact eligible graded future race turns strictly between `turn` and `req.deadline`.
+    let turf_apt = j_i64(chara.get("proper_ground_turf"));
+    let dirt_apt = j_i64(chara.get("proper_ground_dirt"));
+    let short_apt = j_i64(chara.get("proper_distance_short"));
+    let mile_apt = j_i64(chara.get("proper_distance_mile"));
+    let med_apt = j_i64(chara.get("proper_distance_middle"));
+    let long_apt = j_i64(chara.get("proper_distance_long"));
+    let has_apt_data = turf_apt > 0 || dirt_apt > 0;
+    let max_gr_future = if req.req_max_grade.map(|mg| mg > 300).unwrap_or(false) {
+        3u8
+    } else {
+        2u8
+    };
+
+    let mut eligible_future_turns = 0usize;
+    for t in (turn + 1)..req.deadline {
+        if is_summer_turn(t) || mandatory_turns.contains(&t) {
+            continue;
+        }
+        let Some(pids) = cat.valid_turn_programs.get(&t) else { continue };
+        let has_match = pids.iter().any(|&pid| {
+            let Some(info) = cat.races.get(&pid) else { return false };
+            if grade_rank(&info.grade) > max_gr_future {
+                return false;
+            }
+            if let Some(mg) = req.req_max_grade {
+                if grade_to_master_code(&info.grade) > mg {
+                    return false;
+                }
+            }
+            if fans_val.is_some() && info.need_fans > cur_fans {
+                return false;
+            }
+            if has_apt_data {
+                let g_apt = if info.ground.eq_ignore_ascii_case("Dirt") {
+                    dirt_apt
+                } else {
+                    turf_apt
+                };
+                let d_apt = if info.distance <= 1400 {
+                    short_apt
+                } else if info.distance <= 1800 {
+                    mile_apt
+                } else if info.distance <= 2400 {
+                    med_apt
+                } else {
+                    long_apt
+                };
+                if g_apt < 6 || d_apt < 6 {
+                    return false;
+                }
+            }
+            true
+        });
+        if has_match {
+            eligible_future_turns += 1;
+        }
+    }
+
+    let races_needed: usize = if req.placements_needed > 0 {
+        req.placements_needed as usize
+    } else if req.fan_deficit > 0 {
+        if best_race.first_place_fans >= req.fan_deficit {
+            1
+        } else {
+            ((req.fan_deficit + 2999) / 3000).max(1) as usize
+        }
+    } else {
+        1
+    };
+
+    // Only activate within a realistic planning window (<= 14 turns or tight race supply).
+    if turns_left > 14 && eligible_future_turns > races_needed + 1 {
+        return None;
+    }
+
+    // HARD MUST-RACE: zero spare graded race turns left, OR <= 3 turns until deadline!
+    let must_race_now = eligible_future_turns < races_needed || turns_left <= 3;
+
+    // STRONG PREFER-RACE: only 1 backup turn left, OR a G1 is available within 10 turns that
+    // clears the fan deficit cleanly in one shot (e.g. T24 G1 Hopeful Stakes before T31 Satsuki Sho)!
+    let g1_early_clear = req.fan_deficit > 0
+        && best_race.grade == "G1"
+        && best_race.first_place_fans >= req.fan_deficit
+        && turns_left <= 10;
+    let prefer_race_now = must_race_now || eligible_future_turns <= races_needed || g1_early_clear;
+
+    Some(GoalRaceUrgency {
+        deadline_turn: req.deadline,
+        turns_left,
+        goal_label: req.label,
+        fan_deficit: req.fan_deficit,
+        target_fans: req.target_fans,
+        placements_needed: req.placements_needed,
+        required_max_grade: req.req_max_grade,
+        eligible_future_turns,
+        must_race_now,
+        prefer_race_now,
+        recommended_race: best_race,
+    })
 }
 
 pub(crate) fn is_summer_turn(turn: i64) -> bool {
@@ -1861,6 +2201,22 @@ pub fn should_invoke_llm(
         return (true, "early-rest-or-outing");
     }
 
+    // Fan / Goal-placement survival check: if an upcoming career goal fan gate or grade-placement
+    // goal urgently requires racing today, wake AGY if baseline didn't already pick Race (e.g. remote API).
+    // Conversely, if it's a HARD must-race turn and baseline ALREADY picked Race (and no Red burst ready),
+    // skip consulting AGY so we never risk overriding a career-saving race.
+    if let Some(urg) = evaluate_goal_race_urgency(state, turn) {
+        let red_ready = pyr
+            .map(|p| p.ready_burst.as_deref() == Some("Red") && p.active_goddess.is_none())
+            .unwrap_or(false);
+        if urg.must_race_now && matches!(orig.action, AdviceAction::Race { .. }) && !red_ready {
+            return (false, "mandatory-fan-gate-race");
+        }
+        if urg.prefer_race_now && !matches!(orig.action, AdviceAction::Race { .. }) {
+            return (true, "urgent-fan-or-goal-race");
+        }
+    }
+
     if scen_id == 5 {
         if let Some(p) = pyr {
             if (43..=48).contains(&turn) || (65..=78).contains(&turn) {
@@ -1982,6 +2338,7 @@ CORE DECISION PHILOSOPHY:
      - Calendar-to-Turn reference (Early=odd, Late=even): Classic Jan=T25/26, Feb=T27/28, Mar=T29/30, Apr=T31/32, May=T33/34, Jun=T35/36, Jul=T37/38, Aug=T39/40, Sep=T41/42, Oct=T43/44, Nov=T45/46, Dec=T47/48; Senior Jan=T49/50, Feb=T51/52, Mar=T53/54, Apr=T55/56, May=T57/58, Jun=T59/60, Jul=T61/62, Aug=T63/64, Sep=T65/66, Oct=T67/68, Nov=T69/70, Dec=T71/72.
      - Starting ~5-8 turns BEFORE a user-requested Goddess event or race: actively steer Slot 1 & Slot 5 (and `A Change of Pace` event choices) toward the requested color. Once that requested Goddess is ready (8/8), HOLD it (override `ACTIVATE GODDESS WISDOM` to a safe training/rest/outing/race!) until the requested turn arrives, then POP it!
      - BAD CONDITIONS (`turn_state.bad_conditions` non-empty, e.g. `Practice Poor`, `Night Owl`, `Migraine`, `Slacker`, `Slow Metabolism`): Godolphin Barb (Blue) Date #2 cures ALL bad conditions 100%, and Summer Rest auto-cures bad conditions! Otherwise consider \"infirmary\" (or Pal Outing for mood) before risking failed trainings.
+      - MANDATORY FAN / GOAL GATE SURVIVAL (`turn_state.urgent_goal_race`): Every mandatory G1 goal race has a strict fan entry gate (e.g. Satsuki Sho 4,500, Derby 6,000, Kikuka Sho 7,500, Osaka Hai/Tenno Sho 20,000, Arima Kinen 25,000), and some trainees have fan or grade-placement goals. Failing a fan/goal gate IMMEDIATELY ENDS THE CAREER! Whenever `turn_state.urgent_goal_race` is present with `must_race_now == true`, you MUST choose race (or follow_sweepy if Sweepy already picked the race — NEVER override to training/rest/outing!). When `prefer_race_now == true` (e.g. T24 G1 Hopeful Stakes clearing Satsuki Sho's 4,500-fan gate in one shot), strongly favor race unless the training board is an insane >=58-stat monster rainbow AND backup race turns remain!
   1. CAREER BLUEPRINT STAT STEERING & PROJECTED EPILOGUE CAP-HEADROOM (T72-T77):
      - Steer away from stats already near cap/target toward lagging target stats (e.g. Stamina 1200 for Long S, Speed 1500, Power 1200+, Wit 1200, Guts 800-1000+), especially from Classic Year onward.
      - PROJECTED EPILOGUE CAP-HEADROOM: T72 SWBC grants ~+45 raw all-stats and T78 Grand Masters Final + Epilogue grants ~+80 raw all-stats (+40 effective over 1200!). In EX turns (T73-T77), NEVER waste clicks on a stat already within ~45-55 of its cap (e.g. Speed 1445/1500) — pivot to lagging stats, SP, or locking Slot 1 Red for T78!
@@ -2041,11 +2398,21 @@ pub fn build_turn_context_json(
     let is_event = matches!(orig.action, AdviceAction::EventChoice { .. });
     let is_mand_race = is_mandatory_race_board(orig, &facs);
     let consec_races = consecutive_races_before(state, turn);
-    let avail_races = if !is_event && !is_mand_race {
+    let goal_urg = if !is_event && !is_mand_race {
+        evaluate_goal_race_urgency(state, turn)
+    } else {
+        None
+    };
+    let mut avail_races = if !is_event && !is_mand_race {
         available_voluntary_races(state, turn)
     } else {
         Vec::new()
     };
+    if let Some(ref urg) = goal_urg {
+        if !avail_races.iter().any(|r| r.program_id == urg.recommended_race.program_id) {
+            avail_races.insert(0, urg.recommended_race.clone());
+        }
+    }
     let mut legal: Vec<String> = vec!["follow_sweepy".into()];
 
     if is_event {
@@ -2055,6 +2422,17 @@ pub fn build_turn_context_json(
             // Sweepy wants to pop Wisdom on a mandatory race turn -> only legal override is entering the mandatory race!
             legal.push("race".into());
         } else if pyr
+            .map(|p| p.ready_burst.as_deref() == Some("Red") && p.active_goddess.is_none())
+            .unwrap_or(false)
+        {
+            legal.push("wisdom".into());
+        }
+    } else if goal_urg.as_ref().map(|u| u.must_race_now).unwrap_or(false)
+        && matches!(orig.action, AdviceAction::Race { .. })
+    {
+        // Hard survival fan/goal-gate race already chosen by baseline -> never allow overriding off Race!
+        legal.push("race".into());
+        if pyr
             .map(|p| p.ready_burst.as_deref() == Some("Red") && p.active_goddess.is_none())
             .unwrap_or(false)
         {
@@ -2091,7 +2469,9 @@ pub fn build_turn_context_json(
             if inf_enabled {
                 legal.push("infirmary".into());
             }
-            if !avail_races.is_empty() && consec_races < 2 {
+            let allow_race_override = !avail_races.is_empty()
+                && (consec_races < 2 || goal_urg.as_ref().map(|u| u.must_race_now).unwrap_or(false));
+            if allow_race_override {
                 legal.push("race".into());
             }
         }
@@ -2301,9 +2681,32 @@ pub fn build_turn_context_json(
                 "distance": r.distance,
                 "ground": r.ground,
                 "aptitude": format!("{}/{}", aptitude_letter(r.ground_apt), aptitude_letter(r.dist_apt)),
+                "need_fans": r.need_fans,
+                "first_place_fans": r.first_place_fans,
             })
         })
         .collect();
+
+    if let Some(ref urg) = goal_urg {
+        ctx["turn_state"]["urgent_goal_race"] = json!({
+            "goal": urg.goal_label,
+            "deadline_turn": urg.deadline_turn,
+            "turns_left": urg.turns_left,
+            "fan_deficit": urg.fan_deficit,
+            "target_fans": urg.target_fans,
+            "placements_needed": urg.placements_needed,
+            "eligible_future_race_turns": urg.eligible_future_turns,
+            "must_race_now": urg.must_race_now,
+            "prefer_race_now": urg.prefer_race_now,
+            "recommended_program_id": urg.recommended_race.program_id,
+            "recommended_race": format!(
+                "{} {} (+{} fans)",
+                urg.recommended_race.grade,
+                urg.recommended_race.name,
+                urg.recommended_race.first_place_fans
+            ),
+        });
+    }
 
     if !is_event {
         ctx["facilities"] = J::Array(fac_json);
