@@ -1551,18 +1551,22 @@ unsafe fn step_race(
                 }
             }
         } else {
+            let expected_pid = if program_id > 0 { program_id } else { 1 };
             let already_selected = driver()
                 .lock()
                 .map(|g| {
-                    g.selected_race_gen == pend.gen
-                        && g.selected_race_pid == program_id
-                        && program_id > 0
+                    g.selected_race_gen == pend.gen && g.selected_race_pid == expected_pid
                 })
                 .unwrap_or(false);
             if already_selected {
                 if let Some(b) = entry_btn {
-                    if click_live(b, &format!("Enter {race_name}")) {
-                        set_status(format!("Entering {race_name}"));
+                    let lbl = if race_name.is_empty() {
+                        "Enter Race".into()
+                    } else {
+                        format!("Enter {race_name}")
+                    };
+                    if click_live(b, &lbl) {
+                        set_status(format!("Entering {}", if race_name.is_empty() { "race" } else { race_name }));
                         return true;
                     }
                 }
@@ -1570,29 +1574,99 @@ unsafe fn step_race(
                 let items = bridge::all_of_class("Gallop.DialogSingleModeRaceListItem");
                 let all_texts = bridge::all_of_class("Gallop.TextCommon");
                 let needle = race_name.trim().to_ascii_lowercase();
-                let mut matched: Option<*mut c_void> = None;
-                for &it in &items {
-                    let item_pid = bridge::race_list_item_program_id(it);
-                    if program_id > 0 && item_pid == Some(program_id) {
-                        matched = Some(it);
-                        break;
-                    }
-                    if !needle.is_empty() {
-                        let txt = bridge::descendant_texts(it, &all_texts).to_ascii_lowercase();
-                        if txt.contains(&needle) {
-                            matched = Some(it);
+                let want_maiden = needle.contains("maiden");
+                let mut matched: Option<(*mut c_void, String)> = None;
+
+                if !want_maiden {
+                    for &it in &items {
+                        let item_pid = bridge::race_list_item_program_id(it);
+                        if program_id > 0 && item_pid == Some(program_id) {
+                            matched = Some((it, race_name.to_string()));
                             break;
+                        }
+                        if !needle.is_empty() {
+                            let txt = bridge::descendant_texts(it, &all_texts).to_ascii_lowercase();
+                            if txt.contains(&needle) {
+                                matched = Some((it, race_name.to_string()));
+                                break;
+                            }
                         }
                     }
                 }
-                if let Some(it) = matched {
+
+                // Maiden Race auto-picker: fires when advising a Maiden Race OR when the trainee
+                // lost Junior Make Debut and ONLY Maiden Races exist in the race list!
+                if matched.is_none() && !items.is_empty() {
+                    let cat = crate::sweepy::catalog::catalog();
+                    let apts = crate::sweepy::get_ui_snapshot().telemetry.aptitudes; // [turf, dirt, short, mile, med, long]
+                    let has_apts = apts[0] > 0 || apts[1] > 0;
+                    let mut maiden_candidates: Vec<(*mut c_void, i64, String)> = Vec::new();
+                    let mut all_items_are_maiden = true;
+                    for &it in &items {
+                        let item_pid = bridge::race_list_item_program_id(it).unwrap_or(0);
+                        let txt = bridge::descendant_texts(it, &all_texts);
+                        let txt_l = txt.to_ascii_lowercase();
+                        let info_opt = if item_pid > 0 { cat.races.get(&item_pid) } else { None };
+                        let is_maiden = info_opt
+                            .map(|r| r.grade.eq_ignore_ascii_case("Maiden"))
+                            .unwrap_or(false)
+                            || txt_l.contains("maiden")
+                            || txt.contains("未勝利");
+                        if !is_maiden {
+                            all_items_are_maiden = false;
+                            continue;
+                        }
+                        let mut score: i64 = 0;
+                        let mut disp = "Maiden Race".to_string();
+                        if let Some(info) = info_opt {
+                            disp = format!("{} ({} {}m)", info.name, info.ground, info.distance);
+                            if has_apts {
+                                let g_apt = if info.ground.eq_ignore_ascii_case("Dirt") { apts[1] } else { apts[0] };
+                                let d_apt = if info.distance <= 1400 {
+                                    apts[2]
+                                } else if info.distance <= 1800 {
+                                    apts[3]
+                                } else if info.distance <= 2400 {
+                                    apts[4]
+                                } else {
+                                    apts[5]
+                                };
+                                score = g_apt * 10 + d_apt * 10 + (g_apt.min(d_apt) * 5);
+                            }
+                        } else if has_apts {
+                            let g_apt = if txt_l.contains("dirt") { apts[1] } else { apts[0] };
+                            let d_apt = if txt_l.contains("sprint") || txt_l.contains("short") {
+                                apts[2]
+                            } else if txt_l.contains("mile") {
+                                apts[3]
+                            } else if txt_l.contains("long") {
+                                apts[5]
+                            } else {
+                                apts[4]
+                            };
+                            score = g_apt * 10 + d_apt * 10;
+                        }
+                        maiden_candidates.push((it, score, disp));
+                    }
+                    if (want_maiden || all_items_are_maiden) && !maiden_candidates.is_empty() {
+                        maiden_candidates.sort_by(|a, b| b.1.cmp(&a.1));
+                        let (best_it, best_score, best_lbl) = maiden_candidates[0].clone();
+                        alog(&format!(
+                            "auto-picking Maiden race '{best_lbl}' (apt_score={best_score}, candidates={})",
+                            maiden_candidates.len()
+                        ));
+                        matched = Some((best_it, best_lbl));
+                    }
+                }
+
+                if let Some((it, picked_lbl)) = matched {
                     if let Some(b) = find_button_under_component(btns, it) {
-                        if click_live(b, &format!("Select Race: {race_name}")) {
+                        if click_live(b, &format!("Select Race: {picked_lbl}")) {
                             if let Ok(mut g) = driver().lock() {
-                                g.selected_race_pid = if program_id > 0 { program_id } else { 1 };
+                                g.selected_race_pid = expected_pid;
                                 g.selected_race_gen = pend.gen;
                             }
-                            set_status(format!("Selected {race_name}"));
+                            set_status(format!("Selected {picked_lbl}"));
                             return true;
                         }
                     }

@@ -354,6 +354,7 @@ pub struct TelemetrySnap {
     pub live_perf: [i64; 5],
     pub live_mastered: usize,
     pub running_style: i64,
+    pub aptitudes: [i64; 6], // [turf, dirt, short, mile, middle, long] (1=G..7=A, 8=S)
     pub pace_checkpoint: Option<gemini::PaceCheckpoint>,
 }
 
@@ -1624,6 +1625,14 @@ impl EngineState {
             live_perf,
             live_mastered,
             running_style: j_i64(chara.get("running_style")),
+            aptitudes: [
+                j_i64(chara.get("proper_ground_turf")),
+                j_i64(chara.get("proper_ground_dirt")),
+                j_i64(chara.get("proper_distance_short")),
+                j_i64(chara.get("proper_distance_mile")),
+                j_i64(chara.get("proper_distance_middle")),
+                j_i64(chara.get("proper_distance_long")),
+            ],
             pace_checkpoint,
         };
 
@@ -2592,8 +2601,21 @@ fn format_race_macro(op: &str, params: &JsonMap<String, J>, state: &J, burn_cloc
     let pid = j_i64(params.get("program_id"))
         .max(j_i64(state.get("race_start_info").and_then(|r| r.get("program_id"))))
         .max(j_i64(state.get("chara_info").and_then(|c| c.get("race_program_id"))));
+    let turn_now = j_i64(state.get("chara_info").and_then(|c| c.get("turn")));
+    let mandatory = params.get("mandatory").and_then(|v| v.as_bool()).unwrap_or(false);
     let info = if pid > 0 {
         catalog().race_info(pid)
+    } else if !mandatory && gemini::needs_maiden_win(state, turn_now) {
+        catalog::RaceInfo {
+            program_id: 0,
+            name: "Maiden Race".into(),
+            grade: "Maiden".into(),
+            track: String::new(),
+            distance: 0,
+            ground: String::new(),
+            need_fans: 0,
+            first_place_fans: 500,
+        }
     } else {
         catalog::RaceInfo {
             program_id: 0,
@@ -2612,7 +2634,6 @@ fn format_race_macro(op: &str, params: &JsonMap<String, J>, state: &J, burn_cloc
         .unwrap_or(if op == "race_resume_macro" { "start" } else { "entry" });
     let style_id = j_i64(params.get("running_style"));
     let style_str = running_style_label(style_id);
-    let mandatory = params.get("mandatory").and_then(|v| v.as_bool()).unwrap_or(false);
     let target_rank = j_i64(params.get("target_rank"));
     let target_rank = if target_rank > 0 { target_rank } else { 18 };
     let clock_limit = if burn_clocks { 1 } else { target_rank };

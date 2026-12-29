@@ -1181,9 +1181,83 @@ pub fn consecutive_races_before(state: &J, turn: i64) -> usize {
     count
 }
 
+/// Returns `true` if the trainee lost the Junior Make Debut (`turn == 12`) and has NOT yet won
+/// a career Maiden/Debut/OP/Graded race (`program_id < 2000`, excluding GM scenario races like
+/// T24 Growth Race `pid >= 2000` which do NOT clear Maiden status in Umamusume!).
+/// While `needs_maiden_win` is true, ALL graded/OP races are locked in-game and the Race List
+/// only shows Maiden Races (`未勝利戦`).
+pub fn needs_maiden_win(state: &J, turn: i64) -> bool {
+    if turn < 13 || turn > 36 {
+        return false;
+    }
+    let cat = catalog();
+    if let Some(arr) = state.get("race_history").and_then(|v| v.as_array()) {
+        if !arr.is_empty() {
+            let mut ran_debut_lost = false;
+            let mut cleared_maiden = false;
+            for row in arr {
+                let rk = j_i64(row.get("result_rank"));
+                let pid = j_i64(row.get("program_id"));
+                let r_turn = j_i64(row.get("turn"));
+                let is_debut = r_turn == 12
+                    || cat
+                        .races
+                        .get(&pid)
+                        .map(|r| r.grade.eq_ignore_ascii_case("Debut"))
+                        .unwrap_or(false);
+                // Every normal career race (Debut, Maiden, Pre-OP, OP, G3, G2, G1) has pid < 2000.
+                // Scenario races (GM Growth/WBC/SWBC/GM, URA Finals) have pid >= 2000 and do NOT
+                // satisfy the Debut/Maiden graduation requirement!
+                let is_career_race = (pid > 0 && pid < 2000) || r_turn == 12;
+                if rk == 1 && is_career_race {
+                    cleared_maiden = true;
+                } else if is_debut && rk > 1 {
+                    ran_debut_lost = true;
+                }
+            }
+            if cleared_maiden {
+                return false;
+            }
+            if ran_debut_lost {
+                return true;
+            }
+        }
+    }
+    // Fallback if Trackside attached mid-career after Debut without `race_history`:
+    // winning Junior Make Debut grants >= 700 fans, whereas losing grants ~128 fans.
+    if turn <= 23 {
+        if let Some(fans) = state
+            .get("chara_info")
+            .and_then(|c| c.get("fans"))
+            .and_then(|v| v.as_i64())
+        {
+            if fans > 1 && fans < 500 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn synthetic_maiden_race() -> AvailableRace {
+    AvailableRace {
+        program_id: 0,
+        name: "Maiden Race".into(),
+        grade: "Maiden".into(),
+        distance: 0,
+        ground: String::new(),
+        ground_apt: 7,
+        dist_apt: 7,
+        need_fans: 0,
+        first_place_fans: 500,
+    }
+}
+
 /// Find voluntary races available on `turn` that fit the trainee's live surface & distance
 /// aptitudes (Turf/Dirt >= B and Distance >= B) and fan entry requirements (`need_fans <= fans`).
 /// When `include_op` is false, only graded races (`G1 / G2 / G3`) are returned.
+/// If the trainee lost Junior Make Debut and still needs a Maiden win, ONLY the Maiden Race is
+/// unlocked in-game, so graded/OP races are withheld and `"Maiden Race"` is returned instead.
 fn available_voluntary_races_inner(state: &J, turn: i64, include_op: bool, min_apt: i64) -> Vec<AvailableRace> {
     if turn < 13 || turn > 72 || is_summer_turn(turn) {
         return Vec::new();
@@ -1194,6 +1268,9 @@ fn available_voluntary_races_inner(state: &J, turn: i64, include_op: bool, min_a
                 return Vec::new();
             }
         }
+    }
+    if needs_maiden_win(state, turn) {
+        return vec![synthetic_maiden_race()];
     }
     let cat = catalog();
     let Some(pids) = cat.valid_turn_programs.get(&turn) else {
@@ -1298,6 +1375,34 @@ pub fn evaluate_goal_race_urgency(state: &J, turn: i64) -> Option<GoalRaceUrgenc
     // If `turn` itself is already a mandatory race goal turn, no voluntary race guard applies.
     if goals.iter().any(|g| g.kind == 1 && g.turn == turn) {
         return None;
+    }
+
+    // Priority 0: Lost Junior Make Debut -> MUST win a Maiden Race before ANY graded race
+    // (including T24 Hopeful Stakes G1 and Classic mandatory G1s!) unlocks!
+    if needs_maiden_win(state, turn) {
+        let next_goal_turn = goals
+            .iter()
+            .filter(|g| g.turn > turn)
+            .map(|g| g.turn)
+            .min()
+            .unwrap_or(24);
+        // Aim to clear Maiden before T24 (so T24 Hopeful Stakes G1 is unlocked in time for fan gates!)
+        let target_deadline = next_goal_turn.min(24).max(turn + 1);
+        let turns_left = (target_deadline - turn).max(1);
+        let must_now = turn >= 20 || (next_goal_turn - turn) <= 4;
+        return Some(GoalRaceUrgency {
+            deadline_turn: target_deadline,
+            turns_left,
+            goal_label: "Win Maiden Race (lost Junior Make Debut)".into(),
+            fan_deficit: 0,
+            target_fans: 0,
+            placements_needed: 1,
+            required_max_grade: None,
+            eligible_future_turns: (turns_left - 1).max(0) as usize,
+            must_race_now: must_now,
+            prefer_race_now: turn >= 14,
+            recommended_race: synthetic_maiden_race(),
+        });
     }
 
     let mandatory_turns: std::collections::HashSet<i64> = goals

@@ -1432,7 +1432,13 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             if u.must_race_now {
                 true
             } else if u.prefer_race_now {
-                let thr = if u.recommended_race.grade == "G1" { 58 } else { 48 };
+                let thr = if u.recommended_race.grade == "G1" {
+                    58
+                } else if u.recommended_race.grade == "Maiden" {
+                    38
+                } else {
+                    48
+                };
                 best_safe_train_stats < thr
             } else {
                 false
@@ -1980,6 +1986,31 @@ mod tests {
         let st_t29_poor = mk_satono_state(29, 1000, 20);
         let races_poor = gemini::available_voluntary_races(&st_t29_poor, 29);
         assert!(!races_poor.iter().any(|r| r.program_id == 169));
+
+        // Lost Junior Make Debut (T12 rank 2): graded races are locked until a Maiden Race win!
+        // Winning T24 GM Growth Race (pid=2801 >= 2000) must NOT clear Maiden status!
+        let mut st_maiden = mk_satono_state(25, 1389, 25);
+        st_maiden["race_history"] = json!([
+            {"turn": 12, "program_id": 1067, "result_rank": 2},
+            {"turn": 24, "program_id": 2801, "result_rank": 1}
+        ]);
+        assert!(gemini::needs_maiden_win(&st_maiden, 25));
+        let m_races = gemini::available_voluntary_races(&st_maiden, 25);
+        assert_eq!(m_races.len(), 1);
+        assert_eq!(m_races[0].grade, "Maiden");
+        let m_urg = gemini::evaluate_goal_race_urgency(&st_maiden, 25).expect("Maiden urgency");
+        assert!(m_urg.must_race_now);
+        assert_eq!(m_urg.recommended_race.grade, "Maiden");
+
+        // Once a Maiden Race (pid=223 < 2000) is won, Maiden clears and graded races unlock!
+        st_maiden["race_history"] = json!([
+            {"turn": 12, "program_id": 1067, "result_rank": 2},
+            {"turn": 24, "program_id": 2801, "result_rank": 1},
+            {"turn": 25, "program_id": 223, "result_rank": 1}
+        ]);
+        assert!(!gemini::needs_maiden_win(&st_maiden, 27));
+        let post_m = gemini::available_voluntary_races(&st_maiden, 27);
+        assert!(!post_m.iter().any(|r| r.grade == "Maiden"));
     }
 
     #[test]
