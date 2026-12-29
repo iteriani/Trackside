@@ -65,6 +65,29 @@ pub struct SchedulePreset {
 }
 
 #[derive(Debug, Clone)]
+pub struct ScheduleRace {
+    pub program_id: i64,
+    pub name: String,
+    pub grade: i64,       // 100=G1, 200=G2, 300=G3, 400=OP
+    pub grade_label: String,
+    pub distance: i64,
+    pub dist_cat: i64,    // 0=Sprint, 1=Mile, 2=Medium, 3=Long
+    pub ground: i64,      // 1=Turf, 2=Dirt
+    pub track: String,
+    pub need_fans: i64,
+    pub fans_1st: i64,
+    pub filly_only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduleTurn {
+    pub turn: i64,
+    pub year: i64,        // 1=Junior, 2=Classic, 3=Senior
+    pub label: String,    // e.g. "Classic Apr Early"
+    pub races: Vec<ScheduleRace>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ParentSkillMeta {
     pub sid: i64,
     pub name: String,
@@ -103,6 +126,7 @@ pub struct SweepyCatalog {
 
     pub filter_rows: Vec<FilterRow>,
     pub schedule_presets: Vec<SchedulePreset>,
+    pub schedule_turns: Vec<ScheduleTurn>,
     pub valid_turn_programs: HashMap<i64, HashSet<i64>>,
 
     pub parent_skills: Vec<ParentSkillMeta>,
@@ -220,6 +244,7 @@ pub fn catalog() -> &'static SweepyCatalog {
 
         let mut filter_rows = Vec::new();
         let mut schedule_presets = Vec::new();
+        let mut schedule_turns = Vec::new();
         let mut valid_turn_programs: HashMap<i64, HashSet<i64>> = HashMap::new();
         if let Ok(J::Object(pr)) = serde_json::from_str::<J>(PARENT_RACES_JSON) {
             if let Some(arr) = pr.get("filter_rows").and_then(|x| x.as_array()) {
@@ -258,20 +283,82 @@ pub fn catalog() -> &'static SweepyCatalog {
                     if t <= 0 {
                         continue;
                     }
+                    let year = trow.get("year").and_then(|x| x.as_i64()).unwrap_or(if t <= 24 {
+                        1
+                    } else if t <= 48 {
+                        2
+                    } else {
+                        3
+                    });
+                    let label = trow
+                        .get("label")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let mut pids = HashSet::new();
+                    let mut turn_races = Vec::new();
                     if let Some(rlist) = trow.get("races").and_then(|x| x.as_array()) {
                         for r in rlist {
                             if let Some(pid) = r.get("program_id").and_then(|x| x.as_i64()) {
                                 if pid > 0 {
                                     pids.insert(pid);
+                                    let grade = r.get("grade").and_then(|x| x.as_i64()).unwrap_or(400);
+                                    let grade_label = r
+                                        .get("grade_label")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or(match grade {
+                                            100 => "G1",
+                                            200 => "G2",
+                                            300 => "G3",
+                                            _ => "OP",
+                                        })
+                                        .to_string();
+                                    let name = r
+                                        .get("name")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let distance = r.get("distance").and_then(|x| x.as_i64()).unwrap_or(0);
+                                    let dist_cat = r.get("dist_cat").and_then(|x| x.as_i64()).unwrap_or(0);
+                                    let ground = r.get("ground").and_then(|x| x.as_i64()).unwrap_or(1);
+                                    let track = r.get("track").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                    let need_fans = r.get("need_fans").and_then(|x| x.as_i64()).unwrap_or(0);
+                                    let fans_1st = r.get("fans_1st").and_then(|x| x.as_i64()).unwrap_or(0);
+                                    let filly_only = r.get("filly_only").and_then(|x| x.as_bool()).unwrap_or(false);
+                                    turn_races.push(ScheduleRace {
+                                        program_id: pid,
+                                        name,
+                                        grade,
+                                        grade_label,
+                                        distance,
+                                        dist_cat,
+                                        ground,
+                                        track,
+                                        need_fans,
+                                        fans_1st,
+                                        filly_only,
+                                    });
                                 }
                             }
                         }
                     }
                     if !pids.is_empty() {
                         valid_turn_programs.insert(t, pids);
+                        turn_races.sort_by(|a, b| {
+                            a.grade
+                                .cmp(&b.grade)
+                                .then_with(|| b.fans_1st.cmp(&a.fans_1st))
+                                .then_with(|| a.name.cmp(&b.name))
+                        });
+                        schedule_turns.push(ScheduleTurn {
+                            turn: t,
+                            year,
+                            label,
+                            races: turn_races,
+                        });
                     }
                 }
+                schedule_turns.sort_by_key(|st| st.turn);
             }
         }
 
@@ -388,6 +475,7 @@ pub fn catalog() -> &'static SweepyCatalog {
             skill_names,
             filter_rows,
             schedule_presets,
+            schedule_turns,
             valid_turn_programs,
             parent_skills,
             parent_skill_map,

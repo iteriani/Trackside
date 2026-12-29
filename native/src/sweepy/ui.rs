@@ -35,6 +35,11 @@ struct MenuUiState {
     selected_event_key: String,
     show_filters: bool,
     show_skills_events: bool,
+    show_race_picker: bool,
+    race_search: String,
+    race_year_tab: usize,    // 0=All, 1=Selected, 2=Junior, 3=Classic, 4=Senior
+    race_grade_tab: usize,   // 0=G1, 1=G1-G2, 2=All
+    race_surface_tab: usize, // 0=Any, 1=Turf, 2=Dirt
     show_logs: bool,
 }
 
@@ -708,7 +713,7 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
         }
     }
 
-    // Race Schedule Preset selector (shown in Parent Farmer mode OR when Force Schedule is on in Scoremaxxer)
+    // Race Schedule Preset + Custom Override Picker (shown in Parent Farmer mode OR when Force Schedule is on in Scoremaxxer)
     if cfg.mode == "parent_farmer" || cfg.force_schedule_in_scoremaxxer {
         ui.dummy([0.0, 8.0]);
         ui.separator();
@@ -722,19 +727,62 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
             },
         );
 
-        // Race Schedule Preset combo
+        // Race Schedule Preset combo (defines the base race set)
         let cur_slug = cfg.parent_config.schedule_preset.as_str();
-        let cur_label = cat
-            .schedule_presets
-            .iter()
-            .find(|p| p.slug == cur_slug)
+        let base_preset = cat.schedule_presets.iter().find(|p| p.slug == cur_slug);
+        let base_sched = base_preset.map(|p| &p.schedule);
+        let cur_label = base_preset
             .map(|p| p.label.as_str())
             .unwrap_or(if cfg.parent_config.race_schedule.is_empty() {
                 "No Schedule (Free Train)"
             } else {
                 "Custom Schedule"
             });
-        ui.text_colored(DIM, &format!("Schedule: {} ({} races)", cur_label, cfg.parent_config.race_schedule.len()));
+
+        // Compute live override diff vs base preset
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut swapped = 0usize;
+        for (tk, &pid) in &cfg.parent_config.race_schedule {
+            match base_sched.and_then(|bs| bs.get(tk)) {
+                None => added += 1,
+                Some(&bpid) if bpid != pid => swapped += 1,
+                _ => {}
+            }
+        }
+        if let Some(bs) = base_sched {
+            for tk in bs.keys() {
+                if !cfg.parent_config.race_schedule.contains_key(tk) {
+                    removed += 1;
+                }
+            }
+        }
+        let has_overrides = added + removed + swapped > 0;
+        let diff_summary = if has_overrides {
+            let mut parts = Vec::new();
+            if added > 0 {
+                parts.push(format!("+{added}"));
+            }
+            if removed > 0 {
+                parts.push(format!("-{removed}"));
+            }
+            if swapped > 0 {
+                parts.push(format!("~{swapped}"));
+            }
+            format!(" · {} custom", parts.join(" / "))
+        } else {
+            String::new()
+        };
+
+        ui.text_colored(
+            if has_overrides { GOLD } else { DIM },
+            &format!(
+                "Schedule: {} ({} races{})",
+                cur_label,
+                cfg.parent_config.race_schedule.len(),
+                diff_summary
+            ),
+        );
         ui.set_next_item_width((w - 12.0).max(180.0));
         if let Some(_tok) = ui.begin_combo("##sw_parent_preset", cur_label) {
             for p in &cat.schedule_presets {
@@ -755,6 +803,256 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                     }
                 }
             }
+        }
+
+        // Custom Race Picker controls
+        ui.dummy([0.0, 2.0]);
+        let pick_lbl = if st.show_race_picker {
+            format!("Hide Race Picker ({})", cfg.parent_config.race_schedule.len())
+        } else {
+            format!("Select Races ({})", cfg.parent_config.race_schedule.len())
+        };
+        if btn(ui, "##sw_tog_races", &pick_lbl) {
+            st.show_race_picker = !st.show_race_picker;
+        }
+        if has_overrides {
+            if let Some(bp) = base_preset {
+                ui.same_line();
+                if btn(ui, "##sw_race_reset", "Reset to Preset") {
+                    let sched = bp.schedule.clone();
+                    update_config(
+                        |c| c.parent_config.race_schedule = sched,
+                        cfg.mode == "parent_farmer",
+                        false,
+                    );
+                    if cfg.mode != "parent_farmer" {
+                        reask_now();
+                    }
+                }
+            }
+        }
+        if !cfg.parent_config.race_schedule.is_empty() {
+            ui.same_line();
+            if btn(ui, "##sw_race_clear", "Clear All") {
+                update_config(
+                    |c| c.parent_config.race_schedule.clear(),
+                    cfg.mode == "parent_farmer",
+                    false,
+                );
+                if cfg.mode != "parent_farmer" {
+                    reask_now();
+                }
+            }
+        }
+
+        if st.show_race_picker && !cat.schedule_turns.is_empty() {
+            ui.dummy([0.0, 4.0]);
+            if let Some(pick) = chip_choice(
+                ui,
+                "##sw_rc_yr",
+                &["All", "Selected", "Junior", "Classic", "Senior"],
+                st.race_year_tab,
+            ) {
+                st.race_year_tab = pick;
+            }
+            if let Some(pick) = chip_choice(
+                ui,
+                "##sw_rc_gr",
+                &["G1", "G1-G2", "All Grades"],
+                st.race_grade_tab,
+            ) {
+                st.race_grade_tab = pick;
+            }
+            ui.same_line();
+            if let Some(pick) = chip_choice(
+                ui,
+                "##sw_rc_sf",
+                &["Any", "Turf", "Dirt"],
+                st.race_surface_tab,
+            ) {
+                st.race_surface_tab = pick;
+            }
+            ui.set_next_item_width((w - 12.0).max(160.0));
+            ui.input_text("##sw_rc_q", &mut st.race_search)
+                .hint("Search race, turn (T31), track, 2000m...")
+                .build();
+
+            let rq = st.race_search.trim().to_ascii_lowercase();
+            let goal_by_turn: std::collections::HashMap<i64, i64> = cat
+                .career_goals_for_card(snap.telemetry.card_id)
+                .iter()
+                .filter(|g| g.kind == 1 && g.cond_id > 0)
+                .map(|g| (g.turn, g.cond_id))
+                .collect();
+
+            let list_w = (w - 8.0).max(200.0);
+            let list_h = 280.0 * dpi(ui);
+            let mut pending_toggle: Option<(String, Option<i64>)> = None;
+
+            ui.child_window("##sw_race_list")
+                .size([list_w, list_h])
+                .border(true)
+                .build(|| {
+                    let mut shown_turns = 0usize;
+                    for sturn in &cat.schedule_turns {
+                        let t_key = sturn.turn.to_string();
+                        let cur_pid = cfg.parent_config.race_schedule.get(&t_key).copied();
+                        let preset_pid = base_sched.and_then(|bs| bs.get(&t_key)).copied();
+                        let goal_pid = goal_by_turn.get(&sturn.turn).copied();
+
+                        // Year / Selected tab filter
+                        let yr_ok = match st.race_year_tab {
+                            1 => cur_pid.is_some() || preset_pid.is_some(),
+                            2 => sturn.year == 1,
+                            3 => sturn.year == 2,
+                            4 => sturn.year == 3,
+                            _ => true,
+                        };
+                        if !yr_ok {
+                            continue;
+                        }
+
+                        // Filter races inside this turn
+                        let mut matching: Vec<&crate::sweepy::catalog::ScheduleRace> = Vec::new();
+                        for r in &sturn.races {
+                            let is_sel = cur_pid == Some(r.program_id);
+                            let in_pre = preset_pid == Some(r.program_id);
+                            let is_pinned_row = is_sel || in_pre;
+
+                            if !rq.is_empty() {
+                                let dist_lbl = match r.dist_cat {
+                                    0 => "sprint",
+                                    1 => "mile",
+                                    2 => "medium med",
+                                    3 => "long",
+                                    _ => "",
+                                };
+                                let grd_lbl = if r.ground == 2 { "dirt" } else { "turf" };
+                                let hay = format!(
+                                    "t{} {} {} {} {}m {} {} {}",
+                                    sturn.turn,
+                                    sturn.label,
+                                    r.name,
+                                    r.grade_label,
+                                    r.distance,
+                                    dist_lbl,
+                                    grd_lbl,
+                                    r.track
+                                )
+                                .to_ascii_lowercase();
+                                if !hay.contains(&rq) {
+                                    continue;
+                                }
+                            } else {
+                                // When not searching, always keep currently selected or preset-skipped races visible
+                                if !is_pinned_row {
+                                    let grade_ok = match st.race_grade_tab {
+                                        0 => r.grade <= 100,
+                                        1 => r.grade <= 200,
+                                        _ => true,
+                                    };
+                                    if !grade_ok {
+                                        continue;
+                                    }
+                                    let surf_ok = match st.race_surface_tab {
+                                        1 => r.ground == 1,
+                                        2 => r.ground == 2,
+                                        _ => true,
+                                    };
+                                    if !surf_ok {
+                                        continue;
+                                    }
+                                }
+                            }
+                            matching.push(r);
+                        }
+
+                        if matching.is_empty() {
+                            continue;
+                        }
+                        shown_turns += 1;
+
+                        let hdr_col = if cur_pid.is_some() {
+                            GOOD
+                        } else if preset_pid.is_some() {
+                            WARN
+                        } else {
+                            DIM
+                        };
+                        let hdr_txt = if goal_pid.is_some() {
+                            format!("T{} · {}  [Career Goal]", sturn.turn, sturn.label)
+                        } else {
+                            format!("T{} · {}", sturn.turn, sturn.label)
+                        };
+                        ui.text_colored(hdr_col, &hdr_txt);
+
+                        for r in matching {
+                            let is_sel = cur_pid == Some(r.program_id);
+                            let in_pre = preset_pid == Some(r.program_id);
+                            let is_goal = goal_pid == Some(r.program_id);
+                            let (prefix, col) = match (is_sel, in_pre) {
+                                (true, true) => ("[x] ", GOOD),
+                                (true, false) => ("[+] ", GOLD),
+                                (false, true) => ("[-] ", WARN),
+                                (false, false) => (
+                                    "[ ] ",
+                                    if r.grade <= 100 { TEXT } else { DIM },
+                                ),
+                            };
+                            let surf = if r.ground == 2 { "Dirt" } else { "Turf" };
+                            let dcat = match r.dist_cat {
+                                0 => "Spr",
+                                1 => "Mile",
+                                2 => "Med",
+                                3 => "Long",
+                                _ => "",
+                            };
+                            let mut meta = format!("{} · {} {}m {}", r.grade_label, surf, r.distance, dcat);
+                            if !r.track.is_empty() {
+                                meta.push_str(&format!(" · {}", r.track));
+                            }
+                            if r.filly_only {
+                                meta.push_str(" · Filly");
+                            }
+                            if is_goal {
+                                meta.push_str(" · GOAL");
+                            }
+                            let row_lbl = format!(
+                                "  {prefix}{} ({meta})##swrc_{}_{}",
+                                r.name, sturn.turn, r.program_id
+                            );
+                            let _tc = ui.push_style_color(StyleColor::Text, col);
+                            if ui.selectable_config(&row_lbl).selected(is_sel).build() {
+                                if is_sel {
+                                    pending_toggle = Some((t_key.clone(), None));
+                                } else {
+                                    pending_toggle = Some((t_key.clone(), Some(r.program_id)));
+                                }
+                            }
+                        }
+                    }
+                    if shown_turns == 0 {
+                        ui.text_colored(DIM, "No races match current filters.");
+                    }
+                });
+
+            if let Some((tk, maybe_pid)) = pending_toggle {
+                update_config(
+                    |c| {
+                        if let Some(pid) = maybe_pid {
+                            c.parent_config.race_schedule.insert(tk, pid);
+                        } else {
+                            c.parent_config.race_schedule.remove(&tk);
+                        }
+                    },
+                    cfg.mode == "parent_farmer",
+                    false,
+                );
+                if cfg.mode != "parent_farmer" {
+                    reask_now();
+                }
+            }
+            ui.text_colored(DIM, "Legend: [x] Preset · [+] Custom add/swap · [-] Preset skipped (1 race/turn)");
         }
     }
 
