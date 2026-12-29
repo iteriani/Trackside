@@ -13,6 +13,7 @@ pub mod client;
 pub mod gemini;
 pub mod local_ev;
 pub mod memory;
+pub mod nn_ev;
 pub mod stripper;
 pub mod ui;
 
@@ -112,8 +113,9 @@ pub struct SweepyConfig {
     pub burn_clocks: bool,
     pub advise_skills: bool,
     pub auto_ask: bool,
-    pub brain_engine: String, // "sweepy_rl" | "local_ev"
-    pub mode: String,         // "scoremaxxer" | "parent_farmer"
+    pub brain_engine: String,     // "nn_ev" | "local_ev" | "sweepy_rl"
+    pub nn_model_profile: String, // "auto" | "generalist" | "satono_cm24"
+    pub mode: String,             // "scoremaxxer" | "parent_farmer"
     pub force_schedule_in_scoremaxxer: bool,
     pub parent_config: ParentConfig,
     pub strategy_coach: gemini::StrategyCoachConfig,
@@ -143,7 +145,8 @@ impl Default for SweepyConfig {
             burn_clocks: false,
             advise_skills: false,
             auto_ask: true,
-            brain_engine: "sweepy_rl".into(),
+            brain_engine: "nn_ev".into(),
+            nn_model_profile: "auto".into(),
             mode: "scoremaxxer".into(),
             force_schedule_in_scoremaxxer: false,
             parent_config: ParentConfig::default(),
@@ -1745,8 +1748,8 @@ impl EngineState {
         }
         self.last_fingerprint = Some(fp);
 
-        let use_local_ev = cfg.brain_engine == "local_ev";
-        if !use_local_ev && cfg.api_key.trim().is_empty() {
+        let use_offline = matches!(cfg.brain_engine.as_str(), "local_ev" | "nn_ev");
+        if !use_offline && cfg.api_key.trim().is_empty() {
             set_advice(AdviceSnap {
                 category: "error".into(),
                 headline: "NO SWEEPY API KEY".into(),
@@ -1802,7 +1805,11 @@ impl EngineState {
         let mode_tag = if eff_mode == "parent_farmer" { "Parent Farmer" } else { "Scoremaxxer" };
         set_advice(AdviceSnap {
             category: "searching".into(),
-            headline: if use_local_ev { "LOCAL EV THINKING...".into() } else { "ASKING SWEEPY...".into() },
+            headline: match cfg.brain_engine.as_str() {
+                "nn_ev" => "TRAINED NN THINKING...".into(),
+                "local_ev" => "LOCAL EV THINKING...".into(),
+                _ => "ASKING SWEEPY...".into(),
+            },
             subline: format!("Turn {cur_turn} · {} · {mode_tag}", scenario_label(self.scenario_id)),
             ..Default::default()
         });
@@ -1921,7 +1928,11 @@ fn run_decide_worker(
     let mut last_err: Option<BrainError> = None;
 
     let cfg_start = get_config();
-    if cfg_start.brain_engine == "local_ev" {
+    if cfg_start.brain_engine == "nn_ev" {
+        let ld = nn_ev::decide(&state_snapshot, scen_id, turn, &cfg_start);
+        decision = Some(ld.decision.clone());
+        local_decision = Some(ld);
+    } else if cfg_start.brain_engine == "local_ev" {
         let ld = local_ev::decide(&state_snapshot, scen_id, turn, &cfg_start);
         decision = Some(ld.decision.clone());
         local_decision = Some(ld);

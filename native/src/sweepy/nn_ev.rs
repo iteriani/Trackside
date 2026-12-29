@@ -1,0 +1,1467 @@
+//! Trained Grand Masters RL Neural EV Engine (`GMEV` v1, ~0.15 ms pure-Rust inference).
+//!
+//! Loads exported `GMEV` v1 binary weights (`trackside-gm-generalist.bin` /
+//! `trackside-gm-satono.bin`) trained via Goal-Conditioned Masked PPO over 7.5M+
+//! calibrated Grand Masters careers, extracts the exact 168-float observation vector
+//! and 11-action legal mask from Trackside's live decrypted state packet, and returns
+//! a `LocalDecision` with ranked action probabilities & projected terminal value `V(s)`
+//! for both instant Autoplay execution and rich AGY Coach context.
+
+#![allow(dead_code)]
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde_json::{json, Value as J};
+
+use crate::sweepy::gemini::{
+    self, available_voluntary_races, is_summer_turn, mandatory_goal_race_on_turn,
+};
+use crate::sweepy::local_ev::{self, best_running_style, EvCandidate, LocalDecision};
+use crate::sweepy::{config_path, find_command_row, j_i64, scheduled_race_for_turn, SweepyConfig};
+
+pub const GMEV_MAGIC: &[u8; 4] = b"GMEV";
+pub const GMEV_VERSION: u32 = 1;
+pub const GMEV_HEADER_BYTES: usize = 28;
+pub const OBS_DIM: usize = 168;
+pub const NUM_ACTIONS: usize = 11;
+pub const LAYER_NORM_EPS: f32 = 1e-5;
+pub const OBS_STD_MIN: f32 = 1e-5;
+pub const OBS_CLIP: f32 = 10.0;
+
+const STACK_HIDDEN_MAX: usize = 512;
+const ANCESTORS_SUPPORT_CARD_ID: i64 = 30137;
+const ANCESTORS_PASSION_EFFECT_ID: i64 = 102;
+const RED_ANCHOR_TURNS: [i64; 3] = [48, 72, 78];
+
+pub const ACTION_NAMES: [&str; NUM_ACTIONS] = [
+    "train_speed",
+    "train_stamina",
+    "train_power",
+    "train_guts",
+    "train_wit",
+    "rest",
+    "outing_pal",
+    "outing_solo",
+    "infirmary",
+    "race",
+    "wisdom",
+];
+
+// ── Pure-Rust GMEV v1 Model ──────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RankedAction {
+    pub action: usize,
+    pub name: &'static str,
+    pub prob: f32,
+    pub logit: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct GmevOutput {
+    pub logits: [f32; NUM_ACTIONS],
+    pub probs: [f32; NUM_ACTIONS],
+    pub value: f32,
+    pub best_action: usize,
+    pub top_k: Vec<RankedAction>,
+}
+
+#[derive(Debug, Clone)]
+struct ResBlock {
+    ln_w: Vec<f32>,
+    ln_b: Vec<f32>,
+    fc1_w: Vec<f32>,
+    fc1_b: Vec<f32>,
+    fc2_w: Vec<f32>,
+    fc2_b: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GmevModel {
+    pub hidden_dim: usize,
+    pub num_blocks: usize,
+    pub flags: u32,
+    obs_mean: [f32; OBS_DIM],
+    obs_std: [f32; OBS_DIM],
+    in_w: Vec<f32>,
+    in_b: Vec<f32>,
+    in_ln_w: Vec<f32>,
+    in_ln_b: Vec<f32>,
+    blocks: Vec<ResBlock>,
+    out_ln_w: Vec<f32>,
+    out_ln_b: Vec<f32>,
+    pi_w: Vec<f32>,
+    pi_b: [f32; NUM_ACTIONS],
+    v_w: Vec<f32>,
+    v_b: f32,
+}
+
+struct ByteReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn read_u32(&mut self) -> Result<u32, String> {
+        if self.pos + 4 > self.data.len() {
+            return Err(format!("GMEV truncated at offset {}", self.pos));
+        }
+        let val = u32::from_le_bytes([
+            self.data[self.pos],
+            self.data[self.pos + 1],
+            self.data[self.pos + 2],
+            self.data[self.pos + 3],
+        ]);
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn read_f32_vec(&mut self, count: usize) -> Result<Vec<f32>, String> {
+        let byte_len = count.checked_mul(4).ok_or_else(|| "GMEV size overflow".to_string())?;
+        if self.pos + byte_len > self.data.len() {
+            return Err(format!("GMEV truncated reading {count} floats at {}", self.pos));
+        }
+        let slice = &self.data[self.pos..self.pos + byte_len];
+        let mut out = Vec::with_capacity(count);
+        for chunk in slice.chunks_exact(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !v.is_finite() {
+                return Err(format!("GMEV non-finite float ({v})"));
+            }
+            out.push(v);
+        }
+        self.pos += byte_len;
+        Ok(out)
+    }
+
+    fn read_f32_array<const N: usize>(&mut self) -> Result<[f32; N], String> {
+        let v = self.read_f32_vec(N)?;
+        let mut arr = [0.0f32; N];
+        arr.copy_from_slice(&v);
+        Ok(arr)
+    }
+}
+
+impl GmevModel {
+    pub fn expected_byte_len(hidden_dim: usize, num_blocks: usize) -> Result<usize, String> {
+        let h = hidden_dim;
+        let obs_floats = 2usize.checked_mul(OBS_DIM).ok_or("overflow")?;
+        let in_floats = h.checked_mul(OBS_DIM).and_then(|v| v.checked_add(3 * h)).ok_or("overflow")?;
+        let blk_each = h
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_add(4 * h))
+            .ok_or("overflow")?;
+        let blocks_floats = blk_each.checked_mul(num_blocks).ok_or("overflow")?;
+        let out_ln_floats = 2usize.checked_mul(h).ok_or("overflow")?;
+        let pi_floats = NUM_ACTIONS.checked_mul(h).and_then(|v| v.checked_add(NUM_ACTIONS)).ok_or("overflow")?;
+        let v_floats = h.checked_add(1).ok_or("overflow")?;
+        let total_floats = obs_floats
+            .checked_add(in_floats)
+            .and_then(|v| v.checked_add(blocks_floats))
+            .and_then(|v| v.checked_add(out_ln_floats))
+            .and_then(|v| v.checked_add(pi_floats))
+            .and_then(|v| v.checked_add(v_floats))
+            .ok_or("overflow")?;
+        total_floats
+            .checked_mul(4)
+            .and_then(|v| v.checked_add(GMEV_HEADER_BYTES))
+            .ok_or_else(|| "overflow".to_string())
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < GMEV_HEADER_BYTES {
+            return Err(format!("GMEV too short: {} bytes", bytes.len()));
+        }
+        if &bytes[0..4] != GMEV_MAGIC {
+            return Err("GMEV invalid magic".into());
+        }
+        let mut r = ByteReader::new(bytes);
+        r.pos = 4;
+        let version = r.read_u32()?;
+        if version != GMEV_VERSION {
+            return Err(format!("GMEV unsupported version {version}"));
+        }
+        let obs_dim = r.read_u32()? as usize;
+        if obs_dim != OBS_DIM {
+            return Err(format!("GMEV obs_dim {obs_dim} != {OBS_DIM}"));
+        }
+        let num_actions = r.read_u32()? as usize;
+        if num_actions != NUM_ACTIONS {
+            return Err(format!("GMEV num_actions {num_actions} != {NUM_ACTIONS}"));
+        }
+        let hidden_dim = r.read_u32()? as usize;
+        if hidden_dim == 0 || hidden_dim > 4096 {
+            return Err(format!("GMEV invalid hidden_dim {hidden_dim}"));
+        }
+        let num_blocks = r.read_u32()? as usize;
+        if num_blocks > 32 {
+            return Err(format!("GMEV invalid num_blocks {num_blocks}"));
+        }
+        let flags = r.read_u32()?;
+        if flags != 0 {
+            return Err(format!("GMEV unsupported flags {flags}"));
+        }
+        let expected = Self::expected_byte_len(hidden_dim, num_blocks)?;
+        if bytes.len() != expected {
+            return Err(format!("GMEV byte len {} != expected {expected}", bytes.len()));
+        }
+
+        let obs_mean = r.read_f32_array::<OBS_DIM>()?;
+        let mut obs_std = r.read_f32_array::<OBS_DIM>()?;
+        for s in &mut obs_std {
+            if *s < OBS_STD_MIN {
+                *s = OBS_STD_MIN;
+            }
+        }
+        let in_w = r.read_f32_vec(hidden_dim * OBS_DIM)?;
+        let in_b = r.read_f32_vec(hidden_dim)?;
+        let in_ln_w = r.read_f32_vec(hidden_dim)?;
+        let in_ln_b = r.read_f32_vec(hidden_dim)?;
+
+        let mut blocks = Vec::with_capacity(num_blocks);
+        for _ in 0..num_blocks {
+            blocks.push(ResBlock {
+                ln_w: r.read_f32_vec(hidden_dim)?,
+                ln_b: r.read_f32_vec(hidden_dim)?,
+                fc1_w: r.read_f32_vec(hidden_dim * hidden_dim)?,
+                fc1_b: r.read_f32_vec(hidden_dim)?,
+                fc2_w: r.read_f32_vec(hidden_dim * hidden_dim)?,
+                fc2_b: r.read_f32_vec(hidden_dim)?,
+            });
+        }
+
+        let out_ln_w = r.read_f32_vec(hidden_dim)?;
+        let out_ln_b = r.read_f32_vec(hidden_dim)?;
+        let pi_w = r.read_f32_vec(NUM_ACTIONS * hidden_dim)?;
+        let pi_b = r.read_f32_array::<NUM_ACTIONS>()?;
+        let v_w = r.read_f32_vec(hidden_dim)?;
+        let v_b = r.read_f32_array::<1>()?[0];
+
+        Ok(Self {
+            hidden_dim,
+            num_blocks,
+            flags,
+            obs_mean,
+            obs_std,
+            in_w,
+            in_b,
+            in_ln_w,
+            in_ln_b,
+            blocks,
+            out_ln_w,
+            out_ln_b,
+            pi_w,
+            pi_b,
+            v_w,
+            v_b,
+        })
+    }
+
+    pub fn load_file(path: &Path) -> Result<Self, String> {
+        let bytes = fs::read(path).map_err(|e| format!("read '{}': {e}", path.display()))?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn forward(&self, obs: &[f32; OBS_DIM], mask: &[bool; NUM_ACTIONS]) -> GmevOutput {
+        let mut x_norm = [0.0f32; OBS_DIM];
+        for i in 0..OBS_DIM {
+            let v = (obs[i] - self.obs_mean[i]) / self.obs_std[i];
+            x_norm[i] = v.clamp(-OBS_CLIP, OBS_CLIP);
+        }
+        let h = self.hidden_dim;
+        if h <= STACK_HIDDEN_MAX {
+            let mut x_buf = [0.0f32; STACK_HIDDEN_MAX];
+            let mut t1_buf = [0.0f32; STACK_HIDDEN_MAX];
+            let mut t2_buf = [0.0f32; STACK_HIDDEN_MAX];
+            self.forward_with_scratch(&x_norm, mask, &mut x_buf[..h], &mut t1_buf[..h], &mut t2_buf[..h])
+        } else {
+            let mut x_buf = vec![0.0f32; h];
+            let mut t1_buf = vec![0.0f32; h];
+            let mut t2_buf = vec![0.0f32; h];
+            self.forward_with_scratch(&x_norm, mask, &mut x_buf, &mut t1_buf, &mut t2_buf)
+        }
+    }
+
+    fn forward_with_scratch(
+        &self,
+        x_norm: &[f32; OBS_DIM],
+        mask: &[bool; NUM_ACTIONS],
+        x: &mut [f32],
+        t1: &mut [f32],
+        t2: &mut [f32],
+    ) -> GmevOutput {
+        let h = self.hidden_dim;
+        linear_forward(&self.in_w, &self.in_b, x_norm, t1);
+        layer_norm(t1, &self.in_ln_w, &self.in_ln_b, x);
+        silu_inplace(x);
+
+        for blk in &self.blocks {
+            layer_norm(x, &blk.ln_w, &blk.ln_b, t1);
+            linear_forward(&blk.fc1_w, &blk.fc1_b, t1, t2);
+            silu_inplace(t2);
+            linear_forward(&blk.fc2_w, &blk.fc2_b, t2, t1);
+            for i in 0..h {
+                x[i] += t1[i];
+            }
+        }
+
+        layer_norm(x, &self.out_ln_w, &self.out_ln_b, t1);
+        let mut logits = [0.0f32; NUM_ACTIONS];
+        linear_forward(&self.pi_w, &self.pi_b, t1, &mut logits);
+        let value = dot_product(&self.v_w, t1) + self.v_b;
+        let (probs, best_action, top_k) = masked_softmax_and_rank(&logits, mask);
+        GmevOutput {
+            logits,
+            probs,
+            value,
+            best_action,
+            top_k,
+        }
+    }
+}
+
+#[inline(always)]
+fn dot_product(a: &[f32], b: &[f32]) -> f32 {
+    let ca = a.chunks_exact(8);
+    let cb = b.chunks_exact(8);
+    let ra = ca.remainder();
+    let rb = cb.remainder();
+    let mut acc = [0.0f32; 8];
+    for (va, vb) in ca.zip(cb) {
+        for k in 0..8 {
+            acc[k] += va[k] * vb[k];
+        }
+    }
+    let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    for (&x, &y) in ra.iter().zip(rb.iter()) {
+        sum += x * y;
+    }
+    sum
+}
+
+#[inline]
+fn linear_forward(w: &[f32], bias: &[f32], inp: &[f32], out: &mut [f32]) {
+    let in_dim = inp.len();
+    let out_dim = out.len();
+    let x_chunks = inp.chunks_exact(8);
+    let x_rem = x_chunks.remainder();
+    let rem_start = x_chunks.len() * 8;
+
+    let mut r = 0usize;
+    while r + 4 <= out_dim {
+        let base = r * in_dim;
+        let row0 = &w[base..base + in_dim];
+        let row1 = &w[base + in_dim..base + 2 * in_dim];
+        let row2 = &w[base + 2 * in_dim..base + 3 * in_dim];
+        let row3 = &w[base + 3 * in_dim..base + 4 * in_dim];
+
+        let mut a0 = [0.0f32; 8];
+        let mut a1 = [0.0f32; 8];
+        let mut a2 = [0.0f32; 8];
+        let mut a3 = [0.0f32; 8];
+
+        for ((((xv, v0), v1), v2), v3) in inp[..rem_start]
+            .chunks_exact(8)
+            .zip(row0[..rem_start].chunks_exact(8))
+            .zip(row1[..rem_start].chunks_exact(8))
+            .zip(row2[..rem_start].chunks_exact(8))
+            .zip(row3[..rem_start].chunks_exact(8))
+        {
+            for k in 0..8 {
+                let x = xv[k];
+                a0[k] += v0[k] * x;
+                a1[k] += v1[k] * x;
+                a2[k] += v2[k] * x;
+                a3[k] += v3[k] * x;
+            }
+        }
+        let red = |a: [f32; 8]| ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+        let mut s0 = red(a0);
+        let mut s1 = red(a1);
+        let mut s2 = red(a2);
+        let mut s3 = red(a3);
+        for (i, &x) in x_rem.iter().enumerate() {
+            let idx = rem_start + i;
+            s0 += row0[idx] * x;
+            s1 += row1[idx] * x;
+            s2 += row2[idx] * x;
+            s3 += row3[idx] * x;
+        }
+        out[r] = s0 + bias[r];
+        out[r + 1] = s1 + bias[r + 1];
+        out[r + 2] = s2 + bias[r + 2];
+        out[r + 3] = s3 + bias[r + 3];
+        r += 4;
+    }
+    while r < out_dim {
+        let row = &w[r * in_dim..(r + 1) * in_dim];
+        out[r] = dot_product(row, inp) + bias[r];
+        r += 1;
+    }
+}
+
+#[inline]
+fn layer_norm(inp: &[f32], weight: &[f32], bias: &[f32], out: &mut [f32]) {
+    let inv_n = 1.0f32 / (inp.len() as f32);
+    let mut sum = 0.0f32;
+    for &v in inp {
+        sum += v;
+    }
+    let mean = sum * inv_n;
+    let mut var_sum = 0.0f32;
+    for &v in inp {
+        let d = v - mean;
+        var_sum += d * d;
+    }
+    let inv_std = 1.0f32 / (var_sum * inv_n + LAYER_NORM_EPS).sqrt();
+    for i in 0..inp.len() {
+        out[i] = (inp[i] - mean) * inv_std * weight[i] + bias[i];
+    }
+}
+
+#[inline]
+fn silu_inplace(buf: &mut [f32]) {
+    for v in buf.iter_mut() {
+        let x = *v;
+        *v = x / (1.0f32 + (-x).exp());
+    }
+}
+
+fn masked_softmax_and_rank(
+    logits: &[f32; NUM_ACTIONS],
+    mask: &[bool; NUM_ACTIONS],
+) -> ([f32; NUM_ACTIONS], usize, Vec<RankedAction>) {
+    let any_legal = mask.iter().any(|&m| m);
+    let eff_mask = if any_legal { *mask } else { [true; NUM_ACTIONS] };
+
+    let mut max_logit = f32::NEG_INFINITY;
+    for a in 0..NUM_ACTIONS {
+        if eff_mask[a] && logits[a] > max_logit {
+            max_logit = logits[a];
+        }
+    }
+    let mut probs = [0.0f32; NUM_ACTIONS];
+    let mut exp_sum = 0.0f32;
+    for a in 0..NUM_ACTIONS {
+        if eff_mask[a] {
+            let e = (logits[a] - max_logit).exp();
+            probs[a] = e;
+            exp_sum += e;
+        }
+    }
+    if exp_sum > 0.0 && exp_sum.is_finite() {
+        let inv = 1.0f32 / exp_sum;
+        for a in 0..NUM_ACTIONS {
+            if eff_mask[a] {
+                probs[a] *= inv;
+            }
+        }
+    } else {
+        let cnt = eff_mask.iter().filter(|&&m| m).count().max(1) as f32;
+        for a in 0..NUM_ACTIONS {
+            if eff_mask[a] {
+                probs[a] = 1.0 / cnt;
+            }
+        }
+    }
+
+    let mut top_k = Vec::with_capacity(NUM_ACTIONS);
+    for a in 0..NUM_ACTIONS {
+        if eff_mask[a] {
+            top_k.push(RankedAction {
+                action: a,
+                name: ACTION_NAMES[a],
+                prob: probs[a],
+                logit: logits[a],
+            });
+        }
+    }
+    top_k.sort_by(|a, b| {
+        b.prob
+            .partial_cmp(&a.prob)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.logit.partial_cmp(&a.logit).unwrap_or(Ordering::Equal))
+            .then_with(|| a.action.cmp(&b.action))
+    });
+    let best = top_k.first().map(|r| r.action).unwrap_or(0);
+    (probs, best, top_k)
+}
+
+// ── Dynamic Weight Loader & Cache ────────────────────────────────────────────
+
+fn model_cache() -> &'static Mutex<HashMap<String, Option<Arc<GmevModel>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<GmevModel>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn candidate_weight_paths(key: &str) -> Vec<PathBuf> {
+    let base_dir = config_path().parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    match key {
+        "satono_cm24" => vec![
+            base_dir.join("trackside-gm-satono.bin"),
+            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints\satono_cm24\gm_ev_weights.bin"),
+        ],
+        _ => vec![
+            base_dir.join("trackside-gm-generalist.bin"),
+            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints\generalist\gm_ev_weights.bin"),
+        ],
+    }
+}
+
+pub fn reload_models() {
+    if let Ok(mut map) = model_cache().lock() {
+        map.clear();
+    }
+}
+
+fn load_cached_model(key: &str) -> Option<Arc<GmevModel>> {
+    if let Ok(map) = model_cache().lock() {
+        if let Some(cached) = map.get(key) {
+            return cached.clone();
+        }
+    }
+    let mut loaded = None;
+    for path in candidate_weight_paths(key) {
+        if path.is_file() {
+            match GmevModel::load_file(&path) {
+                Ok(m) => {
+                    crate::tools::log(&format!(
+                        "[sweepy-nn] Loaded '{key}' from {} (H={}, B={})",
+                        path.display(),
+                        m.hidden_dim,
+                        m.num_blocks
+                    ));
+                    loaded = Some(Arc::new(m));
+                    break;
+                }
+                Err(e) => {
+                    crate::tools::log(&format!(
+                        "[sweepy-nn] Failed loading '{}': {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    if let Ok(mut map) = model_cache().lock() {
+        map.insert(key.to_string(), loaded.clone());
+    }
+    loaded
+}
+
+pub fn resolve_profile_key(profile: &str, card_id: i64, mode_parent: bool) -> &'static str {
+    match profile {
+        "satono_cm24" => "satono_cm24",
+        "generalist" => "generalist",
+        _ => {
+            if !mode_parent && matches!(card_id, 106701 | 106702) {
+                "satono_cm24"
+            } else {
+                "generalist"
+            }
+        }
+    }
+}
+
+pub fn status_summary(profile: &str, card_id: i64, mode_parent: bool) -> (bool, String) {
+    let want = resolve_profile_key(profile, card_id, mode_parent);
+    if let Some(m) = load_cached_model(want) {
+        let lbl = if want == "satono_cm24" {
+            "Satono CM24 Specialist"
+        } else {
+            "Generalist (Ace+Parent)"
+        };
+        return (
+            true,
+            format!("Trained NN active: {lbl} (H={}, {}B, ~0.15ms)", m.hidden_dim, m.num_blocks),
+        );
+    }
+    let fallback = if want == "satono_cm24" { "generalist" } else { "satono_cm24" };
+    if let Some(m) = load_cached_model(fallback) {
+        return (
+            true,
+            format!("Trained NN active (fallback: {fallback}, H={}, {}B)", m.hidden_dim, m.num_blocks),
+        );
+    }
+    (
+        false,
+        "Trained NN weights missing (place trackside-gm-generalist.bin next to DLL; falling back to Local EV)".into(),
+    )
+}
+
+// ── Live Feature Extractor (`OBS_DIM = 168`, `NUM_ACTIONS = 11`) ─────────────
+
+fn j_i64_opt(v: Option<&J>) -> Option<i64> {
+    v.and_then(|x| {
+        x.as_i64()
+            .or_else(|| x.as_u64().map(|u| u as i64))
+            .or_else(|| x.as_f64().map(|f| f as i64))
+            .or_else(|| x.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    })
+}
+
+fn j_f32_opt(v: Option<&J>) -> Option<f32> {
+    v.and_then(|x| {
+        x.as_f64()
+            .map(|f| f as f32)
+            .or_else(|| x.as_i64().map(|i| i as f32))
+            .or_else(|| x.as_u64().map(|u| u as f32))
+            .or_else(|| x.as_str().and_then(|s| s.trim().parse::<f32>().ok()))
+    })
+}
+
+fn turns_until_summer(turn: i64) -> i64 {
+    if turn < 37 {
+        37 - turn
+    } else if turn <= 40 {
+        0
+    } else if turn < 61 {
+        61 - turn
+    } else {
+        0
+    }
+}
+
+fn turns_until_red_anchor(turn: i64) -> i64 {
+    for anchor in RED_ANCHOR_TURNS {
+        if turn <= anchor {
+            return anchor - turn;
+        }
+    }
+    0
+}
+
+fn command_info_array<'a>(state: &'a J) -> Option<&'a Vec<J>> {
+    state
+        .get("home_info")
+        .and_then(|h| h.get("command_info_array"))
+        .and_then(|v| v.as_array())
+        .or_else(|| {
+            state
+                .get("venus_data_set")
+                .and_then(|h| h.get("command_info_array"))
+                .and_then(|v| v.as_array())
+        })
+        .or_else(|| {
+            state
+                .get("live_data_set")
+                .and_then(|h| h.get("command_info_array"))
+                .and_then(|v| v.as_array())
+        })
+        .or_else(|| state.get("command_info_array").and_then(|v| v.as_array()))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Shard {
+    color_idx: usize,
+    double: bool,
+}
+
+#[derive(Debug, Default)]
+struct GmPyramidObs {
+    levels: [i64; 3],
+    active_goddess: Option<usize>,
+    ready_burst: Option<usize>,
+    bottom_count: usize,
+    slot1: Option<usize>,
+    slot5: Option<usize>,
+    command_shards: BTreeMap<i64, Shard>,
+}
+
+fn spirit_id_to_color_idx(sid: i64) -> Option<usize> {
+    match sid {
+        9040 | 1..=8 => Some(0),
+        9041 | 9..=16 => Some(1),
+        9042 | 17..=24 => Some(2),
+        _ => None,
+    }
+}
+
+fn parse_gm_pyramid_obs(state: &J) -> GmPyramidObs {
+    let mut pyr = GmPyramidObs::default();
+    let Some(venus) = state.get("venus_data_set").and_then(|v| v.as_object()) else {
+        return pyr;
+    };
+    if let Some(arr) = venus.get("venus_chara_info_array").and_then(|v| v.as_array()) {
+        for row in arr {
+            let gid = j_i64(row.get("chara_id"));
+            let lvl = j_i64(row.get("venus_level"));
+            match gid {
+                9040 => pyr.levels[0] = lvl,
+                9041 => pyr.levels[1] = lvl,
+                9042 => pyr.levels[2] = lvl,
+                _ => {}
+            }
+        }
+    }
+    if let Some(arr) = venus
+        .get("venus_spirit_active_effect_info_array")
+        .and_then(|v| v.as_array())
+    {
+        for eff in arr {
+            let gid = j_i64(eff.get("chara_id").or_else(|| eff.get("spirit_id")));
+            if let Some(ci) = spirit_id_to_color_idx(gid) {
+                pyr.active_goddess = Some(ci);
+                break;
+            }
+        }
+    }
+    let mut bottom_slots: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut apex_color: Option<usize> = None;
+    if let Some(arr) = venus.get("spirit_info_array").and_then(|v| v.as_array()) {
+        for sp in arr {
+            let snum = j_i64(sp.get("spirit_num"));
+            let sid = j_i64(sp.get("spirit_id"));
+            if let Some(ci) = spirit_id_to_color_idx(sid) {
+                if (1..=8).contains(&snum) {
+                    bottom_slots.insert(snum, ci);
+                } else if snum == 15 {
+                    apex_color = Some(ci);
+                }
+            }
+        }
+    }
+    pyr.bottom_count = bottom_slots.len();
+    let mut counts = [0usize; 3];
+    for &ci in bottom_slots.values() {
+        counts[ci] += 1;
+    }
+    pyr.slot1 = bottom_slots.get(&1).copied();
+    pyr.slot5 = bottom_slots.get(&5).copied();
+    if pyr.active_goddess.is_none() && (apex_color.is_some() || pyr.bottom_count >= 8) {
+        if let Some(ac) = apex_color {
+            pyr.ready_burst = Some(ac);
+        } else if let (Some(s1), Some(s5)) = (pyr.slot1, pyr.slot5) {
+            pyr.ready_burst = Some(if s1 == s5 || counts[s1] >= counts[s5] { s1 } else { s5 });
+        }
+    }
+    for val in venus.values() {
+        let Some(arr) = val.as_array() else { continue };
+        for row in arr {
+            let Some(obj) = row.as_object() else { continue };
+            let (Some(cid_v), Some(sid_v)) = (obj.get("command_id"), obj.get("spirit_id")) else {
+                continue;
+            };
+            let cid = j_i64(Some(cid_v));
+            let sid = j_i64(Some(sid_v));
+            if let Some(ci) = spirit_id_to_color_idx(sid) {
+                let is_double = j_i64(obj.get("is_boost")) > 0
+                    || j_i64(obj.get("boost_flag")) > 0
+                    || j_i64(obj.get("spirit_num")) >= 2;
+                pyr.command_shards.insert(cid, Shard { color_idx: ci, double: is_double });
+            }
+        }
+    }
+    pyr
+}
+
+fn known_trainee_growth_pct(card_id: i64) -> Option<[f32; 5]> {
+    match card_id {
+        106702 => Some([15.0, 15.0, 0.0, 0.0, 0.0]), // NY Satono Diamond (+15% Spd / +15% Sta)
+        106701 => Some([0.0, 15.0, 0.0, 0.0, 15.0]), // Base Satono Diamond (+15% Sta / +15% Wit)
+        100401 => Some([10.0, 0.0, 0.0, 0.0, 20.0]), // Maruzensky (+10% Spd / +20% Wit)
+        100402 => Some([15.0, 0.0, 0.0, 0.0, 15.0]), // Summer Maruzensky (+15% Spd / +15% Wit)
+        105001 => Some([10.0, 0.0, 0.0, 20.0, 0.0]), // Narita Taishin (+10% Spd / +20% Gut)
+        100602 => Some([15.0, 15.0, 0.0, 0.0, 0.0]), // Xmas Oguri Cap (+15% Spd / +15% Sta)
+        _ => None,
+    }
+}
+
+fn extract_growth_rates_pct(chara: Option<&J>) -> [f32; 5] {
+    let Some(c) = chara else {
+        return [6.0; 5];
+    };
+    for key in ["growth_rate", "growth_rate_array", "growth_rates"] {
+        if let Some(val) = c.get(key) {
+            if let Some(arr) = val.as_array() {
+                if arr.len() >= 5 {
+                    let mut out = [0.0f32; 5];
+                    for i in 0..5 {
+                        out[i] = j_f32_opt(arr.get(i)).unwrap_or(0.0).clamp(0.0, 30.0);
+                    }
+                    return out;
+                }
+            }
+        }
+    }
+    let cid = j_i64(c.get("card_id"));
+    if let Some(g) = known_trainee_growth_pct(cid) {
+        return g;
+    }
+    [6.0; 5]
+}
+
+fn is_g1_program_id(pid: i64) -> bool {
+    matches!(
+        pid,
+        1..=5
+            | 73..=81
+            | 162..=168
+            | 623..=625
+            | 1022..=1027
+            | 1071..=1073
+            | 1076
+            | 1079..=1089
+            | 1095
+            | 1097..=1101
+            | 1104
+            | 1106..=1118
+            | 1132..=1134
+            | 1139..=1141
+            | 2001..=2041
+            | 2101..=2141
+            | 2201..=2241
+            | 2301..=2341
+            | 2401..=2441
+            | 2501..=2541
+            | 2701..=2741
+            | 2801..=2882
+    )
+}
+
+fn count_g1_wins(state: &J) -> usize {
+    let Some(arr) = state.get("race_history").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    arr.iter()
+        .filter(|row| {
+            if j_i64(row.get("result_rank")) != 1 {
+                return false;
+            }
+            let explicit_g1 = match row.get("grade") {
+                Some(J::String(s)) => s.eq_ignore_ascii_case("G1"),
+                Some(v) => j_i64(Some(v)) == 100,
+                None => false,
+            };
+            explicit_g1 || is_g1_program_id(j_i64(row.get("program_id")))
+        })
+        .count()
+}
+
+fn write_shard(obs: &mut [f32; OBS_DIM], offset: usize, shard: Option<Shard>) {
+    if let Some(sh) = shard {
+        if sh.color_idx < 3 {
+            obs[offset + sh.color_idx] = 1.0;
+        }
+        if sh.double {
+            obs[offset + 3] = 1.0;
+        }
+    }
+}
+
+#[derive(Default)]
+struct FacObs {
+    present: bool,
+    enabled: bool,
+    gains: [i64; 5],
+    sp: i64,
+    energy: i64,
+    fail_pct: i64,
+    partners_count: usize,
+    unbonded_partners: usize,
+    has_ancestors: bool,
+    rainbow_count: usize,
+    shard: Option<Shard>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_obs_and_mask(
+    state: &J,
+    turn: i64,
+    target_stats: [i64; 5],
+    target_goddess: [i64; 3],
+    prefer_red_anchors: bool,
+    mode_parent_farmer: bool,
+    is_scheduled_race: bool,
+    best_vol_race_grade: f32,
+) -> ([f32; OBS_DIM], [bool; NUM_ACTIONS]) {
+    let mut obs = [0.0f32; OBS_DIM];
+    let mut mask = [false; NUM_ACTIONS];
+
+    let chara = state.get("chara_info");
+    let turn = if turn > 0 {
+        turn
+    } else {
+        j_i64(chara.and_then(|c| c.get("turn"))).max(1)
+    };
+    let is_summer = is_summer_turn(turn);
+
+    let mut eval_by_partner: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut deck_partner_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut anc_pos: Option<i64> = None;
+
+    if let Some(arr) = chara.and_then(|c| c.get("support_card_array")).and_then(|v| v.as_array()) {
+        for (idx, row) in arr.iter().enumerate() {
+            let pos = j_i64(row.get("position"));
+            let eff_pos = if pos > 0 { pos } else { (idx + 1) as i64 };
+            if j_i64(row.get("support_card_id")) == ANCESTORS_SUPPORT_CARD_ID {
+                anc_pos = Some(eff_pos);
+            }
+            if (1..=6).contains(&eff_pos) {
+                deck_partner_ids.insert(eff_pos);
+            }
+        }
+    }
+    if let Some(arr) = chara.and_then(|c| c.get("evaluation_info_array")).and_then(|v| v.as_array()) {
+        for row in arr {
+            let pid = j_i64(row.get("target_id")).max(j_i64(row.get("training_partner_id")));
+            if pid > 0 {
+                eval_by_partner.insert(pid, j_i64(row.get("evaluation")));
+                if (1..=6).contains(&pid) {
+                    deck_partner_ids.insert(pid);
+                }
+            }
+        }
+    }
+
+    let anc = gemini::detect_ancestors_state(state);
+    let pyr = parse_gm_pyramid_obs(state);
+    let bad_list = gemini::extract_bad_conditions(state);
+    let has_bad_cond = !bad_list.is_empty();
+    let has_practice_poor = bad_list.iter().any(|&s| s == "Practice Poor");
+    let consec_races = gemini::consecutive_races_before(state, turn);
+    let g1_wins = count_g1_wins(state);
+
+    let mut facs: [FacObs; 5] = Default::default();
+    let mut any_fac_row = false;
+    let mut all_fac_disabled = true;
+
+    if let Some(cmd_arr) = command_info_array(state) {
+        for cmd in cmd_arr {
+            let cid = j_i64(cmd.get("command_id"));
+            let (fac_idx, is_sum_cmd) = match cid {
+                101 => (0usize, false),
+                105 => (1, false),
+                102 => (2, false),
+                103 => (3, false),
+                106 => (4, false),
+                601 => (0, true),
+                602 => (1, true),
+                603 => (2, true),
+                604 => (3, true),
+                605 => (4, true),
+                _ => continue,
+            };
+            if facs[fac_idx].present && is_sum_cmd != is_summer {
+                continue;
+            }
+            any_fac_row = true;
+            let enabled = cmd
+                .get("is_enable")
+                .and_then(|v| j_i64_opt(Some(v)))
+                .map(|v| v != 0)
+                .unwrap_or(true);
+            if enabled {
+                all_fac_disabled = false;
+            }
+            let mut gains = [0i64; 5];
+            let mut sp = 0i64;
+            let mut energy = 0i64;
+            if let Some(arr) = cmd.get("params_inc_dec_info_array").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let t = j_i64(item.get("target_type"));
+                    let v = j_i64(item.get("value"));
+                    match t {
+                        1..=5 => gains[(t - 1) as usize] += v,
+                        30 => sp += v,
+                        10 => energy += v,
+                        _ => {}
+                    }
+                }
+            }
+            let partners_vec: Vec<i64> = cmd
+                .get("training_partner_array")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().map(|x| j_i64(Some(x))).filter(|&p| p > 0).collect())
+                .unwrap_or_default();
+            let mut unbonded = 0usize;
+            let mut bonded_non_anc = 0usize;
+            for &pid in &partners_vec {
+                if let Some(b) = eval_by_partner.get(&pid).copied() {
+                    if b < 80 {
+                        unbonded += 1;
+                    } else if (1..=6).contains(&pid) && anc_pos != Some(pid) {
+                        bonded_non_anc += 1;
+                    }
+                } else if (1..=6).contains(&pid) {
+                    unbonded += 1;
+                }
+            }
+            let has_ancestors = anc_pos.map(|ap| partners_vec.contains(&ap)).unwrap_or(false);
+            let rainbow_count = if bonded_non_anc > 0 {
+                let primary_gain = gains[fac_idx];
+                let thresh = if fac_idx == 4 { 15 } else { 22 };
+                if primary_gain >= thresh {
+                    bonded_non_anc.min((primary_gain / thresh) as usize)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            facs[fac_idx] = FacObs {
+                present: true,
+                enabled,
+                gains,
+                sp,
+                energy,
+                fail_pct: j_i64(cmd.get("failure_rate")),
+                partners_count: partners_vec.len(),
+                unbonded_partners: unbonded,
+                has_ancestors,
+                rainbow_count,
+                shard: pyr.command_shards.get(&cid).copied(),
+            };
+        }
+    }
+
+    let is_mandatory_race = (any_fac_row && all_fac_disabled)
+        || (!any_fac_row && j_i64(chara.and_then(|c| c.get("race_program_id"))) > 0);
+
+    let vital = j_i64(chara.and_then(|c| c.get("vital"))).max(0);
+    let max_vital = j_i64(chara.and_then(|c| c.get("max_vital"))).max(100);
+    let mood = j_i64_opt(chara.and_then(|c| c.get("motivation"))).unwrap_or(3);
+    let skill_points = j_i64(chara.and_then(|c| c.get("skill_point"))).max(0);
+
+    obs[0] = turn as f32 / 78.0;
+    obs[1] = (78 - turn).max(0) as f32 / 78.0;
+    obs[2] = if is_summer { 1.0 } else { 0.0 };
+    obs[3] = turns_until_summer(turn) as f32 / 24.0;
+    obs[4] = vital as f32 / max_vital as f32;
+    obs[5] = max_vital as f32 / 120.0;
+    obs[6] = (mood.clamp(1, 5) - 1) as f32 / 4.0;
+    obs[7] = (skill_points as f32 / 2500.0).min(1.5);
+    obs[8] = (consec_races as f32 / 4.0).min(1.5);
+    obs[9] = if has_bad_cond { 1.0 } else { 0.0 };
+    obs[10] = if has_practice_poor { 1.0 } else { 0.0 };
+    obs[11] = if anc.outing_unlocked { 1.0 } else { 0.0 };
+    obs[12] = if anc.passion_active { 1.0 } else { 0.0 };
+    obs[13] = anc.dates_remaining.unwrap_or(0) as f32 / 5.0;
+    obs[14] = if is_mandatory_race { 1.0 } else { 0.0 };
+    obs[15] = if is_scheduled_race { 1.0 } else { 0.0 };
+
+    let cur_stats = gemini::current_stats_arr(state);
+    let caps = gemini::max_stats_arr(state);
+    let mut fac_levels = [1i64; 5];
+    if let Some(arr) = chara.and_then(|c| c.get("training_level_info_array")).and_then(|v| v.as_array()) {
+        for row in arr {
+            let cid = j_i64(row.get("command_id"));
+            let lv = j_i64(row.get("level")).max(1);
+            let idx = match cid {
+                101 | 601 => Some(0),
+                105 | 602 => Some(1),
+                102 | 603 => Some(2),
+                103 | 604 => Some(3),
+                106 | 605 => Some(4),
+                _ => None,
+            };
+            if let Some(i) = idx {
+                fac_levels[i] = lv;
+            }
+        }
+    }
+    let growth_pct = extract_growth_rates_pct(chara);
+
+    for i in 0..5 {
+        obs[16 + i] = cur_stats[i] as f32 / 1600.0;
+        obs[21 + i] = (caps[i] - cur_stats[i]).max(0) as f32 / 1600.0;
+        obs[26 + i] = (target_stats[i] - cur_stats[i]).clamp(-400, 1600) as f32 / 1600.0;
+        obs[31 + i] = (fac_levels[i].clamp(1, 5) - 1) as f32 / 4.0;
+        obs[36 + i] = growth_pct[i] / 30.0;
+        obs[41 + i] = target_stats[i] as f32 / 1600.0;
+    }
+    for g in 0..3 {
+        obs[46 + g] = target_goddess[g] as f32 / 5.0;
+        obs[52 + g] = pyr.levels[g] as f32 / 5.0;
+        obs[55 + g] = (target_goddess[g] - pyr.levels[g]).max(0) as f32 / 5.0;
+    }
+    obs[49] = if prefer_red_anchors { 1.0 } else { 0.0 };
+    obs[50] = if mode_parent_farmer { 1.0 } else { 0.0 };
+    obs[51] = (g1_wins as f32 / 20.0).min(1.5);
+
+    obs[58] = pyr.bottom_count as f32 / 8.0;
+    if let Some(ag) = pyr.active_goddess {
+        obs[59 + ag] = 1.0;
+    }
+    if let Some(rb) = pyr.ready_burst {
+        obs[62 + rb] = 1.0;
+    }
+    if let Some(s1) = pyr.slot1 {
+        obs[65 + s1] = 1.0;
+    }
+    if let Some(s5) = pyr.slot5 {
+        obs[68 + s5] = 1.0;
+    }
+    obs[71] = turns_until_red_anchor(turn) as f32 / 24.0;
+
+    for f in 0..5 {
+        let base = 72 + f * 16;
+        let fd = &facs[f];
+        if fd.present {
+            for i in 0..5 {
+                obs[base + i] = fd.gains[i] as f32 / 100.0;
+            }
+            obs[base + 5] = fd.sp as f32 / 40.0;
+            obs[base + 6] = fd.energy as f32 / 30.0;
+            obs[base + 7] = fd.fail_pct as f32 / 100.0;
+            obs[base + 8] = fd.partners_count as f32 / 5.0;
+            obs[base + 9] = fd.unbonded_partners as f32 / 5.0;
+            obs[base + 10] = if fd.has_ancestors { 1.0 } else { 0.0 };
+            obs[base + 11] = fd.rainbow_count as f32 / 3.0;
+            write_shard(&mut obs, base + 12, fd.shard);
+        }
+    }
+
+    let rest_shard = if is_summer {
+        pyr.command_shards.get(&304).or_else(|| pyr.command_shards.get(&901)).copied()
+    } else {
+        pyr.command_shards.get(&701).copied()
+    };
+    write_shard(&mut obs, 152, rest_shard);
+
+    let outing_shard = if is_summer {
+        None
+    } else {
+        pyr.command_shards
+            .get(&390)
+            .or_else(|| pyr.command_shards.get(&301))
+            .or_else(|| pyr.command_shards.get(&302))
+            .or_else(|| pyr.command_shards.get(&303))
+            .copied()
+    };
+    write_shard(&mut obs, 156, outing_shard);
+    write_shard(&mut obs, 160, pyr.command_shards.get(&401).copied());
+
+    if !deck_partner_ids.is_empty() {
+        let mut bond_sum = 0i64;
+        let mut ge80 = 0usize;
+        for pid in &deck_partner_ids {
+            let b = eval_by_partner.get(pid).copied().unwrap_or(0);
+            bond_sum += b;
+            if b >= 80 {
+                ge80 += 1;
+            }
+        }
+        let n = deck_partner_ids.len() as f32;
+        obs[164] = (bond_sum as f32 / n) / 100.0;
+        obs[165] = ge80 as f32 / n;
+    }
+
+    let clamped_grade = best_vol_race_grade.clamp(0.0, 1.0);
+    obs[166] = clamped_grade;
+
+    let cmd_enabled = |cid: i64| -> bool {
+        find_command_row(state, cid)
+            .and_then(|r| r.get("is_enable"))
+            .and_then(|v| j_i64_opt(Some(v)))
+            .map(|v| v != 0)
+            .unwrap_or(true)
+    };
+
+    if is_mandatory_race {
+        mask[9] = true;
+    } else {
+        for f in 0..5 {
+            mask[f] = facs[f].present && facs[f].enabled;
+        }
+        mask[5] = cmd_enabled(if is_summer { 304 } else { 701 });
+        if !is_summer {
+            mask[6] = anc.outing_unlocked && anc.dates_remaining.unwrap_or(0) > 0 && cmd_enabled(390);
+            mask[7] = cmd_enabled(301);
+            mask[8] = has_bad_cond && cmd_enabled(801);
+        }
+        let race_ok = cmd_enabled(401);
+        mask[9] = if turn < 13 || !race_ok {
+            false
+        } else if is_scheduled_race {
+            true
+        } else {
+            !is_summer && turn <= 72 && clamped_grade > 0.0
+        };
+    }
+    mask[10] = pyr.ready_burst.is_some() && pyr.active_goddess.is_none();
+    obs[167] = if mask[9] { 1.0 } else { 0.0 };
+
+    (obs, mask)
+}
+
+// ── Main Decision Entry Point (`0.15 ms` Trained NN + Safe Fallback) ─────────
+
+fn action_to_decision_json(
+    action: usize,
+    state: &J,
+    turn: i64,
+    is_summer: bool,
+    is_mandatory: bool,
+    sched_pid: Option<i64>,
+    top_vol_pid: Option<i64>,
+    run_style: i64,
+) -> Option<J> {
+    match action {
+        0..=4 => {
+            let cid = match (action, is_summer) {
+                (0, false) => 101,
+                (1, false) => 105,
+                (2, false) => 102,
+                (3, false) => 103,
+                (4, false) => 106,
+                (0, true) => 601,
+                (1, true) => 602,
+                (2, true) => 603,
+                (3, true) => 604,
+                _ => 605,
+            };
+            Some(json!({
+                "op": "rpc_step",
+                "params": {
+                    "endpoint": "/single_mode/exec_command",
+                    "payload": { "command_id": cid }
+                }
+            }))
+        }
+        5 => Some(json!({
+            "op": "rpc_step",
+            "params": {
+                "endpoint": "/single_mode/exec_command",
+                "payload": { "command_id": if is_summer { 304 } else { 701 } }
+            }
+        })),
+        6 => Some(json!({
+            "op": "rpc_step",
+            "params": {
+                "endpoint": "/single_mode/exec_command",
+                "payload": { "command_id": 390, "select_id": 0 }
+            }
+        })),
+        7 => Some(json!({
+            "op": "rpc_step",
+            "params": {
+                "endpoint": "/single_mode/exec_command",
+                "payload": { "command_id": 301 }
+            }
+        })),
+        8 => Some(json!({
+            "op": "rpc_step",
+            "params": {
+                "endpoint": "/single_mode/exec_command",
+                "payload": { "command_id": 801 }
+            }
+        })),
+        9 => {
+            if is_mandatory {
+                let (pid, target_rank) = mandatory_goal_race_on_turn(state, turn)
+                    .map(|(p, _, r)| (p, r))
+                    .unwrap_or((j_i64(state.get("chara_info").and_then(|c| c.get("race_program_id"))), 18));
+                Some(json!({
+                    "op": "race_macro",
+                    "params": {
+                        "phase": "entry",
+                        "program_id": pid,
+                        "mandatory": true,
+                        "target_rank": target_rank,
+                        "running_style": run_style,
+                    }
+                }))
+            } else if let Some(pid) = sched_pid.or(top_vol_pid) {
+                Some(json!({
+                    "op": "race_macro",
+                    "params": {
+                        "phase": "entry",
+                        "program_id": pid,
+                        "mandatory": false,
+                        "target_rank": if sched_pid.is_some() { 1 } else { 18 },
+                        "running_style": run_style,
+                    }
+                }))
+            } else {
+                None
+            }
+        }
+        10 => Some(json!({
+            "op": "rpc_step",
+            "params": {
+                "endpoint": "/single_mode_venus/spirit_use",
+                "payload": {}
+            }
+        })),
+        _ => None,
+    }
+}
+
+/// Evaluate any career state using the trained `GMEV` v1 Neural Network on Grand Masters
+/// Home turns, falling back seamlessly to `local_ev::decide` for events, race macros,
+/// finish screens, non-GM scenarios, or missing `.bin` weights.
+pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDecision {
+    // Non-GM or non-Home interactive screens (events, race start/end, finish, minigame) -> local_ev
+    let chara = state.get("chara_info");
+    let playing_state = j_i64(chara.and_then(|c| c.get("playing_state")));
+    let is_event = state
+        .get("unchecked_event_array")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let in_race_or_finish = state.get("single_mode_finish_common").map(|v| v.is_object()).unwrap_or(false)
+        || state.get("single_mode_factor_select_common").map(|v| v.is_object()).unwrap_or(false)
+        || state.get("race_start_info").map(|v| v.is_object()).unwrap_or(false)
+        || state.get("race_reward_info").map(|v| v.is_object()).unwrap_or(false)
+        || state
+            .get("venus_data_set")
+            .and_then(|v| v.get("race_start_info").or_else(|| v.get("race_reward_info")))
+            .map(|v| v.is_object())
+            .unwrap_or(false)
+        || matches!(playing_state, 2 | 3 | 4 | 6 | 10)
+        || turn > 78;
+
+    if scen_id != 5 || is_event || in_race_or_finish {
+        return local_ev::decide(state, scen_id, turn, cfg);
+    }
+
+    let card_id = j_i64(chara.and_then(|c| c.get("card_id")));
+    let mode_parent = cfg.mode == "parent_farmer";
+    let want_key = resolve_profile_key(&cfg.nn_model_profile, card_id, mode_parent);
+    let (model, used_key) = if let Some(m) = load_cached_model(want_key) {
+        (m, want_key)
+    } else {
+        let fb = if want_key == "satono_cm24" { "generalist" } else { "satono_cm24" };
+        if let Some(m) = load_cached_model(fb) {
+            (m, fb)
+        } else {
+            return local_ev::decide(state, scen_id, turn, cfg);
+        }
+    };
+
+    let bp = &cfg.strategy_coach.blueprint;
+    let sched_pid = scheduled_race_for_turn(state, turn, cfg).ok().flatten();
+    let vol_races = available_voluntary_races(state, turn);
+    let top_vol_pid = vol_races.first().map(|r| r.program_id);
+    let best_vol_grade = vol_races
+        .first()
+        .map(|r| match r.grade.as_str() {
+            "G1" => 1.0f32,
+            "G2" => 0.66f32,
+            "G3" => 0.33f32,
+            _ => 0.0f32,
+        })
+        .unwrap_or(0.0);
+
+    let (obs, mut mask) = extract_obs_and_mask(
+        state,
+        turn,
+        bp.target_stats,
+        bp.target_goddess_levels,
+        bp.prefer_red_anchors,
+        mode_parent,
+        sched_pid.is_some(),
+        best_vol_grade,
+    );
+
+    // Guard: if a [SCHED] race is pending and a non-Red burst is ready, mask out Wisdom so
+    // the NN never wastes a training-only Blue/Yellow burst on a scheduled race turn!
+    let is_mandatory = obs[14] > 0.5;
+    if sched_pid.is_some() && mask[10] && obs[62] < 0.5 {
+        mask[10] = false;
+    }
+
+    // If board has zero legal home actions (e.g. unexpected screen), fall back cleanly
+    if !mask.iter().any(|&m| m) {
+        return local_ev::decide(state, scen_id, turn, cfg);
+    }
+
+    let out = model.forward(&obs, &mask);
+    let is_summer = is_summer_turn(turn);
+    let run_style = best_running_style(state);
+
+    let chosen_dec = out.top_k.iter().find_map(|ra| {
+        action_to_decision_json(
+            ra.action,
+            state,
+            turn,
+            is_summer,
+            is_mandatory,
+            sched_pid,
+            top_vol_pid,
+            run_style,
+        )
+    });
+
+    let Some(decision) = chosen_dec else {
+        return local_ev::decide(state, scen_id, turn, cfg);
+    };
+
+    let close_call = if out.top_k.len() >= 2 {
+        (out.top_k[0].prob - out.top_k[1].prob) <= 0.25
+    } else {
+        false
+    };
+
+    let tag_lbl = if used_key == "satono_cm24" {
+        "Satono-CM24"
+    } else {
+        "Generalist"
+    };
+    let candidates: Vec<EvCandidate> = out
+        .top_k
+        .iter()
+        .take(5)
+        .map(|ra| EvCandidate {
+            key: ra.name.into(),
+            ev: (ra.prob * 100.0) as f64,
+            summary: format!(
+                "P={:.1}% (logit {:+.2}) | V(s)={:+.2} [{tag_lbl}]",
+                ra.prob * 100.0,
+                ra.logit,
+                out.value
+            ),
+        })
+        .collect();
+
+    LocalDecision {
+        decision,
+        candidates,
+        close_call,
+        engine_tag: format!("nn_ev_{used_key}"),
+        projected_value: Some(out.value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_real_exported_gmev_weights_if_present_and_runs_inference() {
+        let p = PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints\satono_cm24\gm_ev_weights.bin");
+        if !p.is_file() {
+            return;
+        }
+        let m = GmevModel::load_file(&p).expect("load satono_cm24 GMEV");
+        assert_eq!(m.hidden_dim, 384);
+        assert_eq!(m.num_blocks, 3);
+        let obs = [0.5f32; OBS_DIM];
+        let mask = [true, true, true, true, true, true, false, true, false, false, false];
+        let out = m.forward(&obs, &mask);
+        assert!(out.value.is_finite());
+        assert!(mask[out.best_action]);
+        let p_sum: f32 = out.probs.iter().sum();
+        assert!((p_sum - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn resolve_profile_auto_picks_satono_for_106702_ace_and_generalist_for_parent() {
+        assert_eq!(resolve_profile_key("auto", 106702, false), "satono_cm24");
+        assert_eq!(resolve_profile_key("auto", 106702, true), "generalist");
+        assert_eq!(resolve_profile_key("auto", 100401, false), "generalist");
+        assert_eq!(resolve_profile_key("generalist", 106702, false), "generalist");
+        assert_eq!(resolve_profile_key("satono_cm24", 100401, false), "satono_cm24");
+    }
+}

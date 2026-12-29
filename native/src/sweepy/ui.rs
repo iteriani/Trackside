@@ -202,18 +202,53 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
 
     ui.dummy([0.0, 6.0]);
 
-    // Brain Engine selector: Sweepy RL (server) vs Local EV Heuristic (0ms offline + AGY Coach)
-    let eng_idx = if cfg.brain_engine == "local_ev" { 1 } else { 0 };
+    // Brain Engine selector: Trained NN (0.15ms offline RL) vs Local EV Heuristic vs Sweepy RL (Server)
+    let eng_idx = match cfg.brain_engine.as_str() {
+        "nn_ev" => 0,
+        "local_ev" => 1,
+        _ => 2,
+    };
     ui.text_colored(DIM, "Brain Engine:");
     if let Some(pick) = chip_choice(
         ui,
         "##sw_engine",
-        &["Sweepy RL (Server)", "Local EV (0ms Offline)"],
+        &["Trained NN (0.15ms)", "Local EV", "Sweepy Server"],
         eng_idx,
     ) {
-        let nxt = if pick == 1 { "local_ev" } else { "sweepy_rl" };
+        let nxt = match pick {
+            0 => "nn_ev",
+            1 => "local_ev",
+            _ => "sweepy_rl",
+        };
         update_config(|c| c.brain_engine = nxt.into(), false, false);
         reask_now();
+    }
+    if cfg.brain_engine == "nn_ev" {
+        let prof_idx = match cfg.nn_model_profile.as_str() {
+            "generalist" => 1,
+            "satono_cm24" => 2,
+            _ => 0,
+        };
+        ui.text_colored(DIM, "Trained NN Weights:");
+        if let Some(pick) = chip_choice(
+            ui,
+            "##sw_nn_prof",
+            &["Auto (106702->Satono)", "Generalist", "Satono CM24"],
+            prof_idx,
+        ) {
+            let nxt = match pick {
+                1 => "generalist",
+                2 => "satono_cm24",
+                _ => "auto",
+            };
+            update_config(|c| c.nn_model_profile = nxt.into(), false, false);
+            reask_now();
+        }
+        ui.same_line();
+        if btn(ui, "##sw_nn_reload", "Reload .bin") {
+            crate::sweepy::nn_ev::reload_models();
+            reask_now();
+        }
     }
     ui.dummy([0.0, 4.0]);
 
@@ -257,7 +292,14 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
 
     // API Key row (only needed for Sweepy RL Server engine)
     let Ok(mut st) = ui_state().lock() else { return };
-    if cfg.brain_engine == "local_ev" {
+    if cfg.brain_engine == "nn_ev" {
+        let (ok, msg) = crate::sweepy::nn_ev::status_summary(
+            &cfg.nn_model_profile,
+            snap.telemetry.card_id,
+            cfg.mode == "parent_farmer",
+        );
+        status_dot(ui, if ok { GOOD } else { WARN }, &msg);
+    } else if cfg.brain_engine == "local_ev" {
         status_dot(
             ui,
             GOOD,

@@ -38,6 +38,8 @@ pub struct LocalDecision {
     pub decision: J,
     pub candidates: Vec<EvCandidate>,
     pub close_call: bool,
+    pub engine_tag: String,
+    pub projected_value: Option<f32>,
 }
 
 /// Concave energy continuation utility `U(e)` calibrated to Umamusume's fail-rate cliff (~50% EN).
@@ -424,6 +426,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             decision: json!({"op": "terminal_finish", "params": {}}),
             candidates: Vec::new(),
             close_call: false,
+            engine_tag: "local_ev_heuristic".into(),
+            projected_value: None,
         };
     }
     if state
@@ -435,6 +439,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             decision: json!({"op": "rpc_step", "params": {"endpoint": "/single_mode/factor_select", "payload": {}}}),
             candidates: Vec::new(),
             close_call: false,
+            engine_tag: "local_ev_heuristic".into(),
+            projected_value: None,
         };
     }
     if playing_state == 6 {
@@ -442,6 +448,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             decision: json!({"op": "rpc_step", "params": {"endpoint": "/single_mode/minigame_end", "payload": {}}}),
             candidates: Vec::new(),
             close_call: false,
+            engine_tag: "local_ev_heuristic".into(),
+            projected_value: None,
         };
     }
 
@@ -451,6 +459,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             decision: ev_dec,
             candidates: Vec::new(),
             close_call: false,
+            engine_tag: "local_ev_heuristic".into(),
+            projected_value: None,
         };
     }
 
@@ -465,6 +475,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             decision: json!({"op": "venus_race_macro", "params": {"phase": "end", "running_style": run_style}}),
             candidates: Vec::new(),
             close_call: false,
+            engine_tag: "local_ev_heuristic".into(),
+            projected_value: None,
         };
     }
     if vds
@@ -476,6 +488,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             decision: json!({"op": "venus_race_macro", "params": {"phase": "start", "running_style": run_style}}),
             candidates: Vec::new(),
             close_call: false,
+            engine_tag: "local_ev_heuristic".into(),
+            projected_value: None,
         };
     }
 
@@ -490,6 +504,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             decision: json!({"op": "race_resume_macro", "params": {"phase": "end", "running_style": run_style}}),
             candidates: Vec::new(),
             close_call: false,
+            engine_tag: "local_ev_heuristic".into(),
+            projected_value: None,
         };
     }
     if let Some(rsi) = state.get("race_start_info").and_then(|v| v.as_object()) {
@@ -501,6 +517,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             }),
             candidates: Vec::new(),
             close_call: false,
+            engine_tag: "local_ev_heuristic".into(),
+            projected_value: None,
         };
     }
     if matches!(playing_state, 2 | 4) {
@@ -512,6 +530,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             }),
             candidates: Vec::new(),
             close_call: false,
+            engine_tag: "local_ev_heuristic".into(),
+            projected_value: None,
         };
     }
 
@@ -530,6 +550,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             decision: json!({"op": "venus_race_macro", "params": {"phase": "entry", "running_style": run_style}}),
             candidates: Vec::new(),
             close_call: false,
+            engine_tag: "local_ev_heuristic".into(),
+            projected_value: None,
         };
     }
 
@@ -551,6 +573,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
                     summary: format!("Pop RED burst before T{turn} mandatory race"),
                 }],
                 close_call: false,
+                engine_tag: "local_ev_heuristic".into(),
+                projected_value: None,
             };
         }
         let (pid, target_rank) = mandatory_goal_race_on_turn(state, turn)
@@ -569,6 +593,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             }),
             candidates: Vec::new(),
             close_call: false,
+            engine_tag: "local_ev_heuristic".into(),
+            projected_value: None,
         };
     }
 
@@ -591,6 +617,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
                             summary: format!("Pop RED burst before T{turn} scheduled race"),
                         }],
                         close_call: false,
+                        engine_tag: "local_ev_heuristic".into(),
+                        projected_value: None,
                     };
                 }
                 return LocalDecision {
@@ -606,6 +634,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
                     }),
                     candidates: Vec::new(),
                     close_call: false,
+                    engine_tag: "local_ev_heuristic".into(),
+                    projected_value: None,
                 };
             }
         }
@@ -1093,6 +1123,8 @@ fn decide_home(
         decision: best_dec,
         candidates,
         close_call,
+        engine_tag: "local_ev_heuristic".into(),
+        projected_value: None,
     }
 }
 

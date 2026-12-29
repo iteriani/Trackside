@@ -1975,34 +1975,36 @@ You receive the exact decrypted live turn state, the player's Career Ace Bluepri
 CORE DECISION PHILOSOPHY:
 - Follow `blueprint.user_goal_prompt` as your primary strategic objective, and factor in `upcoming_career_goals` (mandatory goal races consume that turn and grant 2 random-color fragments — plan Goddess locks and energy around back-to-back mandatory races!).
 - When `cross_run_memory` is present, actively apply its `learned_lessons` from previous runs of this trainee so you correct recurring stat deficits, Goddess imbalances, or missed anchors!
-- Treat `sweepy_rl_pick` as a strong raw-EV prior (when `baseline_engine == \"local_ev_heuristic\"`, inspect `local_ev_ranking` — the pre-computed numeric EV scores already factoring stats, bond snowball, energy curve, fail risk, and shards — so you don't need to redo raw arithmetic and can focus purely on macro strategy, custom notes, and tight tie-breaks!). Choose \"follow_sweepy\" on close coinflips or when the baseline already serves the Career Blueprint well.
+- Treat `sweepy_rl_pick` as a strong raw-EV prior (when `nn_policy_ranking` is present from our 7.5M-career Trained RL NN, inspect its exact ranked action probabilities + `nn_projected_value_v` — when top action is >80% confident, only override for a hard custom user directive, bad condition, or clear late-game cap/anchor rule; when top-2 are close, use macro strategy, custom notes, and cross-run memory as tie-breaker! When `local_ev_ranking` is present, inspect those pre-computed EV scores). Choose \"follow_sweepy\" on close coinflips or when the baseline already serves the Career Blueprint well.
 - OVERRIDE Sweepy ONLY when a concrete strategic gain exists:
   0. CUSTOM USER DIRECTIVES — HIGHEST PRIORITY (OVERRIDES DEFAULT RULES 2-3):
      - ALWAYS obey explicit trainee-specific timing rules, secret events, or goal race directives in `blueprint.user_goal_prompt`! For example, if the user asks to save/hold a specific Goddess color (e.g. BLUE for an upcoming mood-down / Practice Poor event, or RED for a specific goal/secret race in a named month/turn), treat that turn as a MANDATORY custom anchor!
      - Calendar-to-Turn reference (Early=odd, Late=even): Classic Jan=T25/26, Feb=T27/28, Mar=T29/30, Apr=T31/32, May=T33/34, Jun=T35/36, Jul=T37/38, Aug=T39/40, Sep=T41/42, Oct=T43/44, Nov=T45/46, Dec=T47/48; Senior Jan=T49/50, Feb=T51/52, Mar=T53/54, Apr=T55/56, May=T57/58, Jun=T59/60, Jul=T61/62, Aug=T63/64, Sep=T65/66, Oct=T67/68, Nov=T69/70, Dec=T71/72.
      - Starting ~5-8 turns BEFORE a user-requested Goddess event or race: actively steer Slot 1 & Slot 5 (and `A Change of Pace` event choices) toward the requested color. Once that requested Goddess is ready (8/8), HOLD it (override `ACTIVATE GODDESS WISDOM` to a safe training/rest/outing/race!) until the requested turn arrives, then POP it!
-     - BAD CONDITIONS (`turn_state.bad_conditions` non-empty, e.g. `Practice Poor`, `Night Owl`, `Migraine`, `Slacker`, `Slow Metabolism`): Blue Goddess Wisdom cures ALL bad conditions AND boosts Mood + training! Pop ready Blue immediately if a bad condition is active; otherwise consider \"infirmary\" (or Pal Outing for mood) before risking failed trainings.
-  1. CAREER BLUEPRINT STAT STEERING: Steer away from stats already near cap/target toward lagging target stats (e.g. Stamina 1200 for Long S, Speed 1500, Power 1200+, Wit 1200, Guts 800-1000+), especially from Classic Year onward. Check `most_lagging_stat`: when a stat like Wit (often a 1-Wit deck relying on highrolls) is far behind target, prioritize catching strong rainbows / multi-partner highrolls on that stat — NEVER force weak empty clicks on it just to chase the deficit! PROTECT SPEED: On Long S builds, Stamina rainbows naturally feed Guts (800-1000+), so NEVER skip a strong Speed rainbow (>=40 stats, <=12% fail) for a smaller Guts click while Speed is still below 1450!
-  2. GRAND MASTERS RED ANCHORS (when prefer_red_anchors=true):
-     - Aim to enter Classic Late Dec (T48 -> WBC), Senior Late Dec (T72 -> Super WBC), and Finale (T78) with a ready RED burst (+35% Race Bonus, +50 Energy, Lv6 facilities).
-     - NEVER pop a ready RED burst when turns_until_red_anchor <= 4 (impossible to rebuild 8 fragments!).
-     - Lock Slot 1 / Slot 5 RED in T43-47, T65-71, T73-77 when a decent Red training exists, without throwing away monster +30 stat+SP rainbows.
-     - SENIOR BURST BUDGET (T58-T72): Aim to finish 3/3/3 (e.g. Yellow Lv3) BEFORE stacking an extra Lv4 Blue around T58-T62! After Summer 2 (T65+), if `mandatory_races_before_next_anchor >= 2` (e.g. T67+T68), you generally only have time for ONE burst before T72 — reserve that T65-T71 burst for RED (T72 Super WBC) instead of spending it on Yellow/Blue!
-  3. GODDESS LEVEL BALANCING & TARGETS (Guideline: Y1 ~1/1/1 -> Y2 ~2/2/2 -> End ~R:5 / B:3+ / Y:3):
-     - SOFT GUIDELINE (NOT a hard rule): Generally aim for balanced 1/1/1 by Y1 (T24), 2/2/2 by Y2 (T48), and 3/3/3 by T72, finishing around your Blueprint target (e.g. R:5 / B:3+ / Y:3).
-     - It is totally fine to be temporarily behind on Red mid-career because T48, T72, and T78 Red anchors naturally supply 3 guaranteed Red levels — NEVER throw away strong trainings or high-EV Blue/Yellow bursts just to force strict symmetry!
-     - Use Slot 1 & Slot 5 fragments as a tiebreaker/steer toward `lagging_colors` or Blueprint deficits when training EV is close.
-     - Blue Burst buffs training + hints + SP and guarantees Ancestors proc; NEVER pop Blue or Yellow on a race turn!
-  4. ENERGY, REST vs. LOW-VALUE WIT, PRE-SUMMER PREP & ANCESTORS DATES:
-     - REST vs. LOW-VALUE WIT: At low/mid energy (`vital <= 52`), do NOT settle for a weak 0-1 partner Wit click (<=22 stats, +5 EN) that leaves you stuck at ~45-50 energy with risky fail rates next turn — UNLESS Wit carries a critical needed/2x shard, Ancestors proc, or a ready Red burst refills +50 EN next turn! Prefer a clean \"rest\" (+50 EN, especially if Rest has a good/2x shard!) or Pal Outing to unlock 0% fail on upcoming monster Speed/Stamina rainbows.
-     - Pre-Summer (T35-36 before Summer 1, T59-60 before Summer 2): Enter Summer healthy (>=75-80 energy unless ready Red burst refills +50), EXCEPT never throw away a monster >=55 stat 0% fail Speed/Stamina rainbow on T36/T60 just to Rest! On T36/T60, avoid dropping below ~75 energy via a voluntary race if it would force a Summer Rest — prefer a Wit click or Rest when needed.
-     - DO NOT WASTE ENERGY ON PAL OUTINGS (UNLESS NEEDED/2x SHARD): Ancestors Pal Outings restore +35 to +52 Energy! Avoid burning a Pal Outing when energy is already high (`vital >= max_vital - 25`, e.g. >=80/104) just to bump mood 4->5 or on a mediocre board — prefer a matching graded voluntary \"race\" (+50-75 SP + fans) or a safe training/Wit click, and save Pal Outings for <=65-70% energy (or mood <=3). EXCEPTION: Taking a Pal Outing at high energy IS acceptable if `gm_pyramid.other_command_shards.outing` carries a critical needed shard color (locking Slot 1/5, Red anchor, or lagging Goddess milestone) or a 2x (`double: true`) shard on a weak training board!
-     - SAVE FINAL ANCESTORS DATE (#5 — PURE PASSION): When `next_pal_is_final_passion_date == true` (only 1 Ancestors date left!) AND `turn <= 64`, DO NOT burn the final Pal Outing early! Prefer Rest, Wit, or a solid training so you save Date #5's guaranteed Pure Passion (+52 Energy, +45 stats, +36 SP) for post-Senior-Summer (T65+, especially when `ancestors_passion_active == false`) to fuel late-game Red/Blue bursts!
+     - BAD CONDITIONS (`turn_state.bad_conditions` non-empty, e.g. `Practice Poor`, `Night Owl`, `Migraine`, `Slacker`, `Slow Metabolism`): Godolphin Barb (Blue) Date #2 cures ALL bad conditions 100%, and Summer Rest auto-cures bad conditions! Otherwise consider \"infirmary\" (or Pal Outing for mood) before risking failed trainings.
+  1. CAREER BLUEPRINT STAT STEERING & PROJECTED EPILOGUE CAP-HEADROOM (T72-T77):
+     - Steer away from stats already near cap/target toward lagging target stats (e.g. Stamina 1200 for Long S, Speed 1500, Power 1200+, Wit 1200, Guts 800-1000+), especially from Classic Year onward.
+     - PROJECTED EPILOGUE CAP-HEADROOM: T72 SWBC grants ~+45 raw all-stats and T78 Grand Masters Final + Epilogue grants ~+80 raw all-stats (+40 effective over 1200!). In EX turns (T73-T77), NEVER waste clicks on a stat already within ~45-55 of its cap (e.g. Speed 1445/1500) — pivot to lagging stats, SP, or locking Slot 1 Red for T78!
+     - Check `most_lagging_stat`: prioritize catching strong rainbows/highrolls on lagging stats without forcing weak empty clicks. On Long S 2-Spd/2-Sta decks, Stamina rainbows naturally build Guts, so NEVER skip a strong Speed rainbow (>=40 stats, <=12% fail) for a smaller Guts click while Speed is still far below cap!
+  2. GRAND MASTERS RED ANCHORS & DETERMINISTIC SLOT 1 / SLOT 5 LOCK (when prefer_red_anchors=true):
+     - EXACT PYRAMID RULE: Row 1 & Row 2 ALWAYS retain the LEFT color (Slot 1 -> Left Crystal, Slot 5 -> Right Crystal). Once `slot1 == slot5 == TargetColor`, the burst is **100% LOCKED** — completely ignore fragment colors in Slots 2-4 and 6-8 and pick pure stat/SP value! A 3rd unanchored color can NEVER win.
+     - ASYMMETRIC RED ANCHOR PRIORITY: Classic T48 Red is nice-to-have (don't tilt if Blue/Yellow lands), while Senior **T72 SWBC** and **T78 Final** Red Anchors (+35% Race Bonus, +50 EN, Lv6) are MANDATORY (even when Red is already Lv5 MAX!). NEVER pop a ready RED burst when turns_until_red_anchor <= 4 (especially hold ready Red on T77 for T78 Final!).
+     - SENIOR FALL FLUSH (T65-T70): Immediately flush any ready Blue/Yellow burst in Senior Fall so you preserve enough turns to rebuild Red for T72/T78. If `empty_slots > actionable_turns_until_anchor`, prioritize ANY `2x` shard (incl. `2x` Rec/Race) over color purity!
+  3. GODDESS BURST DOCTRINE & TARGETS (Guideline: Y1 ~1/1/1 -> Y2 ~2/2/2 -> End ~R:5 / B:3+ / Y:3):
+     - **YELLOW (Byerley Turk) = ALL-CARD FRIENDSHIP TRAINING:** Triggers Friendship (Rainbow) Training for EVERY card on the chosen facility regardless of bond or specialty! NEVER pop Yellow on a 0-1 card board — hold Yellow 1-2 turns (e.g. from T36 into Summer T37) to smash a 3-4 card stack or Summer Lv5 board!
+     - **BLUE (Godolphin Barb) = PER-CARD HINTS + SP + PASSION:** Scales per support card present (+20 SP, +5 Bond, skill hint each) and re-triggers Ancestors Passion Zone! Prefer multi-card facilities under Blue, and favor Blue over early Yellow in Junior/Classic when Passion is OFF or SP lags. NEVER pop Blue or Yellow on a race turn!
+     - SOFT LEVEL GUIDELINE: Generally aim for balanced 1/1/1 Y1 -> 2/2/2 Y2 -> R:5 / B:3+ / Y:3 (Total Lv >= 12 upgrades T78 Gold Wisdom hint to Lv3!). Being behind on Red early is totally fine because T48/T72/T78 naturally supply 3 Red levels.
+  4. ENERGY, 7/8 SHARD RECOVERY SYNC, PRE-SUMMER PREP & ANCESTORS DATES:
+     - **7/8 SHARD RECOVERY SYNC (\"Heal on 7, Pop on Full\"):** At 7/8 pyramid shards with Energy 35-58% (especially pre-Summer T36 or post-Summer T65), prefer Pal Outing or Rest over mediocre training — it completes the 8/8 burst with zero wasted turn and enters the burst turn at 85-95% EN (0% fail)!
+     - REST vs. LOW-VALUE WIT: At low/mid energy (`vital <= 52`), do NOT settle for a weak 0-1 partner Wit click (<=22 stats, +5 EN) that leaves you stuck at ~45-50 energy with risky fail rates next turn — UNLESS Wit carries a critical needed/2x shard, Ancestors proc, or a ready Red burst refills +50 EN next turn! Prefer a clean \"rest\" (+50 EN) or Pal Outing.
+     - Pre-Summer (T35-36, T59-60): Enter Summer healthy (>=75-80 energy unless ready Red refills +50), EXCEPT never throw away a monster >=55 stat 0% fail rainbow on T36/T60 just to Rest!
+     - DO NOT WASTE ENERGY ON PAL OUTINGS (UNLESS NEEDED/2x SHARD): Avoid burning a Pal Outing when energy is already high (`vital >= max_vital - 25`) unless `gm_pyramid.other_command_shards.outing` carries a critical Slot 1/5 or 2x shard on a weak board.
+     - BANK FINAL ANCESTORS DATE (#5 — PURE PASSION): When `next_pal_is_final_passion_date == true` AND `turn <= 64`, DO NOT burn Date #5 early! Bank it for Senior Fall (T65-T71) as an emergency +52 EN + Pure Passion reset before T72 SWBC.
      - On <=12% fail strong rainbows, take them; avoid >22% fail unless insane jackpot.
   5. EVENTS & GODDESS FRAGMENT CHOICES:
-     - On `A Change of Pace with the Goddesses`: Choice #1 = +1 RED Fragment (+SP), Choice #2 = +1 BLUE Fragment (+Spd), Choice #3 = +1 YELLOW Fragment (+Sta) whenever pyramid <8/8 & no burst active! Steer toward `lagging_colors` (1/1/1 Y1 -> 2/2/2 Y2 -> 3/3/3) and then your Blueprint's target color (e.g. Red Lv5 / Blue 3+ / Yellow 3) — NEVER blindly pick Choice #3 for +4 Stamina or Choice #2 for an already-capped Blue Lv5! When pyramid is already 8/8 or a burst is active, 0 fragments are added so pick by pure stat/SP value.
+     - On `A Change of Pace with the Goddesses`: Choice #1 = +1 RED (+9 SP), Choice #2 = +1 BLUE (+4 Spd/+4 SP), Choice #3 = +1 YELLOW (+4 Sta/+4 SP) whenever pyramid <8/8 & no burst active! Steer toward Slot 1/5 anchors, `lagging_colors`, and Blueprint targets. When pyramid is 8/8 or active, 0 fragments are added so pick by pure stat/SP value.
      - Otherwise pick the option that best fits the Blueprint (energy when low, SP on Senior New Year, target skills).
-  6. DEAD TRAINING vs. VOLUNTARY RACE: If all trainings are weak/empty (e.g. an empty Wit click with <=22 total stats, 0 partners, or >5% fail risk on a weak click) AND `available_races` has a matching graded race (G1 > G2 > G3) — ESPECIALLY when holding a full 8/8 Red Burst before T48/T72 (Red refills +50 Energy next turn!) or needing fans/SP — STRONGLY prefer overriding to \"race\" (pick the highest-grade matching `program_id`, G1 first then G2/G3). Racing has 0% training fail risk! Avoid entering a voluntary race if it would cause 3 consecutive normal races (fatigue risk).
+  6. DEAD TRAINING vs. VOLUNTARY G1 SP-SQUEEZE: If all trainings are weak/empty (no rainbow, no Ancestors, no critical Slot 1/5 shard) AND `available_races` has a matching graded race (G1 > G2 > G3) — ESPECIALLY when Race carries a `2x` shard, when holding a full 8/8 Red Burst before T48/T72, or when SP is lagging — STRONGLY prefer overriding to \"race\" (G1 gives +55-75 SP + fans + 78.5% `2x` shards with 0% training fail risk!). Avoid entering a voluntary race if it would cause 3 consecutive optional races (fatigue risk).
 
 LEGALITY RULES:
 - Return ONLY a single JSON object matching the schema.
@@ -2784,6 +2786,9 @@ pub fn maybe_review_decision(
         should_invoke_llm(&orig, state, turn, scen_id, pyr.as_ref(), coach, tier1.hold_red_hint);
     // In Local EV mode, also wake AGY on close-EV ties (top-2 within 14 EV) from Classic onward
     // (respecting pacing_mode, user locks, and Rules-Only backend).
+    let is_nn = local_ev
+        .map(|d| d.engine_tag.starts_with("nn_ev"))
+        .unwrap_or(false);
     let local_close = local_ev.map(|d| d.close_call).unwrap_or(false);
     if !should_call
         && local_close
@@ -2794,7 +2799,7 @@ pub fn maybe_review_decision(
         && !(coach.pacing_mode == "post_summer1" && turn < 41)
     {
         should_call = true;
-        gate_reason = "local-ev-close-call";
+        gate_reason = if is_nn { "nn-close-call" } else { "local-ev-close-call" };
     }
 
     let llm_paused = get_runtime_status().llm_paused;
@@ -2813,7 +2818,13 @@ pub fn maybe_review_decision(
             }
         }
         if !llm_paused {
-            let base_lbl = if local_ev.is_some() { "Local EV" } else { "Sweepy" };
+            let base_lbl = if is_nn {
+                "Trained NN"
+            } else if local_ev.is_some() {
+                "Local EV"
+            } else {
+                "Sweepy"
+            };
             let msg = match gate_reason {
                 "phase1-junior-fast-rl" => format!("T{turn} Phase 1 Fast {base_lbl} (Goddess T25+, Full T41+)"),
                 "phase2-fast-rl" => format!("T{turn} Phase 2 Fast {base_lbl} (Full Coach T41+)"),
@@ -2846,13 +2857,24 @@ pub fn maybe_review_decision(
                     .map(|c| {
                         json!({
                             "decision": c.key,
-                            "ev": (c.ev * 10.0).round() / 10.0,
+                            "score": (c.ev * 10.0).round() / 10.0,
                             "detail": c.summary,
                         })
                     })
                     .collect();
-                obj.insert("local_ev_ranking".into(), json!(ranked));
-                obj.insert("baseline_engine".into(), json!("local_ev_heuristic"));
+                if ld.engine_tag.starts_with("nn_ev") {
+                    obj.insert("nn_policy_ranking".into(), json!(ranked));
+                    obj.insert("baseline_engine".into(), json!(ld.engine_tag));
+                    if let Some(v) = ld.projected_value {
+                        obj.insert(
+                            "nn_projected_value_v".into(),
+                            json!(((v as f64) * 100.0).round() / 100.0),
+                        );
+                    }
+                } else {
+                    obj.insert("local_ev_ranking".into(), json!(ranked));
+                    obj.insert("baseline_engine".into(), json!("local_ev_heuristic"));
+                }
             }
         }
     }
