@@ -78,6 +78,7 @@ struct ActiveLedger {
     last_turn: i64,
     last_stats: [i64; 5],
     sp: i64,
+    peak_sp: i64,
     goddess_levels: [i64; 3],
     target_stats: [i64; 5],
     target_goddess_levels: [i64; 3],
@@ -178,6 +179,7 @@ pub fn note_state(state: &J, scen_id: i64, bp: &CareerBlueprint) {
             last_turn: turn,
             last_stats: stats,
             sp,
+            peak_sp: sp,
             target_stats: bp.target_stats,
             target_goddess_levels: bp.target_goddess_levels,
             ..Default::default()
@@ -240,6 +242,7 @@ pub fn note_state(state: &J, scen_id: i64, bp: &CareerBlueprint) {
     ld.last_turn = ld.last_turn.max(turn);
     ld.last_stats = stats;
     ld.sp = sp;
+    ld.peak_sp = ld.peak_sp.max(sp);
     ld.target_stats = bp.target_stats;
     ld.target_goddess_levels = bp.target_goddess_levels;
 }
@@ -266,29 +269,34 @@ pub fn note_decision(action: &AdviceAction, was_coach_override: bool) {
 /// Finalize the current active career (on Career Complete OR when starting a new career),
 /// persist its scorecard, and trigger async AGY post-run reflection if it reached T37+.
 pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
-    let snap = {
+    let (snap, truly_completed) = {
         let Ok(mut ld) = ledger_lock().lock() else {
             return;
         };
         if !ld.active || ld.finalized || ld.card_id <= 0 {
             return;
         }
-        let should_record = completed || ld.last_turn >= MIN_REFLECT_TURN;
+        // Giving up / retiring early also emits `single_mode_finish_common`, so only mark
+        // `completed = true` when the career actually reached Turn 78 (GM Final)!
+        let truly_completed = completed && ld.last_turn >= 78;
+        let should_record = truly_completed || ld.last_turn >= MIN_REFLECT_TURN;
         ld.finalized = true;
         if !should_record {
             return;
         }
-        ld.clone()
+        (ld.clone(), truly_completed)
     };
 
-    // Check missed T78 anchor if completed without Red on T78
+    // Check missed T78 anchor only if career actually reached T78 without Red on T78
     let mut red_hit = snap.red_anchors_hit.clone();
     let mut red_missed = snap.red_anchors_missed.clone();
-    if completed && !snap.checked_anchors.contains(&78) {
+    if truly_completed && !snap.checked_anchors.contains(&78) {
         red_missed.push(78);
     }
     red_hit.sort();
     red_missed.sort();
+
+    let recorded_sp = snap.peak_sp.max(snap.sp);
 
     let (run_summary, existing_lessons, card_key) = {
         let Ok(mut st) = store_lock().lock() else {
@@ -300,10 +308,10 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
             run_id,
             trainee: snap.trainee_name.clone(),
             end_turn: snap.last_turn,
-            completed,
+            completed: truly_completed,
             final_stats: snap.last_stats,
             target_stats: snap.target_stats,
-            sp: snap.sp,
+            sp: recorded_sp,
             goddess_levels: snap.goddess_levels,
             target_goddess_levels: snap.target_goddess_levels,
             red_anchors_hit: red_hit,
@@ -346,7 +354,7 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
         run_summary.run_id,
         run_summary.trainee,
         run_summary.end_turn,
-        if completed { "COMPLETE" } else { "STOPPED" },
+        if truly_completed { "COMPLETE" } else { "STOPPED" },
         run_summary.final_stats,
         run_summary.sp,
         run_summary.goddess_levels[0],

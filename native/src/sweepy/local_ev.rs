@@ -572,10 +572,27 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
         };
     }
 
-    // 7) Parent Farmer mode: honor user's scheduled race if set on this turn
+    // 7) Parent Farmer mode: honor user's scheduled race if it passes fatigue/aptitude/rainbow guards
     if cfg.mode == "parent_farmer" && scen_id == 5 {
-        if let Some(&sched_pid) = cfg.parent_config.race_schedule.get(&turn.to_string()) {
-            if sched_pid > 0 {
+        if let Ok(Some(sched_pid)) = crate::sweepy::scheduled_race_for_turn(state, turn, cfg) {
+            let has_monster_rainbow = facs.iter().any(|f| f.enabled && f.total_stat >= 65 && f.fail_pct <= 15);
+            if !has_monster_rainbow {
+                let bp = &cfg.strategy_coach.blueprint;
+                let red_ready = pyr
+                    .as_ref()
+                    .map(|p| p.ready_burst.as_deref() == Some("Red") && p.active_goddess.is_none())
+                    .unwrap_or(false);
+                if bp.prefer_red_anchors && red_ready && matches!(turn, 48 | 72 | 78) {
+                    return LocalDecision {
+                        decision: json!({"op": "rpc_step", "params": {"endpoint": "/single_mode_venus/spirit_use", "payload": {}}}),
+                        candidates: vec![EvCandidate {
+                            key: "wisdom".into(),
+                            ev: 999.0,
+                            summary: format!("Pop RED burst before T{turn} scheduled race"),
+                        }],
+                        close_call: false,
+                    };
+                }
                 return LocalDecision {
                     decision: json!({
                         "op": "race_macro",
@@ -654,7 +671,7 @@ fn decide_home(
         if !f.enabled {
             continue;
         }
-        if f.fail_pct <= 12 {
+        if f.fail_pct <= 15 {
             best_safe_train_stats = best_safe_train_stats.max(f.total_stat);
             best_safe_train_partners = best_safe_train_partners.max(f.partners);
         }
@@ -775,9 +792,13 @@ fn decide_home(
         ));
     }
 
-    // 8b) Rest (`701` normal, `901` Summer)
-    let rest_cid = if is_sum { 901 } else { 701 };
-    let rest_sh = pyr.and_then(|p| p.command_shards.get(&rest_cid));
+    // 8b) Rest (`701` normal, `304` Summer Rest / Outing)
+    let rest_cid = if is_sum { 304 } else { 701 };
+    let rest_sh = pyr.and_then(|p| {
+        p.command_shards
+            .get(&rest_cid)
+            .or_else(|| if is_sum { p.command_shards.get(&901) } else { None })
+    });
     let mut rest_ev = energy_delta_ev(vital, max_vital, 50, turn, red_ready)
         + shard_ev(
             rest_sh,
@@ -970,6 +991,14 @@ fn decide_home(
     }
 
     // 8f) Goddess Wisdom Activation (`spirit_use`) when a burst is ready (8/8)
+    let sched_race_will_run = cfg.force_schedule_in_scoremaxxer
+        && cfg.mode != "parent_farmer"
+        && best_safe_train_stats < 65
+        && crate::sweepy::scheduled_race_for_turn(state, turn, cfg)
+            .ok()
+            .flatten()
+            .is_some();
+
     if scen_id == 5 {
         if let Some(p) = pyr {
             if p.active_goddess.is_none() {
@@ -983,32 +1012,37 @@ fn decide_home(
                                 -500.0 // Hold for T48/T72/T78 anchor!
                             } else if vital <= 65 {
                                 155.0 + energy_delta_ev(vital, max_vital, 50, turn, false)
-                            } else if best_safe_train_stats >= 36 || is_sum {
+                            } else if best_safe_train_stats >= 36 || (is_sum && best_safe_train_stats >= 30) {
                                 145.0
                             } else {
                                 95.0
                             }
                         }
                         "Blue" => {
-                            if !bad_conds.is_empty() || mood <= 3 {
+                            if sched_race_will_run {
+                                -500.0 // Never waste training-only Blue burst on a [SCHED] race turn!
+                            } else if !bad_conds.is_empty() || mood <= 3 {
                                 // Blue cures Practice Poor/bad conditions + boosts Mood + training!
                                 235.0
-                            } else if best_safe_train_stats >= 36 || best_safe_train_partners >= 2 || is_sum {
+                            } else if best_safe_train_stats < 32 && best_safe_train_partners < 2 {
+                                35.0 // Don't waste Blue on a forced Rest / all-high-fail board (even in Summer!)
+                            } else if best_safe_train_stats >= 36
+                                || best_safe_train_partners >= 2
+                                || (is_sum && best_safe_train_stats >= 32)
+                            {
                                 165.0
-                            } else if vital < 35 {
-                                40.0 // Rest first before wasting Blue on a Rest turn
                             } else {
                                 125.0
                             }
                         }
                         _ => {
-                            // Yellow: great training bonus, don't waste on a forced Rest turn
-                            if vital < 35 && best_safe_train_stats < 35 {
-                                35.0
-                            } else if best_safe_train_stats >= 32 || is_sum {
-                                155.0
+                            // Yellow: great training bonus — never waste on a [SCHED] race or forced Rest turn
+                            if sched_race_will_run {
+                                -500.0
+                            } else if best_safe_train_stats < 32 {
+                                35.0 // Require at least one safe (<=15% fail) >=32-stat training, even in Summer!
                             } else {
-                                120.0
+                                155.0
                             }
                         }
                     };
@@ -1209,5 +1243,80 @@ mod tests {
         assert_eq!(d_gm.decision["op"], json!("venus_race_macro"));
         assert_eq!(d_gm.decision["params"]["phase"], json!("entry"));
         assert_eq!(d_gm.decision["params"]["running_style"], json!(2));
+    }
+
+    #[test]
+    fn run14_regression_summer_rest_304_no_yellow_waste_and_sched_guards() {
+        let mut cfg = SweepyConfig::default();
+        cfg.force_schedule_in_scoremaxxer = true;
+
+        // 1) T64 Summer at 35 EN with every facility >= 31% fail & Yellow ready:
+        // MUST emit Summer Rest (command_id = 304, NOT 901) and MUST NOT waste Yellow Wisdom!
+        let mut st_t64 = mk_home_state(
+            64,
+            35,
+            5,
+            json!([
+                {"command_id": 601, "is_enable": 1, "failure_rate": 32, "training_partner_array": [1],
+                 "params_inc_dec_info_array": [{"target_type": 1, "value": 28}, {"target_type": 30, "value": 8}, {"target_type": 10, "value": -24}]},
+                {"command_id": 605, "is_enable": 1, "failure_rate": 0, "training_partner_array": [],
+                 "params_inc_dec_info_array": [{"target_type": 5, "value": 12}, {"target_type": 30, "value": 4}, {"target_type": 10, "value": 5}]}
+            ]),
+        );
+        st_t64["venus_data_set"]["spirit_info_array"] = json!([
+            {"spirit_num": 1, "spirit_id": 17},
+            {"spirit_num": 5, "spirit_id": 17},
+            {"spirit_num": 15, "spirit_id": 9042}
+        ]);
+        let d_t64 = decide(&st_t64, 5, 64, &cfg);
+        assert_eq!(d_t64.decision["params"]["payload"]["command_id"], json!(304));
+        let formatted = crate::sweepy::format_decision(&d_t64.decision, &st_t64, false);
+        assert!(matches!(formatted.action, crate::sweepy::AdviceAction::Rest { is_summer: true }));
+
+        // 2) Forced [SCHED] race turn with Blue ready -> MUST NOT waste Blue Wisdom!
+        cfg.parent_config.race_schedule.insert("37".into(), 1026);
+        let mut st_sched = mk_home_state(
+            37,
+            70,
+            5,
+            json!([
+                {"command_id": 601, "is_enable": 1, "failure_rate": 0, "training_partner_array": [1, 2],
+                 "params_inc_dec_info_array": [{"target_type": 1, "value": 38}, {"target_type": 30, "value": 10}, {"target_type": 10, "value": -20}]}
+            ]),
+        );
+        st_sched["chara_info"]["proper_ground_turf"] = json!(7);
+        st_sched["chara_info"]["proper_ground_dirt"] = json!(7);
+        st_sched["chara_info"]["proper_distance_middle"] = json!(7);
+        st_sched["venus_data_set"]["spirit_info_array"] = json!([
+            {"spirit_num": 1, "spirit_id": 9},
+            {"spirit_num": 5, "spirit_id": 9},
+            {"spirit_num": 15, "spirit_id": 9041}
+        ]);
+        let d_sched = decide(&st_sched, 5, 37, &cfg);
+        assert_ne!(
+            d_sched.decision["params"]["endpoint"].as_str(),
+            Some("/single_mode_venus/spirit_use")
+        );
+        // Even if Sweepy RL picked Wisdom (Blue) on a [SCHED] turn, schedule override MUST replace it with Race!
+        let base_wis = crate::sweepy::AdviceSnap {
+            category: "wisdom".into(),
+            headline: "ACTIVATE GODOLPHIN BARB (BLUE)".into(),
+            action: crate::sweepy::AdviceAction::Wisdom,
+            ..Default::default()
+        };
+        let ov = crate::sweepy::apply_scoremaxxer_schedule_override(base_wis, &st_sched, 37, &cfg);
+        assert!(matches!(ov.action, crate::sweepy::AdviceAction::Race { program_id: 1026, .. }));
+
+        // 3) Fatigue Death-Spiral Guard: 2 consecutive races + 35 EN -> MUST skip 3rd consecutive [SCHED] race!
+        st_sched["chara_info"]["vital"] = json!(35);
+        st_sched["race_history"] = json!([{"turn": 35}, {"turn": 36}]);
+        assert!(crate::sweepy::scheduled_race_for_turn(&st_sched, 37, &cfg).is_err());
+
+        // 4) Aptitude Guard: C-aptitude Long (5) on Long race (3200m / pid=4 Tenno Sho Spring) -> MUST skip!
+        cfg.parent_config.race_schedule.insert("56".into(), 4);
+        let mut st_long = mk_home_state(56, 80, 5, json!([]));
+        st_long["chara_info"]["proper_ground_turf"] = json!(7);
+        st_long["chara_info"]["proper_distance_long"] = json!(5); // C aptitude!
+        assert!(crate::sweepy::scheduled_race_for_turn(&st_long, 56, &cfg).is_err());
     }
 }

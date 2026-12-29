@@ -406,6 +406,19 @@ impl SweepyCatalog {
         if !fallback.is_empty() {
             return fallback;
         }
+        // Alt costume fallback: e.g. 101602 -> 101601 (Narita Brian), 106702 -> 106701 (Satono Diamond)
+        if card_id >= 10000 {
+            let base_card = (card_id / 100) * 100 + 1;
+            if base_card != card_id {
+                if let Some(nm) = self.chara_names.get(&base_card) {
+                    return nm.clone();
+                }
+                let fb_base = crate::names::chara_name(base_card);
+                if !fb_base.is_empty() {
+                    return fb_base;
+                }
+            }
+        }
         format!("Trainee #{card_id}")
     }
 

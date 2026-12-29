@@ -92,6 +92,10 @@ pub const BLUEPRINT_PRESETS: &[BlueprintPresetMeta] = &[
         slug: "score_balanced",
         label: "GM Balanced Scoremax (1500/1000/1200/1000/1200 · R5/B3+/Y3)",
     },
+    BlueprintPresetMeta {
+        slug: "parent_farm",
+        label: "Parent Farm (1100/650/1100/450/650 · G1 Sparks & R5/B3+/Y3)",
+    },
 ];
 
 pub fn blueprint_preset(slug: &str) -> CareerBlueprint {
@@ -125,6 +129,16 @@ pub fn blueprint_preset(slug: &str) -> CareerBlueprint {
             target_goddess_levels: [5, 3, 3],
             prefer_red_anchors: true,
             custom_notes: "High-rating Grand Masters run: push stats efficiently toward caps, hit 1/1/1 Y1 -> 2/2/2 Y2 -> R:5 B:3+ Y:3 Goddess milestones, and time Red bursts for T48/T72/T78.".into(),
+        },
+        "parent_farm" => CareerBlueprint {
+            preset_slug: "parent_farm".into(),
+            name: "Parent Farm (3-Star Sparks + G1s)".into(),
+            goal_prompt: "Parent Farm: 1100/650/1100/450/650 (hit 600+ across Spd/Sta/Pow/Wit and 1100+ Speed/Power for 3-star blue spark odds), R:5 B:3+ Y:3 goddesses, Red bursts on T48/T72/T78. Win G1s without 3+ consecutive race fatigue or Skin Outbreak; keep Mood 4-5 into Finals.".into(),
+            target_stats: [1100, 650, 1100, 450, 650],
+            target_distance: "Any".into(),
+            target_goddess_levels: [5, 3, 3],
+            prefer_red_anchors: true,
+            custom_notes: "Parent Farming run: prioritize hitting 600+ Stamina/Wit and 1100+ Speed/Power for max 3-star blue spark odds while winning scheduled G1 races safely. Never tank energy/mood into 3+ consecutive race fatigue; keep Mood 4-5 for T72 SWBC and T78 GM Final.".into(),
         },
         _ => CareerBlueprint {
             preset_slug: "cm24_long_s".into(),

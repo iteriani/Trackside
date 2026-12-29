@@ -2248,10 +2248,94 @@ fn run_decide_worker(
     push_log(log_line);
 }
 
+/// Check whether a scheduled race in `parent_config.race_schedule` should actually run on `turn`,
+/// enforcing Parent-Farming safety guardrails:
+///   1) Race command (`401`) must be enabled.
+///   2) Aptitude Guard: skip races where trainee's surface or distance aptitude is C or worse (`< 6`).
+///   3) Fatigue Death-Spiral Guard: never force a 3rd+ consecutive race if `energy < 45`, `mood <= 3`,
+///      or any bad condition (e.g. Skin Outbreak) is active.
+pub(crate) fn scheduled_race_for_turn(
+    state: &J,
+    turn: i64,
+    cfg: &SweepyConfig,
+) -> Result<Option<i64>, String> {
+    if cfg.mode != "parent_farmer" && !cfg.force_schedule_in_scoremaxxer {
+        return Ok(None);
+    }
+    let eff_turn = if turn > 0 {
+        turn
+    } else {
+        j_i64(state.get("chara_info").and_then(|c| c.get("turn")))
+    };
+    if eff_turn <= 0 {
+        return Ok(None);
+    }
+    let Some(&pid) = cfg.parent_config.race_schedule.get(&eff_turn.to_string()) else {
+        return Ok(None);
+    };
+    if pid <= 0 {
+        return Ok(None);
+    }
+    if let Some(race_row) = find_command_row(state, 401) {
+        if let Some(en) = race_row.get("is_enable").and_then(|v| v.as_i64()) {
+            if en == 0 {
+                return Err("Race command disabled".into());
+            }
+        }
+    }
+
+    let info = catalog().race_info(pid);
+
+    // Aptitude Guard: skip forced race if surface or distance aptitude is C or worse (< 6 = B)
+    let chara = state.get("chara_info");
+    let turf_apt = j_i64(chara.and_then(|c| c.get("proper_ground_turf")));
+    let dirt_apt = j_i64(chara.and_then(|c| c.get("proper_ground_dirt")));
+    if (turf_apt > 0 || dirt_apt > 0) && info.distance > 0 {
+        let ground_apt = if info.ground.eq_ignore_ascii_case("Dirt") {
+            dirt_apt
+        } else {
+            turf_apt
+        };
+        let dist_apt = if info.distance <= 1400 {
+            j_i64(chara.and_then(|c| c.get("proper_distance_short")))
+        } else if info.distance <= 1800 {
+            j_i64(chara.and_then(|c| c.get("proper_distance_mile")))
+        } else if info.distance <= 2400 {
+            j_i64(chara.and_then(|c| c.get("proper_distance_middle")))
+        } else {
+            j_i64(chara.and_then(|c| c.get("proper_distance_long")))
+        };
+        if ground_apt < 6 || dist_apt < 6 {
+            return Err(format!(
+                "Skip [SCHED] {} ({}m {}): aptitude < B (ground={ground_apt}, dist={dist_apt})",
+                info.name, info.distance, info.ground
+            ));
+        }
+    }
+
+    // Race Fatigue Death-Spiral Guard: prevent 3+ consecutive races at low energy / low mood / sick
+    let consec = gemini::consecutive_races_before(state, eff_turn);
+    if consec >= 2 {
+        let vital = j_i64(chara.and_then(|c| c.get("vital")));
+        let mood = j_i64(chara.and_then(|c| c.get("motivation")));
+        let bad = gemini::extract_bad_conditions(state);
+        if vital < 45 || mood <= 3 || !bad.is_empty() {
+            return Err(format!(
+                "Skip [SCHED] {}: {consec} consecutive races + low health (EN:{vital} M:{mood} bad:{})",
+                info.name,
+                if bad.is_empty() { "none".to_string() } else { bad.join(",") }
+            ));
+        }
+    }
+
+    Ok(Some(pid))
+}
+
 /// Pure helper: when running Scoremaxxer with `force_schedule_in_scoremaxxer = true`, override
-/// normal Home commands (`Training` / `Rest` / `Outing` / `Infirmary`) on turns present in
-/// `parent_config.race_schedule` to enter that scheduled race — while never overriding Goddess
-/// Wisdom, mandatory goal races, events, or race results.
+/// normal Home commands (`Training` / `Rest` / `Outing` / `Infirmary`) — AND training-only Blue/Yellow
+/// Goddess Wisdom — on turns present in `parent_config.race_schedule` to enter that scheduled race,
+/// while preserving Red Goddess Wisdom, monster >=65-stat rainbows, mandatory goal races, events,
+/// and parent-farming fatigue/aptitude guardrails.
 pub(crate) fn apply_scoremaxxer_schedule_override(
     advice: AdviceSnap,
     state: &J,
@@ -2268,31 +2352,44 @@ pub(crate) fn apply_scoremaxxer_schedule_override(
             | AdviceAction::Outing { .. }
             | AdviceAction::Infirmary
     );
-    if !is_home_action {
-        return advice;
-    }
-    let eff_turn = if turn > 0 {
-        turn
+    // On a [SCHED] race turn, NEVER waste a Blue or Yellow Goddess burst (training-only!) —
+    // override them with the scheduled race. Only keep RED Goddess Wisdom (gives +35% Race Bonus!).
+    let is_non_red_wisdom = if matches!(advice.action, AdviceAction::Wisdom) {
+        let ready = gemini::parse_gm_pyramid(state).and_then(|p| p.ready_burst);
+        matches!(ready.as_deref(), Some("Blue" | "Yellow"))
     } else {
-        j_i64(state.get("chara_info").and_then(|c| c.get("turn")))
+        false
     };
-    if eff_turn <= 0 {
+    if !is_home_action && !is_non_red_wisdom {
         return advice;
     }
-    let Some(&pid) = cfg.parent_config.race_schedule.get(&eff_turn.to_string()) else {
-        return advice;
+
+    let pid = match scheduled_race_for_turn(state, turn, cfg) {
+        Ok(Some(pid)) => pid,
+        Ok(None) => return advice,
+        Err(reason) => {
+            crate::tools::log(&format!("[sweepy] T{turn} {reason}"));
+            return advice;
+        }
     };
-    if pid <= 0 {
-        return advice;
-    }
-    // Respect `is_enable == 0` if `home_info.command_info_array` explicitly disables Race (401).
-    if let Some(race_row) = find_command_row(state, 401) {
-        if let Some(en) = race_row.get("is_enable").and_then(|v| v.as_i64()) {
-            if en == 0 {
+
+    // Monster Rainbow Guard: let a >= +65 stat, <= 15% fail training beat an optional [SCHED] race!
+    if let AdviceAction::Training { facility_idx, .. } = advice.action {
+        let empty = std::collections::BTreeMap::new();
+        let facs = gemini::extract_facility_table(state, &empty);
+        if let Some(f) = facs.iter().find(|r| r.facility_idx == facility_idx) {
+            if f.total_stat >= 65 && f.fail_pct <= 15 {
+                crate::tools::log(&format!(
+                    "[sweepy] T{turn} Skip [SCHED] #{pid}: keeping monster {} rainbow (+{}st, {}%f)",
+                    f.facility.to_uppercase(),
+                    f.total_stat,
+                    f.fail_pct
+                ));
                 return advice;
             }
         }
     }
+
     let info = catalog().races.get(&pid).cloned().unwrap_or(catalog::RaceInfo {
         program_id: pid,
         name: format!("Race #{pid}"),
@@ -2550,7 +2647,7 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                 701 => ("REST".into(), "rest".into(), None),
                 801 => ("INFIRMARY".into(), "infirmary".into(), None),
                 301..=303 => ("RECREATION (SOLO OUTING)".into(), "outing".into(), None),
-                304 => ("SUMMER REST / OUTING".into(), "outing".into(), None),
+                304 | 901 => ("SUMMER REST / OUTING".into(), "outing".into(), None),
                 390 => ("PAL / GROUP OUTING".into(), "outing".into(), None),
                 401 => ("RACE".into(), "race".into(), None),
                 _ => (format!("COMMAND #{eff_cmd}"), "info".into(), None),
@@ -2570,7 +2667,7 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                     } else {
                         "Choose Recreation -> Pal / Group outing".into()
                     }
-                } else if eff_cmd == 304 {
+                } else if matches!(eff_cmd, 304 | 901) {
                     headline = "SUMMER REST / OUTING".into();
                     "Take Rest / Recreation during Summer Camp".into()
                 } else {
@@ -2585,7 +2682,7 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                 String::new()
             };
 
-            let is_summer = matches!(eff_cmd, 601..=605 | 304)
+            let is_summer = matches!(eff_cmd, 601..=605 | 304 | 901)
                 || matches!(
                     state.get("chara_info").map(|c| j_i64(c.get("turn"))).unwrap_or(0),
                     37..=40 | 61..=64
@@ -2597,7 +2694,7 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                     is_summer,
                 }
             } else if category == "outing" || cmd_type == 3 {
-                if eff_cmd == 304 && select_id == 0 {
+                if matches!(eff_cmd, 304 | 901) && select_id == 0 {
                     AdviceAction::Rest { is_summer: true }
                 } else {
                     AdviceAction::Outing {
