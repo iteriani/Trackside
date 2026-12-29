@@ -1362,23 +1362,25 @@ impl EngineState {
             }
         }
 
-        // Log Run Pace Checkpoint once at each milestone (T24, T37, T48, T61, T72) & optionally auto-pause on Restart
-        if matches!(cur_turn, 24 | 37 | 48 | 61 | 72) && self.last_logged_pace_cp < cur_turn {
-            let cp_opt = ui_lock()
-                .lock()
-                .ok()
-                .and_then(|u| u.telemetry.pace_checkpoint.clone());
-            if let Some(cp) = cp_opt {
-                if cp.checkpoint_turn == cur_turn {
-                    self.last_logged_pace_cp = cur_turn;
-                    push_log(format!("T{cur_turn} PACE: {} — {}", cp.headline, cp.detail));
-                    let cfg = get_config();
-                    if cp.verdict == "restart" && cfg.pause_on_restart_pace && autoplay::is_enabled() {
-                        autoplay::set_enabled(
-                            false,
-                            &format!("{} — review or restart run (F8 to resume)", cp.headline),
-                        );
-                    }
+        // Log Live NN V(s) Run Quality at key milestones (T21, T24, T30, T36, T48, T60, T72)
+        // & optionally auto-pause on Door / Brick alert (T21-24 structural brick or T36/T48/T60 Bottom-12% V(s))!
+        let cp_opt = ui_lock()
+            .lock()
+            .ok()
+            .and_then(|u| u.telemetry.pace_checkpoint.clone());
+        if let Some(cp) = cp_opt {
+            let is_milestone = matches!(cur_turn, 21 | 24 | 30 | 36 | 48 | 60 | 72);
+            let is_door_pause_turn = cp.verdict == "restart"
+                && ((21..=25).contains(&cur_turn) || matches!(cur_turn, 36 | 48 | 60));
+            if (is_milestone || is_door_pause_turn) && self.last_logged_pace_cp < cur_turn {
+                self.last_logged_pace_cp = cur_turn;
+                push_log(format!("T{cur_turn} PACE: {} — {}", cp.headline, cp.detail));
+                let cfg = get_config();
+                if is_door_pause_turn && cfg.pause_on_restart_pace && autoplay::is_enabled() {
+                    autoplay::set_enabled(
+                        false,
+                        &format!("{} — review or restart run (F8 to resume)", cp.headline),
+                    );
                 }
             }
         }
@@ -1584,8 +1586,10 @@ impl EngineState {
             (j_i64(chara.get("guts")), j_i64(chara.get("max_guts")).max(1200)),
             (j_i64(chara.get("wiz")), j_i64(chara.get("max_wiz")).max(1200)),
         ];
-        let bp_now = get_config().strategy_coach.blueprint;
-        let pace_checkpoint = gemini::evaluate_run_pace(turn_val, stats_arr, &bp_now);
+        let cfg_now = get_config();
+        let state_val = J::Object(self.state.clone());
+        let pace_checkpoint = nn_ev::evaluate_nn_run_pace(&state_val, self.scenario_id, turn_val, &cfg_now)
+            .or_else(|| gemini::evaluate_run_pace(turn_val, stats_arr, &cfg_now.strategy_coach.blueprint));
 
         let snap = TelemetrySnap {
             active: true,

@@ -1354,6 +1354,9 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
         })
         .unwrap_or(0.0);
 
+    // Evaluate upcoming career fan / grade-placement goal urgency before building obs so
+    // obs[15] matches `gm_sim_v4` (`is_scheduled_race || needs_fan_race_now`)!
+    let goal_urg = gemini::evaluate_goal_race_urgency(state, turn);
     let (obs, mut mask) = extract_obs_and_mask(
         state,
         turn,
@@ -1361,18 +1364,14 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
         bp.target_goddess_levels,
         bp.prefer_red_anchors,
         mode_parent,
-        sched_pid.is_some(),
+        sched_pid.is_some() || goal_urg.is_some(),
         best_vol_grade,
     );
 
     // Guard 1: Mandatory Career Fan / Grade-Placement Goal Guard (never fail a G1 fan gate
     // such as Satsuki Sho 4,500 fans, Derby 6,000, Kikuka Sho 7,500, or kind==3 fan goals!).
     let is_mandatory = obs[14] > 0.5;
-    let goal_urg = if !is_mandatory {
-        gemini::evaluate_goal_race_urgency(state, turn)
-    } else {
-        None
-    };
+    let goal_urg = if !is_mandatory { goal_urg } else { None };
     let best_safe_train_stats: i64 = (0..5)
         .filter(|&f| mask[f] && obs[72 + f * 16 + 7] <= 0.155)
         .map(|f| {
@@ -1524,6 +1523,244 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
     }
 }
 
+// ── Live NN Critic V(s) Percentile & Structural "Door" Run-Quality Predictor ─
+
+/// Calibrated `v4` Critic `V(s)` percentile knots `(turn, [p10, p25, p50, p75, p90])`
+/// measured over 1,000 deterministic careers each on `gm_sim_v4.dll`.
+const V_KNOTS_SATONO_ACE: [(i64, [f32; 5]); 14] = [
+    (1, [17.82, 17.86, 17.90, 17.95, 17.99]),
+    (6, [18.00, 18.11, 18.23, 18.35, 18.44]),
+    (12, [18.37, 18.55, 18.73, 18.88, 19.05]),
+    (18, [18.89, 19.15, 19.37, 19.60, 19.82]),
+    (24, [19.42, 19.70, 20.00, 20.29, 20.55]),
+    (30, [19.69, 20.12, 20.46, 20.81, 21.09]),
+    (36, [20.21, 20.66, 21.07, 21.48, 21.80]),
+    (42, [20.89, 21.31, 21.80, 22.22, 22.61]),
+    (48, [21.40, 21.99, 22.51, 23.00, 23.40]),
+    (54, [21.24, 21.84, 22.47, 23.07, 23.45]),
+    (60, [21.80, 22.50, 23.17, 23.78, 24.22]),
+    (66, [22.33, 23.19, 23.98, 24.61, 25.04]),
+    (72, [22.95, 23.94, 24.77, 25.50, 25.97]),
+    (77, [22.27, 23.20, 24.21, 24.92, 25.45]),
+];
+
+const V_KNOTS_GENERALIST_ACE: [(i64, [f32; 5]); 14] = [
+    (1, [16.94, 17.45, 17.57, 17.69, 17.79]),
+    (6, [17.31, 17.68, 17.89, 18.08, 18.25]),
+    (12, [17.75, 18.08, 18.36, 18.62, 18.85]),
+    (18, [18.20, 18.60, 18.96, 19.28, 19.59]),
+    (24, [18.77, 19.19, 19.61, 20.01, 20.33]),
+    (30, [19.07, 19.60, 20.04, 20.44, 20.80]),
+    (36, [19.59, 20.15, 20.63, 21.13, 21.52]),
+    (42, [20.12, 20.77, 21.31, 21.82, 22.26]),
+    (48, [20.77, 21.40, 22.00, 22.57, 23.01]),
+    (54, [20.66, 21.38, 22.08, 22.62, 23.11]),
+    (60, [21.22, 22.03, 22.79, 23.40, 23.86]),
+    (66, [21.82, 22.71, 23.56, 24.22, 24.73]),
+    (72, [22.47, 23.45, 24.43, 25.08, 25.61]),
+    (77, [21.95, 22.80, 23.83, 24.56, 25.10]),
+];
+
+const V_KNOTS_GENERALIST_PAR: [(i64, [f32; 5]); 14] = [
+    (1, [25.30, 25.88, 26.06, 26.26, 26.75]),
+    (6, [25.83, 26.26, 26.60, 26.88, 27.27]),
+    (12, [26.61, 27.00, 27.39, 27.76, 28.14]),
+    (18, [27.38, 27.80, 28.27, 28.68, 29.11]),
+    (24, [28.18, 28.66, 29.15, 29.63, 30.04]),
+    (30, [28.66, 29.19, 29.81, 30.26, 30.73]),
+    (36, [29.31, 29.78, 30.40, 30.92, 31.39]),
+    (42, [30.11, 30.64, 31.27, 31.84, 32.30]),
+    (48, [30.83, 31.36, 31.97, 32.58, 32.99]),
+    (54, [30.91, 31.46, 32.11, 32.73, 33.21]),
+    (60, [31.53, 32.15, 32.77, 33.37, 33.96]),
+    (66, [32.39, 33.02, 33.66, 34.32, 34.85]),
+    (72, [33.18, 33.80, 34.50, 35.19, 35.71]),
+    (77, [32.85, 33.54, 34.21, 34.80, 35.36]),
+];
+
+fn interpolate_v_quantiles(knots: &[(i64, [f32; 5])], turn: i64) -> [f32; 5] {
+    if turn <= knots[0].0 {
+        return knots[0].1;
+    }
+    let last = knots[knots.len() - 1];
+    if turn >= last.0 {
+        return last.1;
+    }
+    for w in knots.windows(2) {
+        let (t0, q0) = w[0];
+        let (t1, q1) = w[1];
+        if turn >= t0 && turn <= t1 {
+            let alpha = (turn - t0) as f32 / (t1 - t0).max(1) as f32;
+            let mut out = [0.0f32; 5];
+            for i in 0..5 {
+                out[i] = q0[i] + alpha * (q1[i] - q0[i]);
+            }
+            return out;
+        }
+    }
+    last.1
+}
+
+/// Convert live Critic `V(s)` against calibrated `[p10, p25, p50, p75, p90]` into a smooth `1..=99` percentile.
+pub fn estimate_v_percentile(v: f32, q: [f32; 5]) -> i64 {
+    let [p10, p25, p50, p75, p90] = q;
+    let pct = if v <= p10 {
+        let step = (p25 - p10).max(0.05);
+        10.0 - ((p10 - v) / step) * 10.0
+    } else if v <= p25 {
+        10.0 + ((v - p10) / (p25 - p10).max(0.05)) * 15.0
+    } else if v <= p50 {
+        25.0 + ((v - p25) / (p50 - p25).max(0.05)) * 25.0
+    } else if v <= p75 {
+        50.0 + ((v - p50) / (p75 - p50).max(0.05)) * 25.0
+    } else if v <= p90 {
+        75.0 + ((v - p75) / (p90 - p75).max(0.05)) * 15.0
+    } else {
+        let step = (p90 - p75).max(0.05);
+        90.0 + ((v - p90) / step) * 9.0
+    };
+    (pct.round() as i64).clamp(1, 99)
+}
+
+/// Evaluate live Grand Masters run quality on ANY turn `1..=78` using the Trained RL NN's
+/// Critic `V(s)` percentile curve + GucciRat's verified Junior structural brick ("Door") rules!
+/// Falls back to `None` when non-GM or when `.bin` weights are not loaded (caller falls back to static pace).
+pub fn evaluate_nn_run_pace(
+    state: &J,
+    scen_id: i64,
+    turn: i64,
+    cfg: &SweepyConfig,
+) -> Option<gemini::PaceCheckpoint> {
+    if scen_id != 5 || turn < 1 || turn > 78 {
+        return None;
+    }
+    let chara = state.get("chara_info")?;
+    let card_id = j_i64(chara.get("card_id"));
+    let mode_parent = cfg.mode == "parent_farmer";
+    let want_key = resolve_profile_key(&cfg.nn_model_profile, card_id, mode_parent);
+    let (model, used_key) = if let Some(m) = load_cached_model(want_key) {
+        (m, want_key)
+    } else {
+        let fb = if want_key == "satono_cm24" { "generalist" } else { "satono_cm24" };
+        (load_cached_model(fb)?, fb)
+    };
+
+    let bp = &cfg.strategy_coach.blueprint;
+    let sched_pid = scheduled_race_for_turn(state, turn, cfg).ok().flatten();
+    let vol_races = available_voluntary_races(state, turn);
+    let best_vol_grade = vol_races
+        .first()
+        .map(|r| match r.grade.as_str() {
+            "G1" => 1.0f32,
+            "G2" => 0.66f32,
+            "G3" => 0.33f32,
+            _ => 0.0f32,
+        })
+        .unwrap_or(0.0);
+    let goal_urg = gemini::evaluate_goal_race_urgency(state, turn);
+    let (obs, mask) = extract_obs_and_mask(
+        state,
+        turn,
+        bp.target_stats,
+        bp.target_goddess_levels,
+        bp.prefer_red_anchors,
+        mode_parent,
+        sched_pid.is_some() || goal_urg.is_some(),
+        best_vol_grade,
+    );
+    let out = model.forward(&obs, &mask);
+    let v = out.value;
+
+    let knots = if mode_parent {
+        &V_KNOTS_GENERALIST_PAR
+    } else if used_key == "satono_cm24" {
+        &V_KNOTS_SATONO_ACE
+    } else {
+        &V_KNOTS_GENERALIST_ACE
+    };
+    let q = interpolate_v_quantiles(knots, turn);
+    let pct = estimate_v_percentile(v, q);
+    let p50 = q[2];
+    let dv = v - p50;
+
+    // Inspect structural Junior indicators (Ancestors unlock, bonded support cards, total Goddess bursts)
+    let anc = gemini::detect_ancestors_state(state);
+    let has_anc_in_deck = anc.partner_pos.is_some();
+    let pyr = parse_gm_pyramid_obs(state);
+    let total_bursts = pyr.levels[0] + pyr.levels[1] + pyr.levels[2];
+    let mut non_anc_cards = 0usize;
+    let mut bonded_ge80 = 0usize;
+    if let Some(arr) = chara.get("evaluation_info_array").and_then(|v| v.as_array()) {
+        for row in arr {
+            let pid = j_i64(row.get("target_id")).max(j_i64(row.get("training_partner_id")));
+            if (1..=6).contains(&pid) && anc.partner_pos != Some(pid) {
+                non_anc_cards += 1;
+                if j_i64(row.get("evaluation")) >= 80 {
+                    bonded_ge80 += 1;
+                }
+            }
+        }
+    }
+
+    let prof_lbl = if mode_parent {
+        "Parent NN"
+    } else if used_key == "satono_cm24" {
+        "Satono NN"
+    } else {
+        "Ace NN"
+    };
+
+    // 1) Junior Structural Brick ("Door") Checks (GucciRat VOD rules, Ace mode only):
+    //    - Ancestors still un-unlocked past T20 (T21..=25)
+    //    - Poor bonds (<=1 card >=80) AND <2 bursts by T23..=25
+    let mut brick_reason: Option<String> = None;
+    if !mode_parent && (21..=25).contains(&turn) {
+        if has_anc_in_deck && !anc.outing_unlocked {
+            brick_reason = Some(format!("Ancestors un-unlocked at T{turn}"));
+        } else if turn >= 23 && non_anc_cards >= 4 && bonded_ge80 <= 1 && total_bursts < 2 {
+            brick_reason = Some(format!("Only {bonded_ge80}/{non_anc_cards} bonded & {total_bursts} bursts at T{turn}"));
+        }
+    }
+
+    let (verdict, headline) = if let Some(ref br) = brick_reason {
+        ("restart", format!("DOOR RECOMMENDED ({br})"))
+    } else if turn >= 69 {
+        // Endgame / Finals: never suggest restart — show final projected run tier
+        if pct >= 80 {
+            ("ahead", format!("FINAL RUN HIGH-ROLL · Top {}%", (100 - pct).max(1)))
+        } else if pct >= 35 {
+            ("on_track", format!("FINAL RUN SOLID · {pct}th pct"))
+        } else {
+            ("behind", format!("FINAL RUN LOW-ROLL · {pct}th pct"))
+        }
+    } else if (36..=68).contains(&turn) && pct <= 12 {
+        // Decisive mid/late Door cutoff (1–4% high-roll odds at T36–T60!)
+        ("restart", format!("DOOR RECOMMENDED · Bottom {pct}%"))
+    } else if turn >= 30 && pct <= 25 {
+        ("behind", format!("BELOW PACE · {pct}th pct"))
+    } else if turn < 30 && pct <= 12 {
+        ("behind", format!("SLOW START · {pct}th pct (wait for T36)"))
+    } else if pct >= 80 {
+        ("ahead", format!("HIGH-ROLL · Top {}%", (100 - pct).max(1)))
+    } else {
+        ("on_track", format!("ON PACE · {pct}th pct"))
+    };
+
+    let detail = format!(
+        "V={v:.2} ({dv:+.2} vs p50 {p50:.2}) · G:{}/{}/{} · Bond:{bonded_ge80}/{non_anc_cards} [{prof_lbl}]",
+        pyr.levels[0], pyr.levels[1], pyr.levels[2]
+    );
+
+    Some(gemini::PaceCheckpoint {
+        checkpoint_turn: turn,
+        label: format!("T{turn} {prof_lbl}"),
+        verdict: verdict.into(),
+        headline,
+        detail,
+        effective_gap: pct,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1658,5 +1895,27 @@ mod tests {
         let st_t29_poor = mk_satono_state(29, 1000, 20);
         let races_poor = gemini::available_voluntary_races(&st_t29_poor, 29);
         assert!(!races_poor.iter().any(|r| r.program_id == 169));
+    }
+
+    #[test]
+    fn nn_v_percentile_and_junior_door_alert_work_cleanly() {
+        let q = interpolate_v_quantiles(&V_KNOTS_SATONO_ACE, 48);
+        assert_eq!(estimate_v_percentile(q[0], q), 10);
+        assert_eq!(estimate_v_percentile(q[2], q), 50);
+        assert_eq!(estimate_v_percentile(q[4], q), 90);
+        assert!(estimate_v_percentile(q[0] - 0.8, q) <= 5);
+        assert!(estimate_v_percentile(q[4] + 0.8, q) >= 95);
+
+        // If v4 Satono weights exist on disk, verify live evaluate_nn_run_pace detects T22 Ancestors un-unlocked Door!
+        let mut st = mk_satono_state(22, 1321, 20);
+        st["chara_info"]["evaluation_info_array"] = json!([
+            {"target_id": 6, "evaluation": 25, "is_outing": 0, "story_step": 0}
+        ]);
+        let cfg = SweepyConfig::default();
+        if let Some(cp) = evaluate_nn_run_pace(&st, 5, 22, &cfg) {
+            assert_eq!(cp.verdict, "restart");
+            assert!(cp.headline.contains("DOOR RECOMMENDED"));
+            assert!(cp.headline.contains("Ancestors"));
+        }
     }
 }
