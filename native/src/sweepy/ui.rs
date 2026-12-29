@@ -1188,11 +1188,12 @@ pub(crate) fn draw_hud_window(ui: &Ui) {
                     );
                 }
 
-                // Run Pace Checkpoint Alert (T24 Junior End / T37 Summer 1 / T48 Classic End / T72 Senior End)
+                // Live NN V(s) Run Quality & Door Gauge
                 if let Some(cp) = &t.pace_checkpoint {
                     let (p_col, prefix) = match cp.verdict.as_str() {
                         "restart" => (BAD, "!! "),
-                        "behind" => (WARN, "! "),
+                        "behind" => (WARN, ""),
+                        "early" => (DIM, ""),
                         _ => (GOOD, ""),
                     };
                     if cp.verdict == "restart" {

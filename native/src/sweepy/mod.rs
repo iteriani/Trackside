@@ -1588,7 +1588,19 @@ impl EngineState {
         ];
         let cfg_now = get_config();
         let state_val = J::Object(self.state.clone());
+        // Preserve last valid Home-board NN V(s) reading across empty `(+0)` event/transition packets
+        let prev_pace = ui_lock()
+            .lock()
+            .ok()
+            .and_then(|u| {
+                if u.telemetry.card_id == card_id && turn_val >= u.telemetry.turn {
+                    u.telemetry.pace_checkpoint.clone()
+                } else {
+                    None
+                }
+            });
         let pace_checkpoint = nn_ev::evaluate_nn_run_pace(&state_val, self.scenario_id, turn_val, &cfg_now)
+            .or(prev_pace)
             .or_else(|| gemini::evaluate_run_pace(turn_val, stats_arr, &cfg_now.strategy_coach.blueprint));
 
         let snap = TelemetrySnap {

@@ -1525,58 +1525,73 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
 
 // ── Live NN Critic V(s) Percentile & Structural "Door" Run-Quality Predictor ─
 
-/// Calibrated `v4` Critic `V(s)` percentile knots `(turn, [p10, p25, p50, p75, p90])`
-/// measured over 1,000 deterministic careers each on `gm_sim_v4.dll`.
+/// Calibrated `v5` Critic `V(s)` percentile knots `(turn, [p10, p25, p50, p75, p90])`
+/// measured over 1,000 deterministic careers each on `gm_sim_v5.dll`.
 const V_KNOTS_SATONO_ACE: [(i64, [f32; 5]); 14] = [
-    (1, [17.82, 17.86, 17.90, 17.95, 17.99]),
-    (6, [18.00, 18.11, 18.23, 18.35, 18.44]),
-    (12, [18.37, 18.55, 18.73, 18.88, 19.05]),
-    (18, [18.89, 19.15, 19.37, 19.60, 19.82]),
-    (24, [19.42, 19.70, 20.00, 20.29, 20.55]),
-    (30, [19.69, 20.12, 20.46, 20.81, 21.09]),
-    (36, [20.21, 20.66, 21.07, 21.48, 21.80]),
-    (42, [20.89, 21.31, 21.80, 22.22, 22.61]),
-    (48, [21.40, 21.99, 22.51, 23.00, 23.40]),
-    (54, [21.24, 21.84, 22.47, 23.07, 23.45]),
-    (60, [21.80, 22.50, 23.17, 23.78, 24.22]),
-    (66, [22.33, 23.19, 23.98, 24.61, 25.04]),
-    (72, [22.95, 23.94, 24.77, 25.50, 25.97]),
-    (77, [22.27, 23.20, 24.21, 24.92, 25.45]),
+    (1, [14.24, 14.29, 14.34, 14.40, 14.45]),
+    (6, [14.37, 14.46, 14.58, 14.71, 14.82]),
+    (12, [14.71, 14.85, 15.01, 15.19, 15.33]),
+    (18, [15.19, 15.37, 15.59, 15.82, 16.01]),
+    (24, [15.60, 15.87, 16.15, 16.44, 16.68]),
+    (30, [15.98, 16.32, 16.70, 17.02, 17.29]),
+    (36, [16.69, 17.00, 17.37, 17.71, 17.97]),
+    (42, [17.16, 17.60, 18.01, 18.41, 18.68]),
+    (48, [17.72, 18.20, 18.66, 19.09, 19.42]),
+    (54, [17.71, 18.19, 18.70, 19.12, 19.46]),
+    (60, [18.24, 18.76, 19.26, 19.74, 20.08]),
+    (66, [18.83, 19.42, 20.04, 20.57, 20.98]),
+    (72, [19.37, 20.02, 20.65, 21.24, 21.70]),
+    (77, [18.76, 19.30, 20.02, 20.59, 21.04]),
 ];
 
 const V_KNOTS_GENERALIST_ACE: [(i64, [f32; 5]); 14] = [
-    (1, [16.94, 17.45, 17.57, 17.69, 17.79]),
-    (6, [17.31, 17.68, 17.89, 18.08, 18.25]),
-    (12, [17.75, 18.08, 18.36, 18.62, 18.85]),
-    (18, [18.20, 18.60, 18.96, 19.28, 19.59]),
-    (24, [18.77, 19.19, 19.61, 20.01, 20.33]),
-    (30, [19.07, 19.60, 20.04, 20.44, 20.80]),
-    (36, [19.59, 20.15, 20.63, 21.13, 21.52]),
-    (42, [20.12, 20.77, 21.31, 21.82, 22.26]),
-    (48, [20.77, 21.40, 22.00, 22.57, 23.01]),
-    (54, [20.66, 21.38, 22.08, 22.62, 23.11]),
-    (60, [21.22, 22.03, 22.79, 23.40, 23.86]),
-    (66, [21.82, 22.71, 23.56, 24.22, 24.73]),
-    (72, [22.47, 23.45, 24.43, 25.08, 25.61]),
-    (77, [21.95, 22.80, 23.83, 24.56, 25.10]),
+    (1, [13.24, 13.97, 14.15, 14.28, 14.41]),
+    (6, [13.50, 14.12, 14.37, 14.59, 14.75]),
+    (12, [13.96, 14.47, 14.79, 15.04, 15.24]),
+    (18, [14.40, 14.95, 15.35, 15.67, 15.97]),
+    (24, [15.00, 15.49, 15.97, 16.30, 16.65]),
+    (30, [15.25, 15.82, 16.34, 16.75, 17.14]),
+    (36, [15.74, 16.35, 16.92, 17.42, 17.81]),
+    (42, [16.34, 17.00, 17.56, 18.09, 18.49]),
+    (48, [17.00, 17.66, 18.20, 18.77, 19.18]),
+    (54, [16.99, 17.55, 18.14, 18.71, 19.12]),
+    (60, [17.58, 18.16, 18.79, 19.37, 19.83]),
+    (66, [18.19, 18.84, 19.49, 20.09, 20.65]),
+    (72, [18.88, 19.55, 20.19, 20.81, 21.34]),
+    (77, [18.31, 18.94, 19.62, 20.21, 20.73]),
 ];
 
 const V_KNOTS_GENERALIST_PAR: [(i64, [f32; 5]); 14] = [
-    (1, [25.30, 25.88, 26.06, 26.26, 26.75]),
-    (6, [25.83, 26.26, 26.60, 26.88, 27.27]),
-    (12, [26.61, 27.00, 27.39, 27.76, 28.14]),
-    (18, [27.38, 27.80, 28.27, 28.68, 29.11]),
-    (24, [28.18, 28.66, 29.15, 29.63, 30.04]),
-    (30, [28.66, 29.19, 29.81, 30.26, 30.73]),
-    (36, [29.31, 29.78, 30.40, 30.92, 31.39]),
-    (42, [30.11, 30.64, 31.27, 31.84, 32.30]),
-    (48, [30.83, 31.36, 31.97, 32.58, 32.99]),
-    (54, [30.91, 31.46, 32.11, 32.73, 33.21]),
-    (60, [31.53, 32.15, 32.77, 33.37, 33.96]),
-    (66, [32.39, 33.02, 33.66, 34.32, 34.85]),
-    (72, [33.18, 33.80, 34.50, 35.19, 35.71]),
-    (77, [32.85, 33.54, 34.21, 34.80, 35.36]),
+    (1, [20.91, 21.33, 21.86, 22.17, 22.41]),
+    (6, [21.29, 21.79, 22.32, 22.72, 23.01]),
+    (12, [21.89, 22.47, 23.03, 23.53, 23.94]),
+    (18, [22.59, 23.23, 23.85, 24.49, 24.93]),
+    (24, [23.33, 24.01, 24.70, 25.40, 25.88]),
+    (30, [23.85, 24.60, 25.42, 26.14, 26.69]),
+    (36, [24.47, 25.25, 26.10, 26.88, 27.52]),
+    (42, [25.24, 26.09, 27.04, 27.84, 28.55]),
+    (48, [25.75, 26.76, 27.82, 28.63, 29.35]),
+    (54, [25.96, 27.00, 28.03, 28.92, 29.60]),
+    (60, [26.64, 27.76, 28.85, 29.74, 30.45]),
+    (66, [27.43, 28.56, 29.70, 30.64, 31.43]),
+    (72, [28.09, 29.31, 30.50, 31.53, 32.43]),
+    (77, [27.96, 29.05, 30.19, 31.30, 32.07]),
 ];
+
+fn ordinal_pct(n: i64) -> String {
+    let mod100 = n % 100;
+    let suf = if (11..=13).contains(&mod100) {
+        "th"
+    } else {
+        match n % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        }
+    };
+    format!("{n}{suf}")
+}
 
 fn interpolate_v_quantiles(knots: &[(i64, [f32; 5])], turn: i64) -> [f32; 5] {
     if turn <= knots[0].0 {
@@ -1668,6 +1683,13 @@ pub fn evaluate_nn_run_pace(
         sched_pid.is_some() || goal_urg.is_some(),
         best_vol_grade,
     );
+    // Only evaluate Critic V(s) on live Home / mandatory-race boards (skip empty `(+0)` event/transition
+    // packets so V(s) never flickers to a false low percentile mid-event!).
+    let has_live_board = (0..5).any(|f| mask[f]) || obs[14] > 0.5;
+    if !has_live_board {
+        return None;
+    }
+
     let out = model.forward(&obs, &mask);
     let v = out.value;
 
@@ -1702,13 +1724,7 @@ pub fn evaluate_nn_run_pace(
         }
     }
 
-    let prof_lbl = if mode_parent {
-        "Parent NN"
-    } else if used_key == "satono_cm24" {
-        "Satono NN"
-    } else {
-        "Ace NN"
-    };
+    let pct_ord = ordinal_pct(pct);
 
     // 1) Junior Structural Brick ("Door") Checks (GucciRat VOD rules, Ace mode only):
     //    - Ancestors still un-unlocked past T20 (T21..=25)
@@ -1716,44 +1732,63 @@ pub fn evaluate_nn_run_pace(
     let mut brick_reason: Option<String> = None;
     if !mode_parent && (21..=25).contains(&turn) {
         if has_anc_in_deck && !anc.outing_unlocked {
-            brick_reason = Some(format!("Ancestors un-unlocked at T{turn}"));
+            brick_reason = Some(format!("Ancestors un-unlocked T{turn}"));
         } else if turn >= 23 && non_anc_cards >= 4 && bonded_ge80 <= 1 && total_bursts < 2 {
-            brick_reason = Some(format!("Only {bonded_ge80}/{non_anc_cards} bonded & {total_bursts} bursts at T{turn}"));
+            brick_reason = Some(format!("Bond {bonded_ge80}/{non_anc_cards} & {total_bursts} bursts"));
         }
     }
 
-    let (verdict, headline) = if let Some(ref br) = brick_reason {
-        ("restart", format!("DOOR RECOMMENDED ({br})"))
+    // Compact 1-line readout (no duplicate Goddess counts, no noisy Pre-Debut warnings, proper 1st/2nd/3rd ordinals)
+    let (verdict, headline, detail) = if let Some(ref br) = brick_reason {
+        (
+            "restart",
+            format!("DOOR? {br}"),
+            format!("V {v:.2} ({dv:+.2}) · {pct_ord} pct"),
+        )
+    } else if turn < 15 {
+        (
+            "early",
+            format!("Run: Early (T{turn})"),
+            format!("V {v:.2} ({dv:+.2}) · Bond {bonded_ge80}/{non_anc_cards}"),
+        )
     } else if turn >= 69 {
-        // Endgame / Finals: never suggest restart — show final projected run tier
-        if pct >= 80 {
-            ("ahead", format!("FINAL RUN HIGH-ROLL · Top {}%", (100 - pct).max(1)))
+        let tier = if pct >= 80 {
+            ("ahead", format!("Run: Top {}% HIGH-ROLL", (100 - pct).max(1)))
         } else if pct >= 35 {
-            ("on_track", format!("FINAL RUN SOLID · {pct}th pct"))
+            ("on_track", format!("Run: {pct_ord} pct"))
         } else {
-            ("behind", format!("FINAL RUN LOW-ROLL · {pct}th pct"))
-        }
+            ("behind", format!("Run: {pct_ord} pct (Low-Roll)"))
+        };
+        (tier.0, tier.1, format!("V {v:.2} ({dv:+.2})"))
     } else if (36..=68).contains(&turn) && pct <= 12 {
-        // Decisive mid/late Door cutoff (1–4% high-roll odds at T36–T60!)
-        ("restart", format!("DOOR RECOMMENDED · Bottom {pct}%"))
-    } else if turn >= 30 && pct <= 25 {
-        ("behind", format!("BELOW PACE · {pct}th pct"))
-    } else if turn < 30 && pct <= 12 {
-        ("behind", format!("SLOW START · {pct}th pct (wait for T36)"))
+        (
+            "restart",
+            format!("DOOR? Bottom {pct}%"),
+            format!("V {v:.2} ({dv:+.2} vs p50 {p50:.1})"),
+        )
     } else if pct >= 80 {
-        ("ahead", format!("HIGH-ROLL · Top {}%", (100 - pct).max(1)))
+        (
+            "ahead",
+            format!("Run: Top {}% HIGH-ROLL", (100 - pct).max(1)),
+            format!("V {v:.2} ({dv:+.2}) · Bond {bonded_ge80}/{non_anc_cards}"),
+        )
+    } else if pct <= 25 {
+        (
+            "behind",
+            format!("Run: {pct_ord} pct (Below Pace)"),
+            format!("V {v:.2} ({dv:+.2}) · Bond {bonded_ge80}/{non_anc_cards}"),
+        )
     } else {
-        ("on_track", format!("ON PACE · {pct}th pct"))
+        (
+            "on_track",
+            format!("Run: {pct_ord} pct"),
+            format!("V {v:.2} ({dv:+.2}) · Bond {bonded_ge80}/{non_anc_cards}"),
+        )
     };
-
-    let detail = format!(
-        "V={v:.2} ({dv:+.2} vs p50 {p50:.2}) · G:{}/{}/{} · Bond:{bonded_ge80}/{non_anc_cards} [{prof_lbl}]",
-        pyr.levels[0], pyr.levels[1], pyr.levels[2]
-    );
 
     Some(gemini::PaceCheckpoint {
         checkpoint_turn: turn,
-        label: format!("T{turn} {prof_lbl}"),
+        label: format!("T{turn}"),
         verdict: verdict.into(),
         headline,
         detail,
@@ -1906,7 +1941,13 @@ mod tests {
         assert!(estimate_v_percentile(q[0] - 0.8, q) <= 5);
         assert!(estimate_v_percentile(q[4] + 0.8, q) >= 95);
 
-        // If v4 Satono weights exist on disk, verify live evaluate_nn_run_pace detects T22 Ancestors un-unlocked Door!
+        assert_eq!(ordinal_pct(1), "1st");
+        assert_eq!(ordinal_pct(2), "2nd");
+        assert_eq!(ordinal_pct(3), "3rd");
+        assert_eq!(ordinal_pct(11), "11th");
+        assert_eq!(ordinal_pct(21), "21st");
+
+        // If v5 Satono weights exist on disk, verify live evaluate_nn_run_pace detects T22 Ancestors un-unlocked Door!
         let mut st = mk_satono_state(22, 1321, 20);
         st["chara_info"]["evaluation_info_array"] = json!([
             {"target_id": 6, "evaluation": 25, "is_outing": 0, "story_step": 0}
@@ -1914,8 +1955,13 @@ mod tests {
         let cfg = SweepyConfig::default();
         if let Some(cp) = evaluate_nn_run_pace(&st, 5, 22, &cfg) {
             assert_eq!(cp.verdict, "restart");
-            assert!(cp.headline.contains("DOOR RECOMMENDED"));
+            assert!(cp.headline.contains("DOOR?"));
             assert!(cp.headline.contains("Ancestors"));
         }
+
+        // Empty non-Home event frame (no command_info_array) must return None so UI preserves last valid V(s)!
+        let mut st_ev = mk_satono_state(22, 1321, 20);
+        st_ev["home_info"]["command_info_array"] = json!([]);
+        assert!(evaluate_nn_run_pace(&st_ev, 5, 22, &cfg).is_none());
     }
 }
