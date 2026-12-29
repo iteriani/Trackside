@@ -2369,7 +2369,16 @@ pub(crate) fn apply_scoremaxxer_schedule_override(
     turn: i64,
     cfg: &SweepyConfig,
 ) -> AdviceSnap {
-    if cfg.mode == "parent_farmer" || !cfg.force_schedule_in_scoremaxxer {
+    let enforce_sched = (cfg.mode == "parent_farmer" && cfg.brain_engine != "sweepy_api")
+        || (cfg.mode != "parent_farmer" && cfg.force_schedule_in_scoremaxxer);
+    if !enforce_sched {
+        return advice;
+    }
+    // Never waste an ALREADY-ACTIVE Blue/Yellow training burst on an optional [SCHED] race!
+    if matches!(
+        gemini::parse_gm_pyramid(state).and_then(|p| p.active_goddess).as_deref(),
+        Some("Blue" | "Yellow")
+    ) {
         return advice;
     }
     let is_home_action = matches!(

@@ -1174,20 +1174,26 @@ pub fn extract_obs_and_mask(
         for f in 0..5 {
             mask[f] = facs[f].present && facs[f].enabled;
         }
-        mask[5] = cmd_enabled(if is_summer { 304 } else { 701 });
-        if !is_summer {
-            mask[6] = anc.outing_unlocked && anc.dates_remaining.unwrap_or(0) > 0 && cmd_enabled(390);
-            mask[7] = cmd_enabled(301);
-            mask[8] = has_bad_cond && cmd_enabled(801);
+        // v6: Blue & Yellow Wisdom ONLY boost Training — never waste an active Blue/Yellow burst
+        // on Rest, Outing, Infirmary, or a voluntary Race (when at least one training is enabled)!
+        let any_train_enabled = (0..5).any(|f| mask[f]);
+        let training_only_burst = matches!(pyr.active_goddess, Some(1) | Some(2)) && any_train_enabled;
+        if !training_only_burst {
+            mask[5] = cmd_enabled(if is_summer { 304 } else { 701 });
+            if !is_summer {
+                mask[6] = anc.outing_unlocked && anc.dates_remaining.unwrap_or(0) > 0 && cmd_enabled(390);
+                mask[7] = cmd_enabled(301);
+                mask[8] = has_bad_cond && cmd_enabled(801);
+            }
+            let race_ok = cmd_enabled(401) && consec_races < 2;
+            mask[9] = if turn < 13 || !race_ok {
+                false
+            } else if is_scheduled_race {
+                true
+            } else {
+                !is_summer && turn <= 72 && clamped_grade > 0.0
+            };
         }
-        let race_ok = cmd_enabled(401);
-        mask[9] = if turn < 13 || !race_ok {
-            false
-        } else if is_scheduled_race {
-            true
-        } else {
-            !is_summer && turn <= 72 && clamped_grade > 0.0
-        };
     }
     mask[10] = pyr.ready_burst.is_some() && pyr.active_goddess.is_none();
     obs[167] = if mask[9] { 1.0 } else { 0.0 };
@@ -1341,6 +1347,14 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
     };
 
     let bp = &cfg.strategy_coach.blueprint;
+    // In Parent Farmer mode, normalize Ace targets (>=1350) to Parent 3★ spark targets
+    // ([1150, 800, 1150, 650, 950]) so Generalist NN stays in-distribution without requiring
+    // manual blueprint switching!
+    let eff_targets = if mode_parent && bp.target_stats.iter().any(|&t| t >= 1350) {
+        [1150, 800, 1150, 650, 950]
+    } else {
+        bp.target_stats
+    };
     let sched_pid = scheduled_race_for_turn(state, turn, cfg).ok().flatten();
     let vol_races = available_voluntary_races(state, turn);
     let top_vol_pid = vol_races.first().map(|r| r.program_id);
@@ -1360,7 +1374,7 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
     let (obs, mut mask) = extract_obs_and_mask(
         state,
         turn,
-        bp.target_stats,
+        eff_targets,
         bp.target_goddess_levels,
         bp.prefer_red_anchors,
         mode_parent,
@@ -1661,6 +1675,11 @@ pub fn evaluate_nn_run_pace(
     };
 
     let bp = &cfg.strategy_coach.blueprint;
+    let eff_targets = if mode_parent && bp.target_stats.iter().any(|&t| t >= 1350) {
+        [1150, 800, 1150, 650, 950]
+    } else {
+        bp.target_stats
+    };
     let sched_pid = scheduled_race_for_turn(state, turn, cfg).ok().flatten();
     let vol_races = available_voluntary_races(state, turn);
     let best_vol_grade = vol_races
@@ -1676,7 +1695,7 @@ pub fn evaluate_nn_run_pace(
     let (obs, mask) = extract_obs_and_mask(
         state,
         turn,
-        bp.target_stats,
+        eff_targets,
         bp.target_goddess_levels,
         bp.prefer_red_anchors,
         mode_parent,
@@ -1963,5 +1982,18 @@ mod tests {
         let mut st_ev = mk_satono_state(22, 1321, 20);
         st_ev["home_info"]["command_info_array"] = json!([]);
         assert!(evaluate_nn_run_pace(&st_ev, 5, 22, &cfg).is_none());
+
+        // v6 Mask check #1: Active Blue (9041) or Yellow (9042) Wisdom masks out Rest/Outing/Infirmary/Race!
+        let mut st_blue = mk_satono_state(65, 250_000, 20);
+        st_blue["venus_data_set"]["venus_spirit_active_effect_info_array"] = json!([{"chara_id": 9041}]);
+        let (_obs_b, mask_b) = extract_obs_and_mask(&st_blue, 65, [1480, 1200, 1200, 900, 1180], [5, 4, 3], true, false, false, 1.0);
+        assert!(mask_b[0] && mask_b[1] && mask_b[4]);
+        assert!(!mask_b[5] && !mask_b[6] && !mask_b[7] && !mask_b[8] && !mask_b[9]);
+
+        // v6 Mask check #2: 2 consecutive prior races (T67 + T68) masks out voluntary Race on T69!
+        let mut st_c2 = mk_satono_state(69, 250_000, 20);
+        st_c2["race_history"] = json!([{"turn": 67, "result_rank": 1}, {"turn": 68, "result_rank": 1}]);
+        let (_obs_c2, mask_c2) = extract_obs_and_mask(&st_c2, 69, [1480, 1200, 1200, 900, 1180], [5, 4, 3], true, false, false, 1.0);
+        assert!(!mask_c2[9], "3rd consecutive voluntary race must be masked out!");
     }
 }
