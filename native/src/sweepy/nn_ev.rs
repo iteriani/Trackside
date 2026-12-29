@@ -1075,21 +1075,30 @@ pub fn extract_obs_and_mask(
 
     let cur_stats = gemini::current_stats_arr(state);
     let caps = gemini::max_stats_arr(state);
-    let mut fac_levels = [1i64; 5];
-    if let Some(arr) = chara.and_then(|c| c.get("training_level_info_array")).and_then(|v| v.as_array()) {
-        for row in arr {
-            let cid = j_i64(row.get("command_id"));
-            let lv = j_i64(row.get("level")).max(1);
-            let idx = match cid {
-                101 | 601 => Some(0),
-                105 | 602 => Some(1),
-                102 | 603 => Some(2),
-                103 | 604 => Some(3),
-                106 | 605 => Some(4),
-                _ => None,
-            };
-            if let Some(i) = idx {
-                fac_levels[i] = lv;
+    let mut fac_levels = if is_summer || pyr.active_goddess == Some(0) {
+        // Match gm_sim::eff_fac_level: Summer Camp and Active Red Wisdom push all facilities to Lv5+
+        [5i64; 5]
+    } else {
+        [1i64; 5]
+    };
+    if !is_summer && pyr.active_goddess != Some(0) {
+        if let Some(arr) = chara.and_then(|c| c.get("training_level_info_array")).and_then(|v| v.as_array()) {
+            for row in arr {
+                let cid = j_i64(row.get("command_id"));
+                let lv = j_i64(row.get("level")).max(1);
+                // Only read normal facility IDs (101/105/102/103/106); live API ALWAYS appends
+                // Summer IDs 601..=605 at level=5, which previously overwrote all levels to Lv5!
+                let idx = match cid {
+                    101 => Some(0),
+                    105 => Some(1),
+                    102 => Some(2),
+                    103 => Some(3),
+                    106 => Some(4),
+                    _ => None,
+                };
+                if let Some(i) = idx {
+                    fac_levels[i] = lv;
+                }
             }
         }
     }
@@ -1165,17 +1174,23 @@ pub fn extract_obs_and_mask(
     write_shard(&mut obs, 156, outing_shard);
     write_shard(&mut obs, 160, pyr.command_shards.get(&401).copied());
 
-    if !deck_partner_ids.is_empty() {
+    // Match gm_sim obs[164..165]: average bond & >=80 fraction over the 5 Stat cards (exclude Ancestors Group card)
+    let stat_deck_ids: Vec<i64> = deck_partner_ids
+        .iter()
+        .copied()
+        .filter(|&pid| anc_pos != Some(pid))
+        .collect();
+    if !stat_deck_ids.is_empty() {
         let mut bond_sum = 0i64;
         let mut ge80 = 0usize;
-        for pid in &deck_partner_ids {
+        for pid in &stat_deck_ids {
             let b = eval_by_partner.get(pid).copied().unwrap_or(0);
             bond_sum += b;
             if b >= 80 {
                 ge80 += 1;
             }
         }
-        let n = deck_partner_ids.len() as f32;
+        let n = stat_deck_ids.len() as f32;
         obs[164] = (bond_sum as f32 / n) / 100.0;
         obs[165] = ge80 as f32 / n;
     }
@@ -1335,6 +1350,31 @@ fn action_to_decision_json(
 /// Evaluate any career state using the trained `GMEV` v1 Neural Network on Grand Masters
 /// Home turns, falling back seamlessly to `local_ev::decide` for events, race macros,
 /// finish screens, non-GM scenarios, or missing `.bin` weights.
+/// Align blueprint goal inputs to each model's trained distribution so zero-variance specialist
+/// constants (e.g. `satono_cm24` trained with constant `target_goddess = [5, 4, 3]`, `std = 0.01`)
+/// never suffer a -10 sigma normalization shock when the user's blueprint says `[5, 3, 3]`.
+fn effective_nn_goals(
+    used_key: &str,
+    mode_parent: bool,
+    cfg: &SweepyConfig,
+) -> ([i64; 5], [i64; 3], bool, bool) {
+    let bp = &cfg.strategy_coach.blueprint;
+    if used_key == "satono_cm24" {
+        let t = [
+            bp.target_stats[0].clamp(1480, 1500),
+            bp.target_stats[1].clamp(1180, 1220),
+            bp.target_stats[2].clamp(1180, 1220),
+            bp.target_stats[3].clamp(880, 920),
+            bp.target_stats[4].clamp(1160, 1200),
+        ];
+        (t, [5, 4, 3], true, false)
+    } else if mode_parent && bp.target_stats.iter().any(|&t| t >= 1350) {
+        ([1150, 800, 1150, 650, 950], bp.target_goddess_levels, bp.prefer_red_anchors, true)
+    } else {
+        (bp.target_stats, bp.target_goddess_levels, bp.prefer_red_anchors, mode_parent)
+    }
+}
+
 pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDecision {
     // Non-GM or non-Home interactive screens (events, race start/end, finish, minigame) -> local_ev
     let chara = state.get("chara_info");
@@ -1374,15 +1414,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
         }
     };
 
-    let bp = &cfg.strategy_coach.blueprint;
-    // In Parent Farmer mode, normalize Ace targets (>=1350) to Parent 3★ spark targets
-    // ([1150, 800, 1150, 650, 950]) so Generalist NN stays in-distribution without requiring
-    // manual blueprint switching!
-    let eff_targets = if mode_parent && bp.target_stats.iter().any(|&t| t >= 1350) {
-        [1150, 800, 1150, 650, 950]
-    } else {
-        bp.target_stats
-    };
+    let (eff_targets, eff_goddess, eff_red_anchors, eff_mode_parent) =
+        effective_nn_goals(used_key, mode_parent, cfg);
     let sched_pid = scheduled_race_for_turn(state, turn, cfg).ok().flatten();
     let vol_races = available_voluntary_races(state, turn);
     let top_vol_pid = vol_races.first().map(|r| r.program_id);
@@ -1408,9 +1441,9 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
         state,
         turn,
         eff_targets,
-        bp.target_goddess_levels,
-        bp.prefer_red_anchors,
-        mode_parent,
+        eff_goddess,
+        eff_red_anchors,
+        eff_mode_parent,
         sched_pid.is_some() || urgent_goal_race,
         best_vol_grade,
     );
@@ -1713,12 +1746,8 @@ pub fn evaluate_nn_run_pace(
         (load_cached_model(fb)?, fb)
     };
 
-    let bp = &cfg.strategy_coach.blueprint;
-    let eff_targets = if mode_parent && bp.target_stats.iter().any(|&t| t >= 1350) {
-        [1150, 800, 1150, 650, 950]
-    } else {
-        bp.target_stats
-    };
+    let (eff_targets, eff_goddess, eff_red_anchors, eff_mode_parent) =
+        effective_nn_goals(used_key, mode_parent, cfg);
     let sched_pid = scheduled_race_for_turn(state, turn, cfg).ok().flatten();
     let vol_races = available_voluntary_races(state, turn);
     let best_vol_grade = vol_races
@@ -1731,14 +1760,18 @@ pub fn evaluate_nn_run_pace(
         })
         .unwrap_or(0.0);
     let goal_urg = gemini::evaluate_goal_race_urgency(state, turn);
+    let urgent_goal_race = goal_urg
+        .as_ref()
+        .map(|u| u.must_race_now || u.prefer_race_now)
+        .unwrap_or(false);
     let (obs, mask) = extract_obs_and_mask(
         state,
         turn,
         eff_targets,
-        bp.target_goddess_levels,
-        bp.prefer_red_anchors,
-        mode_parent,
-        sched_pid.is_some() || goal_urg.is_some(),
+        eff_goddess,
+        eff_red_anchors,
+        eff_mode_parent,
+        sched_pid.is_some() || urgent_goal_race,
         best_vol_grade,
     );
     // Only evaluate Critic V(s) on live Home / mandatory-race boards (skip empty `(+0)` event/transition
@@ -2090,9 +2123,43 @@ mod tests {
         // Active Red burst on non-mandatory voluntary race turn must ALSO clear 8/8 and mask voluntary Race!
         let mut st_red = st_yel.clone();
         st_red["venus_data_set"]["venus_spirit_active_effect_info_array"] = json!([{"chara_id": 9040}]);
-        let (obs_r, mask_r) = extract_obs_and_mask(&st_red, 22, [1500, 1200, 1200, 900, 1200], [5, 3, 3], true, false, false, 0.33);
+        let (obs_r, mask_r) = extract_obs_and_mask(&st_red, 22, [1500, 1200, 1200, 900, 1200], [5, 4, 3], true, false, false, 0.33);
         assert_eq!(obs_r[58], 0.0);
         assert_eq!(obs_r[59], 1.0);
         assert!(!mask_r[9], "Active Red Lv6 burst must mask non-emergency voluntary race!");
+        // Active Red Lv6 pushes all effective facility levels to Lv5 (obs[31..36] == 1.0)
+        assert!(obs_r[31..36].iter().all(|&v| (v - 1.0).abs() < 1e-5));
+
+        // Regression test: live API appends Summer IDs 601..605 at level=5 in training_level_info_array
+        // on EVERY turn. Non-Summer turns must NOT let 601..605 overwrite normal facility levels 101..106!
+        let mut st_lv = mk_satono_state(10, 100, 10);
+        st_lv["chara_info"]["training_level_info_array"] = json!([
+            {"command_id": 101, "level": 2},
+            {"command_id": 105, "level": 1},
+            {"command_id": 102, "level": 1},
+            {"command_id": 103, "level": 1},
+            {"command_id": 106, "level": 3},
+            {"command_id": 601, "level": 5},
+            {"command_id": 602, "level": 5},
+            {"command_id": 603, "level": 5},
+            {"command_id": 604, "level": 5},
+            {"command_id": 605, "level": 5}
+        ]);
+        let (obs_lv, _) = extract_obs_and_mask(&st_lv, 10, [1500, 1200, 1200, 900, 1200], [5, 4, 3], true, false, false, 0.0);
+        assert!((obs_lv[31] - 0.25).abs() < 1e-5, "SPD Lv2 should be 0.25, got {}", obs_lv[31]);
+        assert!((obs_lv[32] - 0.00).abs() < 1e-5, "STA Lv1 should be 0.00, got {}", obs_lv[32]);
+        assert!((obs_lv[35] - 0.50).abs() < 1e-5, "WIT Lv3 should be 0.50, got {}", obs_lv[35]);
+        // Summer turn (T37) DOES use Lv5 across all 5 facilities
+        let (obs_sum, _) = extract_obs_and_mask(&st_lv, 37, [1500, 1200, 1200, 900, 1200], [5, 4, 3], true, false, false, 0.0);
+        assert!(obs_sum[31..36].iter().all(|&v| (v - 1.0).abs() < 1e-5));
+
+        // Regression test: satono_cm24 specialist normalizes [5, 3, 3] -> [5, 4, 3] to prevent
+        // -10 sigma OOD shock on zero-variance obs[47] that previously inflated V(s) to Top 1%!
+        let mut cfg_g = SweepyConfig::default();
+        cfg_g.strategy_coach.blueprint.target_goddess_levels = [5, 3, 3];
+        let (_, eff_g, _, _) = effective_nn_goals("satono_cm24", false, &cfg_g);
+        assert_eq!(eff_g, [5, 4, 3]);
+        let (_, eff_gen_g, _, _) = effective_nn_goals("generalist", false, &cfg_g);
+        assert_eq!(eff_gen_g, [5, 3, 3]);
     }
 }
