@@ -829,10 +829,41 @@ pub fn is_auto_buy_excluded_skill(skill_id: i32) -> bool {
     group_of(skill_id).map(is_auto_buy_excluded_group).unwrap_or(false)
 }
 
+/// Strict role filter for T31 Ramonu auto-buy:
+///   - If a skill is style-specific (`front`/`pace`/`late`/`end`), ONLY allow it when `only_style`
+///     is explicitly specified AND matches (when `only_style` is empty, reject ALL style-specific skills!).
+///   - If `only_distance` is specified, reject off-distance skills.
+///   - Reject off-surface skills (e.g. `dirt` on a Turf trainee, `turf` on a Dirt trainee).
+pub fn ramonu_role_allowed(role: &str, only_distance: &str, only_style: &str, prefer_turf: bool) -> bool {
+    if role.is_empty() {
+        return true;
+    }
+    let parts: Vec<&str> = role.split('/').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    let distances: Vec<&str> = parts.iter().copied().filter(|p| role_group(p) == "distance").collect();
+    let styles: Vec<&str> = parts.iter().copied().filter(|p| role_group(p) == "style").collect();
+    let surfaces: Vec<&str> = parts.iter().copied().filter(|p| role_group(p) == "surface").collect();
+    if !styles.is_empty() {
+        if only_style.is_empty() || !styles.contains(&only_style) {
+            return false;
+        }
+    }
+    if !only_distance.is_empty() && !distances.is_empty() && !distances.contains(&only_distance) {
+        return false;
+    }
+    if !surfaces.is_empty() {
+        let want_surf = if prefer_turf { "turf" } else { "dirt" };
+        if !surfaces.contains(&want_surf) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Pick the cheapest unowned **Velocity** skills matching `only_distance` / `only_style`
-/// (e.g. `"long"`, `""`) from the live Skill Learning screen so Mejiro Ramonu Wit SSR's unique
+/// (e.g. `"long"`, `"late"`) from the live Skill Learning screen so Mejiro Ramonu Wit SSR's unique
 /// reaches `target_total_velocity` (max 5 = +20% TrEff) right after Classic April Inspo (T31)
-/// without wasting SP on non-Velocity (green/recovery/accel) skills, self-HP-drain traps, or overshooting 5.
+/// without wasting SP on non-Velocity (green/recovery/accel) skills, self-HP-drain traps,
+/// off-style/off-surface skills, or overshooting 5.
 ///
 /// Accounts for Velocity skills already owned (including the trainee's own innate Unique if it is
 /// a Velocity skill, e.g. NY Satono Diamond's `110671`), deduplicates by chain `group_id`, and
@@ -850,6 +881,7 @@ pub fn pick_ramonu_skills(
     let Some(info) = chara_slot().lock().ok().and_then(|s| s.clone()) else {
         return Vec::new();
     };
+    let prefer_turf = info.proper_ground_turf >= info.proper_ground_dirt;
     let owned: HashSet<i32> = info.skill_array.iter().map(|s| s.skill_id).collect();
     let owned_vel = info
         .skill_array
@@ -882,7 +914,7 @@ pub fn pick_ramonu_skills(
         {
             continue;
         }
-        if !skill_matches_filter(&it.role, only_distance, only_style) {
+        if !ramonu_role_allowed(&it.role, only_distance, only_style, prefer_turf) {
             continue;
         }
         let cost = cost_map
@@ -1988,5 +2020,28 @@ mod auto_buy_tests {
         assert!(!is_auto_buy_excluded_skill(110671)); // Rain Cloud Bolt
         assert!(!is_auto_buy_excluded_skill(210091)); // Racing Spirit: Speed (no HP drain)
         assert!(!is_auto_buy_excluded_skill(200552)); // Normal white velocity skill
+    }
+
+    #[test]
+    fn ramonu_role_filter_blocks_wrong_style_and_unknown_style_specifics() {
+        // When style is "late" (e.g. Late Surger Satono Diamond):
+        assert!(!ramonu_role_allowed("front", "long", "late", true)); // blocks Front Runner Corners
+        assert!(!ramonu_role_allowed("pace", "long", "late", true));
+        assert!(!ramonu_role_allowed("end", "long", "late", true));
+        assert!(!ramonu_role_allowed("dirt", "long", "late", true));
+        assert!(!ramonu_role_allowed("mile", "long", "late", true));
+        assert!(ramonu_role_allowed("", "long", "late", true));
+        assert!(ramonu_role_allowed("long", "long", "late", true));
+        assert!(ramonu_role_allowed("late", "long", "late", true));
+        assert!(ramonu_role_allowed("long/late", "long", "late", true));
+        assert!(ramonu_role_allowed("late/pace", "long", "late", true));
+        assert!(ramonu_role_allowed("long/turf", "long", "late", true));
+
+        // When style is empty/unknown: NEVER buy ANY style-specific skill!
+        assert!(!ramonu_role_allowed("front", "long", "", true));
+        assert!(!ramonu_role_allowed("late", "long", "", true));
+        assert!(!ramonu_role_allowed("long/late", "long", "", true));
+        assert!(ramonu_role_allowed("", "long", "", true));
+        assert!(ramonu_role_allowed("long", "long", "", true));
     }
 }

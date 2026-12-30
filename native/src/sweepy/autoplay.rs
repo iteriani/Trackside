@@ -1185,12 +1185,29 @@ unsafe fn step_skill_buy_subflow(
                 return false;
             }
             let picks: Vec<i32> = if !is_terminal {
+                let ui_style = crate::settings::skill_filter_style();
+                let ramonu_style: String = if !ui_style.is_empty() {
+                    ui_style
+                } else {
+                    let rs = driver()
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.pending.as_ref().map(|p| p.running_style))
+                        .unwrap_or(0);
+                    match rs {
+                        1 => "front".into(),
+                        2 => "pace".into(),
+                        3 => "late".into(),
+                        4 => "end".into(),
+                        _ => String::new(),
+                    }
+                };
                 crate::skill_advisor::pick_ramonu_skills(
                     &costs,
                     target_count,
                     max_sp,
                     ramonu_dist,
-                    "",
+                    &ramonu_style,
                 )
             } else {
                 let cfg = get_config();
