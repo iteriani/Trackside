@@ -712,46 +712,43 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
         };
     }
 
-    // 7) Parent Farmer mode: honor user's scheduled race if it passes fatigue/aptitude/rainbow guards
+    // 7) Parent Farmer mode: ALWAYS honor user's scheduled race (never skip for a training rainbow!)
     if cfg.mode == "parent_farmer" && scen_id == 5 {
         if let Ok(Some(sched_pid)) = crate::sweepy::scheduled_race_for_turn(state, turn, cfg) {
-            let has_monster_rainbow = facs.iter().any(|f| f.enabled && f.total_stat >= 65 && f.fail_pct <= 15);
-            if !has_monster_rainbow {
-                let bp = &cfg.strategy_coach.blueprint;
-                let red_ready = pyr
-                    .as_ref()
-                    .map(|p| p.ready_burst.as_deref() == Some("Red") && p.active_goddess.is_none())
-                    .unwrap_or(false);
-                if bp.prefer_red_anchors && red_ready && matches!(turn, 48 | 72 | 78) {
-                    return LocalDecision {
-                        decision: json!({"op": "rpc_step", "params": {"endpoint": "/single_mode_venus/spirit_use", "payload": {}}}),
-                        candidates: vec![EvCandidate {
-                            key: "wisdom".into(),
-                            ev: 999.0,
-                            summary: format!("Pop RED burst before T{turn} scheduled race"),
-                        }],
-                        close_call: false,
-                        engine_tag: "local_ev_heuristic".into(),
-                        projected_value: None,
-                    };
-                }
+            let bp = &cfg.strategy_coach.blueprint;
+            let red_ready = pyr
+                .as_ref()
+                .map(|p| p.ready_burst.as_deref() == Some("Red") && p.active_goddess.is_none())
+                .unwrap_or(false);
+            if bp.prefer_red_anchors && red_ready && matches!(turn, 48 | 72 | 78) {
                 return LocalDecision {
-                    decision: json!({
-                        "op": "race_macro",
-                        "params": {
-                            "phase": "entry",
-                            "program_id": sched_pid,
-                            "mandatory": false,
-                            "target_rank": 1,
-                            "running_style": run_style,
-                        }
-                    }),
-                    candidates: Vec::new(),
+                    decision: json!({"op": "rpc_step", "params": {"endpoint": "/single_mode_venus/spirit_use", "payload": {}}}),
+                    candidates: vec![EvCandidate {
+                        key: "wisdom".into(),
+                        ev: 999.0,
+                        summary: format!("Pop RED burst before T{turn} scheduled race"),
+                    }],
                     close_call: false,
                     engine_tag: "local_ev_heuristic".into(),
                     projected_value: None,
                 };
             }
+            return LocalDecision {
+                decision: json!({
+                    "op": "race_macro",
+                    "params": {
+                        "phase": "entry",
+                        "program_id": sched_pid,
+                        "mandatory": false,
+                        "target_rank": 1,
+                        "running_style": run_style,
+                    }
+                }),
+                candidates: Vec::new(),
+                close_call: false,
+                engine_tag: "local_ev_heuristic".into(),
+                projected_value: None,
+            };
         }
     }
 

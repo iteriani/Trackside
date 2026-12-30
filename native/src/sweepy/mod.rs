@@ -2484,18 +2484,22 @@ pub(crate) fn scheduled_race_for_turn(
         }
     }
 
-    // Race Fatigue Death-Spiral Guard: prevent 3+ consecutive races at low energy / low mood / sick
-    let consec = gemini::consecutive_races_before(state, eff_turn);
-    if consec >= 2 {
-        let vital = j_i64(chara.and_then(|c| c.get("vital")));
-        let mood = j_i64(chara.and_then(|c| c.get("motivation")));
-        let bad = gemini::extract_bad_conditions(state);
-        if vital < 45 || mood <= 3 || !bad.is_empty() {
-            return Err(format!(
-                "Skip [SCHED] {}: {consec} consecutive races + low health (EN:{vital} M:{mood} bad:{})",
-                info.name,
-                if bad.is_empty() { "none".to_string() } else { bad.join(",") }
-            ));
+    // Race Fatigue Death-Spiral Guard: only applies outside parent_farmer mode!
+    // In parent_farmer mode, users intentionally schedule dense G1 chains (e.g. T67-T72 Senior Autumn G1s)
+    // to farm white sparks/affinity and accept consecutive-race fatigue rather than skipping G1s.
+    if cfg.mode != "parent_farmer" {
+        let consec = gemini::consecutive_races_before(state, eff_turn);
+        if consec >= 2 {
+            let vital = j_i64(chara.and_then(|c| c.get("vital")));
+            let mood = j_i64(chara.and_then(|c| c.get("motivation")));
+            let bad = gemini::extract_bad_conditions(state);
+            if vital < 45 || mood <= 3 || !bad.is_empty() {
+                return Err(format!(
+                    "Skip [SCHED] {}: {consec} consecutive races + low health (EN:{vital} M:{mood} bad:{})",
+                    info.name,
+                    if bad.is_empty() { "none".to_string() } else { bad.join(",") }
+                ));
+            }
         }
     }
 
@@ -2553,19 +2557,22 @@ pub(crate) fn apply_scoremaxxer_schedule_override(
         }
     };
 
-    // Monster Rainbow Guard: let a >= +65 stat, <= 15% fail training beat an optional [SCHED] race!
-    if let AdviceAction::Training { facility_idx, .. } = advice.action {
-        let empty = std::collections::BTreeMap::new();
-        let facs = gemini::extract_facility_table(state, &empty);
-        if let Some(f) = facs.iter().find(|r| r.facility_idx == facility_idx) {
-            if f.total_stat >= 65 && f.fail_pct <= 15 {
-                crate::tools::log(&format!(
-                    "[sweepy] T{turn} Skip [SCHED] #{pid}: keeping monster {} rainbow (+{}st, {}%f)",
-                    f.facility.to_uppercase(),
-                    f.total_stat,
-                    f.fail_pct
-                ));
-                return advice;
+    // Monster Rainbow Guard: only let a >= +65 stat, <= 15% fail training beat an optional [SCHED]
+    // race in Scoremaxxer mode — NEVER skip scheduled G1 races in Parent Farmer mode!
+    if cfg.mode != "parent_farmer" {
+        if let AdviceAction::Training { facility_idx, .. } = advice.action {
+            let empty = std::collections::BTreeMap::new();
+            let facs = gemini::extract_facility_table(state, &empty);
+            if let Some(f) = facs.iter().find(|r| r.facility_idx == facility_idx) {
+                if f.total_stat >= 65 && f.fail_pct <= 15 {
+                    crate::tools::log(&format!(
+                        "[sweepy] T{turn} Skip [SCHED] #{pid}: keeping monster {} rainbow (+{}st, {}%f)",
+                        f.facility.to_uppercase(),
+                        f.total_stat,
+                        f.fail_pct
+                    ));
+                    return advice;
+                }
             }
         }
     }
@@ -2586,10 +2593,15 @@ pub(crate) fn apply_scoremaxxer_schedule_override(
     if info.distance > 0 { meta_bits.push(format!("{}m", info.distance)); }
     if !info.ground.is_empty() { meta_bits.push(info.ground.clone()); }
     let meta_str = meta_bits.join(" · ");
-    let subline = if meta_str.is_empty() {
-        "Forced schedule (Scoremaxxer)".into()
+    let tag = if cfg.mode == "parent_farmer" {
+        "Scheduled Parent Race"
     } else {
-        format!("{meta_str}  |  Forced schedule (Scoremaxxer)")
+        "Forced schedule (Scoremaxxer)"
+    };
+    let subline = if meta_str.is_empty() {
+        tag.into()
+    } else {
+        format!("{meta_str}  |  {tag}")
     };
     AdviceSnap {
         category: "race".into(),

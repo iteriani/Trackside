@@ -1370,7 +1370,8 @@ pub fn extract_obs_and_mask(
                 mask[7] = cmd_enabled(301);
                 mask[8] = has_bad_cond && cmd_enabled(801);
             }
-            let race_ok = cmd_enabled(401) && consec_races < 2;
+            let race_ok = cmd_enabled(401)
+                && (consec_races < 2 || (mode_parent_farmer && is_scheduled_race));
             mask[9] = if turn < 13 || !race_ok {
                 false
             } else if is_scheduled_race {
