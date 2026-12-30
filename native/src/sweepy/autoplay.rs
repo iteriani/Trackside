@@ -117,6 +117,8 @@ struct DriverState {
     last_state_gen_seen: u64,
     selected_race_pid: i64,
     selected_race_gen: u64,
+    race_scroll_gen: u64,
+    race_scroll_step: u8,
     style_changed_gen: u64,
     steps_on_state_gen: u32,
     /// True while driving a Grand Masters scenario race (Growth Race / WBC / SWBC / GM Final)
@@ -232,6 +234,8 @@ pub fn set_enabled(on: bool, reason: &str) {
             g.steps_on_state_gen = 0;
             g.selected_race_pid = 0;
             g.selected_race_gen = 0;
+            g.race_scroll_gen = 0;
+            g.race_scroll_step = 0;
             g.style_changed_gen = 0;
             g.path_cache.clear();
             g.live_buttons.clear();
@@ -304,6 +308,8 @@ pub fn notify_state_advanced() {
         g.last_state_gen_seen = sg;
         g.steps_on_state_gen = 0;
         g.selected_race_pid = 0;
+        g.race_scroll_gen = 0;
+        g.race_scroll_step = 0;
         g.path_cache.clear();
         g.live_buttons.clear();
         g.learned_paths.clear();
@@ -335,6 +341,120 @@ pub(crate) fn is_right_sidebar_path(path: &str) -> bool {
         || path.contains("JukeBoxRoot")
         || path.contains("SingleModeLogDialog")
         || path.contains("DialogSingleModeStoryChoiceReward")
+}
+
+/// Normalize a race name for catalog / text matching: lowercase, unify curly/straight
+/// apostrophes, collapse internal whitespace, and trim.
+pub(crate) fn normalize_race_name(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        let mapped = match ch {
+            '\u{2019}' | '\u{2018}' | '\u{02BC}' | '\u{FF07}' | '`' => '\'',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in mapped.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RaceMatchKind {
+    ExactProgramId,
+    CatalogNameAlias,
+    DescendantText,
+}
+
+/// Match a target voluntary race against visible `DialogSingleModeRaceListItem` entries with strict
+/// priority:
+///   1. Exact `item_pid == Some(program_id)`
+///   2. Catalog name match (`cat.races.get(&pid).name` normalized == target normalized name) —
+///      handles rotating-venue JBC races (e.g. JBC Classic `1026` vs `1112`/`1115`/`1118`/`1132`)
+///   3. Descendant `TextCommon` substring fallback
+pub(crate) fn match_race_list_item<F>(
+    program_id: i64,
+    race_name: &str,
+    item_pids: &[Option<i64>],
+    mut get_descendant_text: F,
+    cat: &crate::sweepy::catalog::SweepyCatalog,
+) -> Option<(usize, i64, String, RaceMatchKind)>
+where
+    F: FnMut(usize) -> String,
+{
+    let resolved_name = if !race_name.trim().is_empty() {
+        race_name.trim()
+    } else if program_id > 0 {
+        cat.races
+            .get(&program_id)
+            .map(|r| r.name.as_str())
+            .unwrap_or("")
+    } else {
+        ""
+    };
+    let needle_norm = normalize_race_name(resolved_name);
+
+    // Priority 1: exact program_id match
+    if program_id > 0 {
+        for (idx, &item_pid) in item_pids.iter().enumerate() {
+            if item_pid == Some(program_id) {
+                let lbl = if !resolved_name.is_empty() {
+                    resolved_name.to_string()
+                } else {
+                    format!("#{program_id}")
+                };
+                return Some((idx, program_id, lbl, RaceMatchKind::ExactProgramId));
+            }
+        }
+    }
+
+    // Priority 2: catalog name match (handles rotating-venue races like JBC Classic/Sprint/Ladies')
+    if !needle_norm.is_empty() {
+        for (idx, &item_pid) in item_pids.iter().enumerate() {
+            if let Some(pid) = item_pid {
+                if let Some(info) = cat.races.get(&pid) {
+                    if normalize_race_name(&info.name) == needle_norm {
+                        return Some((idx, pid, info.name.clone(), RaceMatchKind::CatalogNameAlias));
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority 3: descendant TextCommon fallback
+    if !needle_norm.is_empty() {
+        for (idx, &item_pid) in item_pids.iter().enumerate() {
+            let txt = get_descendant_text(idx);
+            if normalize_race_name(&txt).contains(&needle_norm) {
+                let lbl = if !resolved_name.is_empty() {
+                    resolved_name.to_string()
+                } else {
+                    format!("#{}", item_pid.unwrap_or(program_id))
+                };
+                return Some((
+                    idx,
+                    item_pid.unwrap_or(program_id),
+                    lbl,
+                    RaceMatchKind::DescendantText,
+                ));
+            }
+        }
+    }
+
+    None
 }
 
 // ── Per-button live observer (main thread, from skip::result::on_button_update) ──
@@ -2233,39 +2353,52 @@ unsafe fn step_race(
                     }
                 }
             } else {
+                let cat = crate::sweepy::catalog::catalog();
+                let resolved_name = if !race_name.trim().is_empty() {
+                    race_name.trim()
+                } else if program_id > 0 {
+                    cat.races
+                        .get(&program_id)
+                        .map(|r| r.name.as_str())
+                        .unwrap_or("")
+                } else {
+                    ""
+                };
                 let items = bridge::all_of_class("Gallop.DialogSingleModeRaceListItem");
+                let item_pids: Vec<Option<i64>> = items
+                    .iter()
+                    .map(|&it| bridge::race_list_item_program_id(it))
+                    .collect();
                 let all_texts = bridge::all_of_class("Gallop.TextCommon");
-                let needle = race_name.trim().to_ascii_lowercase();
-                let want_maiden = needle.contains("maiden");
+                let want_maiden = normalize_race_name(resolved_name).contains("maiden");
                 let mut matched: Option<(*mut c_void, String)> = None;
 
                 if !want_maiden {
-                    for &it in &items {
-                        let item_pid = bridge::race_list_item_program_id(it);
-                        if program_id > 0 && item_pid == Some(program_id) {
-                            matched = Some((it, race_name.to_string()));
-                            break;
+                    if let Some((idx, matched_pid, lbl, kind)) = match_race_list_item(
+                        program_id,
+                        resolved_name,
+                        &item_pids,
+                        |i| bridge::descendant_texts(items[i], &all_texts),
+                        cat,
+                    ) {
+                        if kind == RaceMatchKind::CatalogNameAlias && matched_pid != program_id {
+                            alog(&format!(
+                                "matched rotating-venue/alias race '{lbl}' (item pid={matched_pid}, advised pid={program_id})"
+                            ));
                         }
-                        if !needle.is_empty() {
-                            let txt = bridge::descendant_texts(it, &all_texts).to_ascii_lowercase();
-                            if txt.contains(&needle) {
-                                matched = Some((it, race_name.to_string()));
-                                break;
-                            }
-                        }
+                        matched = Some((items[idx], lbl));
                     }
                 }
 
                 // Maiden Race auto-picker: fires when advising a Maiden Race OR when the trainee
                 // lost Junior Make Debut and ONLY Maiden Races exist in the race list!
                 if matched.is_none() && !items.is_empty() {
-                    let cat = crate::sweepy::catalog::catalog();
                     let apts = crate::sweepy::get_ui_snapshot().telemetry.aptitudes; // [turf, dirt, short, mile, med, long]
                     let has_apts = apts[0] > 0 || apts[1] > 0;
                     let mut maiden_candidates: Vec<(*mut c_void, i64, String)> = Vec::new();
                     let mut all_items_are_maiden = true;
-                    for &it in &items {
-                        let item_pid = bridge::race_list_item_program_id(it).unwrap_or(0);
+                    for (idx, &it) in items.iter().enumerate() {
+                        let item_pid = item_pids[idx].unwrap_or(0);
                         let txt = bridge::descendant_texts(it, &all_texts);
                         let txt_l = txt.to_ascii_lowercase();
                         let info_opt = if item_pid > 0 { cat.races.get(&item_pid) } else { None };
@@ -2322,6 +2455,10 @@ unsafe fn step_race(
                 }
 
                 if let Some((it, picked_lbl)) = matched {
+                    if let Ok(mut g) = driver().lock() {
+                        g.race_scroll_gen = pend.gen;
+                        g.race_scroll_step = 0;
+                    }
                     if let Some(b) = find_button_under_component(btns, it) {
                         if click_live(b, &format!("Select Race: {picked_lbl}")) {
                             if let Ok(mut g) = driver().lock() {
@@ -2333,10 +2470,55 @@ unsafe fn step_race(
                         }
                     }
                 } else if !items.is_empty() {
-                    let msg = if race_name.is_empty() {
+                    const RACE_SCROLL_STOPS: [f32; 4] = [0.72, 0.45, 0.20, 0.0];
+                    let step_idx = driver()
+                        .lock()
+                        .map(|mut g| {
+                            if g.race_scroll_gen != pend.gen {
+                                g.race_scroll_gen = pend.gen;
+                                g.race_scroll_step = 0;
+                            }
+                            let cur = g.race_scroll_step as usize;
+                            if cur < RACE_SCROLL_STOPS.len() {
+                                g.race_scroll_step = g.race_scroll_step.saturating_add(1);
+                            }
+                            cur
+                        })
+                        .unwrap_or(RACE_SCROLL_STOPS.len());
+
+                    let disp = if resolved_name.is_empty() {
+                        format!("#{program_id}")
+                    } else {
+                        resolved_name.to_string()
+                    };
+
+                    if let Some(&pos) = RACE_SCROLL_STOPS.get(step_idx) {
+                        if get_config().autoplay_dry_run {
+                            alog(&format!(
+                                "[DRY-RUN] would scroll race list to {pos:.2} (step {}/{}) searching for '{disp}'",
+                                step_idx + 1,
+                                RACE_SCROLL_STOPS.len()
+                            ));
+                            set_status(format!("[DRY] Scroll race list for {disp}"));
+                            LAST_PROGRESS_MS.store(now_ms(), Ordering::Relaxed);
+                            return true;
+                        }
+                        if bridge::scroll_race_entry_list(pos) {
+                            alog(&format!(
+                                "scrolled race list to {pos:.2} (step {}/{}) searching for '{disp}'",
+                                step_idx + 1,
+                                RACE_SCROLL_STOPS.len()
+                            ));
+                            set_status(format!("Scrolling race list for {disp}..."));
+                            LAST_PROGRESS_MS.store(now_ms(), Ordering::Relaxed);
+                            return true;
+                        }
+                    }
+
+                    let msg = if resolved_name.is_empty() {
                         format!("Pick voluntary race #{program_id} manually")
                     } else {
-                        format!("Scroll & pick race: {race_name}")
+                        format!("Scroll & pick race: {resolved_name}")
                     };
                     set_enabled(false, &msg);
                     return false;
@@ -3184,6 +3366,45 @@ mod bridge {
         None
     }
 
+    /// Scroll the active `SingleModeRaceEntryView` race list `ScrollRect` to normalized vertical
+    /// position `norm_pos` (`1.0` = top, `0.0` = bottom).
+    pub unsafe fn scroll_race_entry_list(norm_pos: f32) -> bool {
+        let mut target: Option<*mut c_void> = None;
+        let mut fallback: Option<*mut c_void> = None;
+        for cls in ["UnityEngine.UI.ScrollRect", "Gallop.ScrollRectEx"] {
+            for sr in all_of_class(cls) {
+                let path = object_path(sr);
+                if path.is_empty()
+                    || is_right_sidebar_path(&path)
+                    || !path.contains("SingleModeRaceEntryView")
+                {
+                    continue;
+                }
+                if path.contains("BottomList") || path.contains("ScrollView") {
+                    target = Some(sr);
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some(sr);
+                }
+            }
+            if target.is_some() {
+                break;
+            }
+        }
+        let Some(sr) = target.or(fallback) else {
+            return false;
+        };
+        let m = method_on_instance(sr, "set_verticalNormalizedPosition", 1);
+        if m.is_null() {
+            return false;
+        }
+        let mut pos = norm_pos.clamp(0.0, 1.0);
+        let mut args = [&mut pos as *mut f32 as *mut c_void];
+        let (_, exc) = il2cpp::runtime_invoke_exc(m, sr as il2cpp::Object, &mut args);
+        exc.is_null()
+    }
+
     pub unsafe fn sibling_index(component: *mut c_void) -> Option<i32> {
         sibling_index_up(component, 0)
     }
@@ -3473,5 +3694,93 @@ mod tests {
         assert!(!crate::skill_advisor::is_velocity_skill(200012)); // Right-Handed ○ green (10011)
         assert!(!crate::skill_advisor::is_velocity_skill(200352)); // Corner Recovery ○ recovery (20021)
         assert!(!crate::skill_advisor::is_velocity_skill(200333)); // Corner Adept × purple debuff (20014)
+    }
+
+    #[test]
+    fn normalize_race_name_handles_apostrophes_and_whitespace() {
+        assert_eq!(
+            normalize_race_name("JBC Ladies\u{2019} Classic"),
+            normalize_race_name("JBC Ladies' Classic")
+        );
+        assert_eq!(
+            normalize_race_name("  JBC\t Ladies\u{2018}   Classic  "),
+            "jbc ladies' classic"
+        );
+        assert_eq!(normalize_race_name("  Keisei   Hai "), "keisei hai");
+        assert_eq!(normalize_race_name("   "), "");
+    }
+
+    #[test]
+    fn voluntary_race_matcher_handles_rotating_jbc_venues_and_priority() {
+        let cat = crate::sweepy::catalog::catalog();
+
+        // JBC Classic scheduled as 1026 (Oi) must match every rotating-venue program_id via catalog name!
+        for &alt_pid in &[1112_i64, 1115, 1118, 1132] {
+            let items = [Some(1001), Some(alt_pid), Some(1002)];
+            let hit = match_race_list_item(1026, "JBC Classic", &items, |_| String::new(), cat)
+                .unwrap_or_else(|| panic!("expected JBC Classic alias match for pid={alt_pid}"));
+            assert_eq!(hit.0, 1);
+            assert_eq!(hit.1, alt_pid);
+            assert_eq!(hit.3, RaceMatchKind::CatalogNameAlias);
+        }
+
+        // Empty race_name with advised program_id=1026 resolves "JBC Classic" from catalog and still matches 1112!
+        let items = [Some(1112)];
+        let hit = match_race_list_item(1026, "", &items, |_| String::new(), cat)
+            .expect("empty race_name should resolve from catalog and match rotating venue 1112");
+        assert_eq!(hit.0, 0);
+        assert_eq!(hit.1, 1112);
+        assert_eq!(hit.3, RaceMatchKind::CatalogNameAlias);
+
+        // Exact program_id match takes strict priority over an earlier alias row!
+        let both = [Some(1112), Some(1026)];
+        let exact = match_race_list_item(1026, "JBC Classic", &both, |_| String::new(), cat)
+            .expect("exact program_id should match");
+        assert_eq!(exact.0, 1);
+        assert_eq!(exact.1, 1026);
+        assert_eq!(exact.3, RaceMatchKind::ExactProgramId);
+
+        // JBC Sprint (1025 -> 1111/1114/1117/1133) and JBC Ladies' Classic (1024 -> 1110/1113/1116/1134)
+        for &alt_pid in &[1111_i64, 1114, 1117, 1133] {
+            let hit = match_race_list_item(1025, "JBC Sprint", &[Some(alt_pid)], |_| String::new(), cat)
+                .unwrap_or_else(|| panic!("expected JBC Sprint alias match for pid={alt_pid}"));
+            assert_eq!(hit.1, alt_pid);
+            assert_eq!(hit.3, RaceMatchKind::CatalogNameAlias);
+        }
+        for &alt_pid in &[1110_i64, 1113, 1116, 1134] {
+            let hit = match_race_list_item(
+                1024,
+                "JBC Ladies\u{2019} Classic",
+                &[Some(alt_pid)],
+                |_| String::new(),
+                cat,
+            )
+            .unwrap_or_else(|| panic!("expected JBC Ladies' Classic alias match for pid={alt_pid}"));
+            assert_eq!(hit.1, alt_pid);
+            assert_eq!(hit.3, RaceMatchKind::CatalogNameAlias);
+        }
+
+        // Priority 3: descendant text fallback when program_id is absent/unmatched
+        let texts = ["Some Other Race", "Keisei Hai 2000m"];
+        let fallback = match_race_list_item(
+            999_999,
+            "Keisei Hai",
+            &[None, None],
+            |i| texts[i].to_string(),
+            cat,
+        )
+        .expect("descendant text fallback should match");
+        assert_eq!(fallback.0, 1);
+        assert_eq!(fallback.3, RaceMatchKind::DescendantText);
+
+        // Missing from currently visible slice -> returns None so autoplay steps through ScrollRect
+        let not_visible = match_race_list_item(
+            1050,
+            "Keisei Hai",
+            &[Some(1001), Some(1002)],
+            |_| String::new(),
+            cat,
+        );
+        assert!(not_visible.is_none());
     }
 }
