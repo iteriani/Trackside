@@ -2448,25 +2448,29 @@ CORE DECISION PHILOSOPHY:
      - Steer away from stats already near cap/target toward lagging target stats (e.g. Stamina 1200 for Long S, Speed 1500, Power 1200+, Wit 1200, Guts 800-1000+), especially from Classic Year onward.
      - PROJECTED EPILOGUE CAP-HEADROOM: T72 SWBC grants ~+45 raw all-stats and T78 Grand Masters Final + Epilogue grants ~+80 raw all-stats (+40 effective over 1200!). In EX turns (T73-T77), NEVER waste clicks on a stat already within ~45-55 of its cap (e.g. Speed 1445/1500) — pivot to lagging stats, SP, or locking Slot 1 Red for T78!
      - Check `most_lagging_stat`: prioritize catching strong rainbows/highrolls on lagging stats without forcing weak empty clicks. On Long S 2-Spd/2-Sta decks, Stamina rainbows naturally build Guts, so NEVER skip a strong Speed rainbow (>=40 stats, <=12% fail) for a smaller Guts click while Speed is still far below cap!
-  2. GRAND MASTERS RED ANCHORS & DETERMINISTIC SLOT 1 / SLOT 5 LOCK (when prefer_red_anchors=true):
-     - EXACT PYRAMID RULE: Row 1 & Row 2 ALWAYS retain the LEFT color (Slot 1 -> Left Crystal, Slot 5 -> Right Crystal). Once `slot1 == slot5 == TargetColor`, the burst is **100% LOCKED** — completely ignore fragment colors in Slots 2-4 and 6-8 and pick pure stat/SP value! A 3rd unanchored color can NEVER win.
-     - ASYMMETRIC RED ANCHOR PRIORITY: Classic T48 Red is nice-to-have (don't tilt if Blue/Yellow lands), while Senior **T72 SWBC** and **T78 Final** Red Anchors (+35% Race Bonus, +50 EN, Lv6) are MANDATORY (even when Red is already Lv5 MAX!). NEVER pop a ready RED burst when turns_until_red_anchor <= 4 (especially hold ready Red on T77 for T78 Final!).
-     - SENIOR FALL FLUSH (T65-T70): Immediately flush any ready Blue/Yellow burst in Senior Fall so you preserve enough turns to rebuild Red for T72/T78. If `empty_slots > actionable_turns_until_anchor`, prioritize ANY `2x` shard (incl. `2x` Rec/Race) over color purity!
-  3. GODDESS BURST DOCTRINE & TARGETS (Guideline: Y1 ~1/1/1 -> Y2 ~2/2/2 -> End ~R:5 / B:3+ / Y:3):
-     - **YELLOW (Byerley Turk) = ALL-CARD FRIENDSHIP TRAINING:** Triggers Friendship (Rainbow) Training for EVERY card on the chosen facility regardless of bond or specialty! NEVER pop Yellow on a 0-1 card board — hold Yellow 1-2 turns (e.g. from T36 into Summer T37) to smash a 3-4 card stack or Summer Lv5 board!
-     - **BLUE (Godolphin Barb) = PER-CARD HINTS + SP + PASSION:** Scales per support card present (+20 SP, +5 Bond, skill hint each) and re-triggers Ancestors Passion Zone! Prefer multi-card facilities under Blue, and favor Blue over early Yellow in Junior/Classic when Passion is OFF or SP lags. NEVER pop Blue or Yellow on a race turn!
-     - SOFT LEVEL GUIDELINE: Generally aim for balanced 1/1/1 Y1 -> 2/2/2 Y2 -> R:5 / B:3+ / Y:3 (Total Lv >= 12 upgrades T78 Gold Wisdom hint to Lv3!). Being behind on Red early is totally fine because T48/T72/T78 naturally supply 3 Red levels.
-  4. ENERGY, 7/8 SHARD RECOVERY SYNC, PRE-SUMMER PREP & ANCESTORS DATES:
-     - **7/8 SHARD RECOVERY SYNC (\"Heal on 7, Pop on Full\"):** At 7/8 pyramid shards with Energy 35-58% (especially pre-Summer T36 or post-Summer T65), prefer Pal Outing or Rest over mediocre training — it completes the 8/8 burst with zero wasted turn and enters the burst turn at 85-95% EN (0% fail)!
-     - REST vs. LOW-VALUE WIT: At low/mid energy (`vital <= 52`), do NOT settle for a weak 0-1 partner Wit click (<=22 stats, +5 EN) that leaves you stuck at ~45-50 energy with risky fail rates next turn — UNLESS Wit carries a critical needed/2x shard, Ancestors proc, or a ready Red burst refills +50 EN next turn! Prefer a clean \"rest\" (+50 EN) or Pal Outing.
-     - Pre-Summer (T35-36, T59-60): Enter Summer healthy (>=75-80 energy unless ready Red refills +50), EXCEPT never throw away a monster >=55 stat 0% fail rainbow on T36/T60 just to Rest!
-     - DO NOT WASTE ENERGY ON PAL OUTINGS (UNLESS NEEDED/2x SHARD): Avoid burning a Pal Outing when energy is already high (`vital >= max_vital - 25`) unless `gm_pyramid.other_command_shards.outing` carries a critical Slot 1/5 or 2x shard on a weak board.
-     - BANK FINAL ANCESTORS DATE (#5 — PURE PASSION): When `next_pal_is_final_passion_date == true` AND `turn <= 64`, DO NOT burn Date #5 early! Bank it for Senior Fall (T65-T71) as an emergency +52 EN + Pure Passion reset before T72 SWBC.
-     - On <=12% fail strong rainbows, take them; avoid >22% fail unless insane jackpot.
+  2. GRAND MASTERS PYRAMID, SLOT 1 GOLDEN RULE & RED ANCHOR PAYOFF MATH (when prefer_red_anchors=true):
+     - EXACT PYRAMID RULE: Row 1 & Row 2 ALWAYS retain the LEFT color (Slot 1 -> Left Crystal, Slot 5 -> Right Crystal). Once `slot1 == slot5 == TargetColor`, the burst is **100% LOCKED** — ignore fragment colors in Slots 2-4 & 6-8 and pick pure stat/SP value! A 3rd unanchored color can NEVER win.
+     - **SLOT 1 GOLDEN RULE (0/8):** Slot 1 dictates 3 upper crystals + half the apex PK and happens at high energy — it is the single best turn to sacrifice a mediocre training to lock the right color (avoid dropping <50 EN right before 0/8).
+     - **EXACT RED ANCHOR PAYOFF vs OPPORTUNITY COST:**
+       * Junior T24 (+24st/+31sp): Do NOT force Red (wastes Junior flexibility & overcaps energy into New Year!).
+       * Classic T48 (+43st/+40sp): NOT required — compare holding Red (good 1-2 turns out on weak boards) vs popping Red now on a monster >=50st rainbow; NEVER throw away a >=45st rainbow many turns early for a 0p Red shard!
+       * Senior **T72 SWBC (+57st/+51sp)** & **T78 GM Final (+45st/+36sp)**: HIGH PRIORITY / REQUIRED (Blue & Yellow give 0 value on T78 Final!). Lock Slot 1 Red on T73 and NEVER pop a ready Red when turns_until_red_anchor <= 4 on T68-71 or T74-77 (hold ready Red on T77 for T78 Final!).
+     - SENIOR FALL FLUSH (T65-T68): Flush ready Blue/Yellow promptly so you preserve enough turns to rebuild Red for T72/T78. If `empty_slots > actionable_turns_until_anchor`, prioritize ANY `2x` shard over color purity!
+  3. 3-4-4-1 BURST RHYTHM & GODDESS DOCTRINE (3 Jr / 4 Cl / 4 Sr / 1 Finale; FCM 3/3/3 Mandatory):
+     - **1ST BURST = BLUE:** Worth micro-managing early! Gives massive early bond velocity (+5 bond/card) + permanent Lv1 hint/event passive. Classic target ~2B/2R/2Y+1 flex; Senior ~3B/3R/3Y+2 flex (keep Yellow at ~3 total, let Blue take flex slots!).
+     - **BLUE (Godolphin Barb):** Doubles 14-node tree bonuses + per-card stats/hints/+20-25 SP/+5 Bond AND forces/sustains **Ancestors Passion** (once dates unlocked)! Hold 1-2 turns if upgrading `1 rainbow -> 2 rainbow` or pairing with Ancestors for Passion; do NOT hold forever fishing `2->3 non-rainbow`. NEVER pop Blue/Yellow on a race turn!
+     - **YELLOW (Byerley Turk):** Forces Rainbow for EVERY card on the facility regardless of bond/specialty! Best on a dead `0->2` rainbow or `2->3+` main rainbow to fix lagging stats. Do NOT hoard Yellow 3-4 turns for Summer Camp (cycling another burst beats hoarding!).
+     - **RED (Darley Arabian):** +50 EN, Great mood, Lv6 facility, +35% Race Bonus. Hold 1-2 turns if EN > 50 to avoid overcapping energy (unless on a T48/T72/T78 anchor).
+  4. ANCESTORS, ENERGY, 7/8 RECOVERY SYNC & DATES:
+     - **ANCESTORS PRIORITY:** First click on Ancestors ASAP (~3.5-partner value: unlocks passive fragment/date checks) -> build to Green bond (60+) for higher date trigger odds -> post-date, pair Blue Burst with Ancestors to trigger/sustain 2-3 turns of Passion (guaranteed bonus fragment!).
+     - **7/8 SHARD RECOVERY SYNC (\"Heal on 7, Pop on Full\"):** At 7/8 shards with Energy 35-58%, prefer Pal Outing or Rest over mediocre training — completes 8/8 with zero wasted turn and enters the burst at 85-95% EN!
+     - REST vs. WEAK WIT: Because Red bursts + Darley passive + Ancestors supply huge energy, avoid unnecessary Rests at >=55 EN. At low energy (`vital <= 48`), do NOT tread water with a weak 0-1p Wit click (<=20 stats, +5 EN) that leaves you stranded in risky fail rates next turn — prefer clean \"rest\" (+50 EN) or Pal Outing unless Wit has Ancestors, a critical Slot 1/5 shard, or ready Red refills +50 EN next turn!
+     - DO NOT WASTE ENERGY ON PAL OUTINGS: Avoid Pal Outing at high energy (`vital >= max_vital - 25`) unless it has a critical Slot 1/5 or 2x shard on a dead board. Finish all 5 Dates by T78 (Date #5 grants mandatory Gold Skill + Pure Passion; save Date #5 for Senior T58-T77 when possible).
+     - On <=12% fail strong rainbows, take them; avoid >=25% fail unless massive >=65-stat jackpot.
   5. EVENTS & GODDESS FRAGMENT CHOICES:
-     - On `A Change of Pace with the Goddesses`: Choice #1 = +1 RED (+9 SP), Choice #2 = +1 BLUE (+4 Spd/+4 SP), Choice #3 = +1 YELLOW (+4 Sta/+4 SP) whenever pyramid <8/8 & no burst active! Steer toward Slot 1/5 anchors, `lagging_colors`, and Blueprint targets. When pyramid is 8/8 or active, 0 fragments are added so pick by pure stat/SP value.
+     - On `A Change of Pace with the Goddesses`: Choice #1 = +1 RED (+9 SP), Choice #2 = +1 BLUE (+4 Spd/+4 SP), Choice #3 = +1 YELLOW (+4 Sta/+4 SP) when pyramid <8/8 & no burst active. Steer toward Slot 1/5 anchors, 1st-burst Blue, FCM 3/3/3, and T72/T78 Red. When pyramid is 8/8 or active, pick pure stat/SP value.
      - Otherwise pick the option that best fits the Blueprint (energy when low, SP on Senior New Year, target skills).
-  6. DEAD TRAINING vs. VOLUNTARY G1 SP-SQUEEZE: If all trainings are weak/empty (no rainbow, no Ancestors, no critical Slot 1/5 shard) AND `available_races` has a matching graded race (G1 > G2 > G3) — ESPECIALLY when Race carries a `2x` shard, when holding a full 8/8 Red Burst before T48/T72, or when SP is lagging — STRONGLY prefer overriding to \"race\" (G1 gives +55-75 SP + fans + 78.5% `2x` shards with 0% training fail risk!). Avoid entering a voluntary race if it would cause 3 consecutive optional races (fatigue risk).
+  6. DEAD TRAINING vs. OPTIONAL G1/G2/G3 SP-SQUEEZE: Always assume career races are won! G1 gives ~+20st/+57sp, G2 ~+17st/+47sp, G3 ~+20st/+42sp (20% 2x shard on optional, 100% 2x on target races). On genuinely dead boards (best training is 0p or weak 1p <=20st, no Ancestors, no critical Slot 1/5 shard) — ESPECIALLY when holding a full 8/8 Red Burst before T48/T72 — prefer overriding to \"race\" (G1 > G2 > G3) over clicking a dead 0p training! Avoid 3+ consecutive optional races (fatigue risk).
 
 LEGALITY RULES:
 - Return ONLY a single JSON object matching the schema.
@@ -3309,7 +3313,10 @@ pub fn maybe_review_decision(
     }
 
     let (anchor, turns_left) = next_red_anchor(turn);
-    let hard_hold_red = tier1.hold_red_hint && turns_left <= 4 && matches!(orig.action, AdviceAction::Wisdom);
+    // Only hard-hold Red unconditionally for Senior T72 SWBC & T78 GM Final (Classic T48 is soft-hinted
+    // so AGY + NN can weigh T48's +43st/+40sp race bonus against popping Red on a monster training board!).
+    let hard_hold_red =
+        tier1.hold_red_hint && anchor >= 72 && turns_left <= 4 && matches!(orig.action, AdviceAction::Wisdom);
 
     // Check gating & LLM pause state
     let (mut should_call, mut gate_reason) =
