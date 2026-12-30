@@ -806,10 +806,33 @@ pub fn is_velocity_skill(skill_id: i32) -> bool {
     matches!(icon_id, 20011 | 20012 | 20013 | 20016)
 }
 
+/// Skill groups that drain the runner's own HP/Stamina (`ability_type == 9, value < 0`) and
+/// must NEVER be auto-bought by Sweepy's T31 Ramonu picker or end-of-career terminal buyer:
+///   - `20203`: Risky Business (`202032`) / Nothing Ventured (`202031`)
+///   - `20215`: Full Throttle (`202152`) / Keep Going! (`202151`)
+///   - `21010`: Racing Spirit: Stamina (`210101`)
+///   - `20239`: Mad Dash (`202392`) / Givin' It 1000% (`202391`)
+///   - `20129`: Second Wind (`201292`) / Reignition (`201291`)
+///   - `20242`: Scramble (`202422`) / Claw Forward (`202421`)
+pub fn is_auto_buy_excluded_group(group_id: i32) -> bool {
+    matches!(group_id, 20203 | 20215 | 21010 | 20239 | 20129 | 20242)
+}
+
+/// True if `skill_id` belongs to a self-HP-draining skill group excluded from Sweepy auto-buy.
+pub fn is_auto_buy_excluded_skill(skill_id: i32) -> bool {
+    if matches!(
+        skill_id,
+        202031 | 202032 | 202151 | 202152 | 210101 | 202391 | 202392 | 201291 | 201292 | 202421 | 202422
+    ) {
+        return true;
+    }
+    group_of(skill_id).map(is_auto_buy_excluded_group).unwrap_or(false)
+}
+
 /// Pick the cheapest unowned **Velocity** skills matching `only_distance` / `only_style`
 /// (e.g. `"long"`, `""`) from the live Skill Learning screen so Mejiro Ramonu Wit SSR's unique
 /// reaches `target_total_velocity` (max 5 = +20% TrEff) right after Classic April Inspo (T31)
-/// without wasting SP on non-Velocity (green/recovery/accel) skills or overshooting 5.
+/// without wasting SP on non-Velocity (green/recovery/accel) skills, self-HP-drain traps, or overshooting 5.
 ///
 /// Accounts for Velocity skills already owned (including the trainee's own innate Unique if it is
 /// a Velocity skill, e.g. NY Satono Diamond's `110671`), deduplicates by chain `group_id`, and
@@ -851,7 +874,12 @@ pub fn pick_ramonu_skills(
     let mut by_group: HashMap<i32, (i32, i32, i32)> = HashMap::new(); // gid -> (skill_id, cost, grade)
     for it in pool {
         let sid = it.chain.first().map(|c| c.skill_id).unwrap_or(it.skill_id);
-        if owned.contains(&sid) || it.grade <= 0 || !is_velocity_skill(sid) {
+        if owned.contains(&sid)
+            || it.grade <= 0
+            || !is_velocity_skill(sid)
+            || is_auto_buy_excluded_group(it.group_id)
+            || is_auto_buy_excluded_skill(sid)
+        {
             continue;
         }
         if !skill_matches_filter(&it.role, only_distance, only_style) {
@@ -889,7 +917,8 @@ pub fn pick_ramonu_skills(
 }
 
 /// Run the end-of-career knapsack optimizer synchronously for Sweepy Auto-Loop (`"optimal"` or
-/// `"parent_targets"` mode), optionally reserving `extra_must_buy` skills before spending the rest.
+/// `"parent_targets"` mode), excluding self-HP-draining skills (Full Throttle, Risky Business,
+/// Racing Spirit: Stamina, etc.) unless explicitly listed in `extra_must_buy`.
 pub fn recommend_for_terminal(
     only_distance: &str,
     only_style: &str,
@@ -897,9 +926,6 @@ pub fn recommend_for_terminal(
     extra_must_buy: &[i32],
 ) -> Option<RecommendResult> {
     let info = chara_slot().lock().ok()?.clone()?;
-    if extra_must_buy.is_empty() {
-        return Some(recommend(&info, only_distance, only_style, preset_id));
-    }
     let offered_ids: HashSet<i32> = crate::skill_buyer::offered_skill_ids().into_iter().collect();
     let (mut pool, budget) = build_candidate_pool(&info, &offered_ids);
     if !only_distance.is_empty() || !only_style.is_empty() {
@@ -910,6 +936,11 @@ pub fn recommend_for_terminal(
             pool.retain(|it| skill_passes_race(it.skill_id, &spec));
         }
     }
+    let explicit_groups: HashSet<i32> = extra_must_buy.iter().filter_map(|&id| group_of(id)).collect();
+    pool.retain(|it| {
+        explicit_groups.contains(&it.group_id)
+            || (!is_auto_buy_excluded_group(it.group_id) && !is_auto_buy_excluded_skill(it.skill_id))
+    });
     let live_extra = pending_extra(&info, &crate::skill_buyer::live_selected_ids());
     let current = compute_rating_breakdown(&info, live_extra);
     let pool_size = pool.len();
@@ -1928,5 +1959,34 @@ fn draw_results(ui: &hudhook::imgui::Ui, res: &RecommendResult, w: f32) {
             let chips = vec![format!("{} SP", it.cost), format!("+{}", it.grade)];
             result_row(ui, [0.78, 0.78, 0.84, 1.0], &it.name, detail, &chips, w);
         }
+    }
+}
+
+#[cfg(test)]
+mod auto_buy_tests {
+    use super::*;
+
+    #[test]
+    fn self_hp_drain_traps_are_excluded_from_auto_buy() {
+        for sid in [
+            202152, // Full Throttle
+            202151, // Keep Going!
+            202032, // Risky Business
+            202031, // Nothing Ventured
+            210101, // Racing Spirit: Stamina
+            202392, // Mad Dash
+            202391, // Givin' It 1000%
+            201292, // Second Wind
+            202422, // Scramble
+        ] {
+            assert!(
+                is_auto_buy_excluded_skill(sid),
+                "expected self-HP-drain skill {sid} to be excluded"
+            );
+        }
+        // Normal velocity skills & Satono's innate Unique must NOT be excluded
+        assert!(!is_auto_buy_excluded_skill(110671)); // Rain Cloud Bolt
+        assert!(!is_auto_buy_excluded_skill(210091)); // Racing Spirit: Speed (no HP drain)
+        assert!(!is_auto_buy_excluded_skill(200552)); // Normal white velocity skill
     }
 }
