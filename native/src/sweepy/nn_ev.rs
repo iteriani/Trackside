@@ -2,9 +2,9 @@
 //!
 //! Loads exported `GMEV` v1 binary weights (`trackside-gm-generalist.bin` /
 //! `trackside-gm-satono.bin`) trained via Goal-Conditioned Masked PPO over 1M+
-//! calibrated Grand Masters careers, extracts the exact 222-float observation vector
-//! (v14 exact 14-node slate crystal bonuses + per-command shard stat icons)
-//! and 11-action legal mask from Trackside's live decrypted state packet, and returns
+//! calibrated Grand Masters careers, extracts the exact 240-float observation vector
+//! (v15 exact 14-node slate crystal bonuses, command shard stat icons, left-child slot
+//! parity / color counts, and live `!` hint icons) and 11-action legal mask from
 //! a `LocalDecision` with ranked action probabilities & projected terminal value `V(s)`
 //! for both instant Autoplay execution and rich AGY Coach context.
 
@@ -27,7 +27,7 @@ use crate::sweepy::{config_path, find_command_row, j_i64, scheduled_race_for_tur
 pub const GMEV_MAGIC: &[u8; 4] = b"GMEV";
 pub const GMEV_VERSION: u32 = 1;
 pub const GMEV_HEADER_BYTES: usize = 28;
-pub const OBS_DIM: usize = 222;
+pub const OBS_DIM: usize = 240;
 pub const NUM_ACTIONS: usize = 11;
 pub const LAYER_NORM_EPS: f32 = 1e-5;
 pub const OBS_STD_MIN: f32 = 1e-5;
@@ -509,11 +509,11 @@ fn candidate_weight_paths(key: &str) -> Vec<PathBuf> {
     match key {
         "satono_cm24" => vec![
             base_dir.join("trackside-gm-satono.bin"),
-            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v14\satono_cm24\gm_ev_weights.bin"),
+            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v15\satono_cm24\gm_ev_weights.bin"),
         ],
         _ => vec![
             base_dir.join("trackside-gm-generalist.bin"),
-            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v14\generalist\gm_ev_weights.bin"),
+            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v15\generalist\gm_ev_weights.bin"),
         ],
     }
 }
@@ -676,7 +676,9 @@ struct GmPyramidObs {
     bottom_count: usize,
     slot1: Option<usize>,
     slot5: Option<usize>,
-    slate_bonuses: [i32; 6], // Exact 14-node cumulative bonuses [Spd, Sta, Pow, Gut, Wit, SP]
+    color_counts: [usize; 3],        // v15: exact [R, B, Y] counts on current slate (0 when active_goddess)
+    prev_sibling_color: Option<usize>, // v15: color of slots[bottom_count - 1] on odd slots (1, 3, 5, 7)
+    slate_bonuses: [i32; 6],         // Exact 14-node cumulative bonuses [Spd, Sta, Pow, Gut, Wit, SP]
     command_shards: BTreeMap<i64, Shard>,
 }
 
@@ -796,6 +798,7 @@ fn parse_gm_pyramid_obs(state: &J) -> GmPyramidObs {
     }
     pyr.slot1 = bottom_slots.get(&1).copied();
     pyr.slot5 = bottom_slots.get(&5).copied();
+    pyr.color_counts = counts;
     if pyr.active_goddess.is_some() {
         // Match `gm_sim::Pyramid::pop_burst()`: once a Goddess burst is active on the current
         // turn, the sim has already cleared the bottom pyramid to 0/8 (slots = None). Live API
@@ -805,12 +808,17 @@ fn parse_gm_pyramid_obs(state: &J) -> GmPyramidObs {
         pyr.slot1 = None;
         pyr.slot5 = None;
         pyr.ready_burst = None;
+        pyr.color_counts = [0; 3];
+        pyr.prev_sibling_color = None;
     } else if apex_color.is_some() || pyr.bottom_count >= 8 {
         if let Some(ac) = apex_color {
             pyr.ready_burst = Some(ac);
         } else if let (Some(s1), Some(s5)) = (pyr.slot1, pyr.slot5) {
             pyr.ready_burst = Some(if s1 == s5 || counts[s1] >= counts[s5] { s1 } else { s5 });
         }
+        pyr.prev_sibling_color = None;
+    } else if pyr.bottom_count % 2 == 1 && pyr.bottom_count <= 7 {
+        pyr.prev_sibling_color = bottom_slots.get(&(pyr.bottom_count as i64)).copied();
     }
     for val in venus.values() {
         let Some(arr) = val.as_array() else { continue };
@@ -943,6 +951,18 @@ fn write_shard_stat(obs: &mut [f32; OBS_DIM], offset: usize, shard: Option<Shard
     }
 }
 
+fn card_hint_value(card_id: i64) -> f32 {
+    match card_id {
+        30134 => 0.95, // [Radiant] Mejiro Ramonu (WIT)
+        30127 => 0.90, // [Outrunning Misfortune] Special Week (STA)
+        30028 => 0.85, // Kitasan Black (SPD)
+        30016 => 0.55, // Super Creek (STA)
+        30078 => 0.45, // Matikanefukukitaru (SPD)
+        30137 => 0.75, // Progenitors & Guides (Group)
+        _ => 0.72,     // Generalist / other SSR support cards
+    }
+}
+
 #[derive(Default)]
 struct FacObs {
     present: bool,
@@ -955,6 +975,8 @@ struct FacObs {
     unbonded_partners: usize,
     has_ancestors: bool,
     rainbow_count: usize,
+    has_hint: bool,
+    hint_quality: f32,
     shard: Option<Shard>,
 }
 
@@ -981,6 +1003,7 @@ pub fn extract_obs_and_mask(
     let is_summer = is_summer_turn(turn);
 
     let mut eval_by_partner: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut card_id_by_partner: BTreeMap<i64, i64> = BTreeMap::new();
     let mut deck_partner_ids: BTreeSet<i64> = BTreeSet::new();
     let mut anc_pos: Option<i64> = None;
 
@@ -988,11 +1011,15 @@ pub fn extract_obs_and_mask(
         for (idx, row) in arr.iter().enumerate() {
             let pos = j_i64(row.get("position"));
             let eff_pos = if pos > 0 { pos } else { (idx + 1) as i64 };
-            if j_i64(row.get("support_card_id")) == ANCESTORS_SUPPORT_CARD_ID {
+            let sc_id = j_i64(row.get("support_card_id"));
+            if sc_id == ANCESTORS_SUPPORT_CARD_ID {
                 anc_pos = Some(eff_pos);
             }
             if (1..=6).contains(&eff_pos) {
                 deck_partner_ids.insert(eff_pos);
+                if sc_id > 0 {
+                    card_id_by_partner.insert(eff_pos, sc_id);
+                }
             }
         }
     }
@@ -1108,6 +1135,40 @@ pub fn extract_obs_and_mask(
                 0
             };
 
+            // v15: Active `!` hint icons (`tips_event_partner_array`) & card-specific hint quality.
+            // Under active Blue Wisdom (`Some(1)`), ALL deck partners on the facility fire hints!
+            let (has_hint, hint_quality) = if pyr.active_goddess == Some(1) {
+                if support_partners.is_empty() {
+                    (false, 0.0)
+                } else {
+                    let sum: f32 = support_partners
+                        .iter()
+                        .map(|pid| card_hint_value(card_id_by_partner.get(pid).copied().unwrap_or(0)))
+                        .sum();
+                    (true, (sum / support_partners.len() as f32).clamp(0.0, 1.0))
+                }
+            } else {
+                let tip_partners: Vec<i64> = cmd
+                    .get("tips_event_partner_array")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| j_i64(Some(x)))
+                            .filter(|&p| (1..=6).contains(&p))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if tip_partners.is_empty() {
+                    (false, 0.0)
+                } else {
+                    let sum: f32 = tip_partners
+                        .iter()
+                        .map(|pid| card_hint_value(card_id_by_partner.get(pid).copied().unwrap_or(0)))
+                        .sum();
+                    (true, (sum / tip_partners.len() as f32).clamp(0.0, 1.0))
+                }
+            };
+
             facs[fac_idx] = FacObs {
                 present: true,
                 enabled,
@@ -1119,6 +1180,8 @@ pub fn extract_obs_and_mask(
                 unbonded_partners: unbonded,
                 has_ancestors,
                 rainbow_count,
+                has_hint,
+                hint_quality,
                 shard: pyr.command_shards.get(&cid).copied(),
             };
         }
@@ -1333,6 +1396,26 @@ pub fn extract_obs_and_mask(
     write_shard_stat(&mut obs, 204, if hide_shards { None } else { rest_shard });
     write_shard_stat(&mut obs, 210, if hide_shards { None } else { outing_shard });
     write_shard_stat(&mut obs, 216, if hide_shards { None } else { race_shard });
+
+    // I. v15 Exact Left-Child Slot Parity, Quad Anchor, Slate Color Counts & Left Sibling (222..230)
+    obs[222] = if !hide_shards && pyr.bottom_count % 2 == 0 { 1.0 } else { 0.0 };
+    obs[223] = if !hide_shards && (pyr.bottom_count == 0 || pyr.bottom_count == 4) { 1.0 } else { 0.0 };
+    for c in 0..3 {
+        obs[224 + c] = pyr.color_counts[c] as f32 / 8.0;
+    }
+    if let Some(ps) = pyr.prev_sibling_color {
+        if ps < 3 && !hide_shards {
+            obs[227 + ps] = 1.0;
+        }
+    }
+
+    // J. v15 Active `!` Hint Icons & Card-Specific Hint Quality per Facility (230..240)
+    for f in 0..5 {
+        if facs[f].present && facs[f].has_hint {
+            obs[230 + f * 2] = 1.0;
+            obs[230 + f * 2 + 1] = facs[f].hint_quality;
+        }
+    }
 
     (obs, mask)
 }
@@ -1704,57 +1787,57 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
 
 // ── Live NN Critic V(s) Percentile & Structural "Door" Run-Quality Predictor ─
 
-/// Calibrated `v14` Critic `V(s)` percentile knots `(turn, [p10, p25, p50, p75, p90])`
-/// measured over 1,024 deterministic careers each on `gm_sim_v14.dll` (`v14` Satono + `v14` Generalist).
+/// Calibrated `v15` Critic `V(s)` percentile knots `(turn, [p10, p25, p50, p75, p90])`
+/// measured over 1,024 deterministic careers each on `gm_sim_v15.dll` (`v15` Satono + `v15` Generalist).
 const V_KNOTS_SATONO_ACE: [(i64, [f32; 5]); 14] = [
-    (1, [24.79, 24.91, 25.07, 25.23, 25.37]),
-    (6, [25.02, 25.31, 25.61, 25.89, 26.14]),
-    (12, [25.46, 25.95, 26.40, 26.84, 27.25]),
-    (18, [26.08, 26.66, 27.31, 27.89, 28.35]),
-    (24, [26.64, 27.50, 28.23, 28.94, 29.50]),
-    (30, [27.22, 28.19, 29.09, 29.95, 30.54]),
-    (36, [27.91, 29.08, 30.19, 31.04, 31.68]),
-    (42, [28.58, 29.93, 31.36, 32.36, 33.14]),
-    (48, [29.36, 30.86, 32.39, 33.57, 34.36]),
-    (54, [29.77, 31.45, 33.05, 34.36, 35.21]),
-    (60, [30.70, 32.25, 34.21, 35.73, 36.60]),
-    (66, [31.15, 33.47, 35.60, 37.17, 38.03]),
-    (72, [32.05, 34.51, 37.03, 38.80, 39.69]),
-    (77, [31.37, 34.31, 37.16, 38.78, 39.76]),
+    (1, [24.66, 24.80, 24.97, 25.13, 25.29]),
+    (6, [24.89, 25.15, 25.45, 25.76, 26.00]),
+    (12, [25.35, 25.76, 26.22, 26.67, 27.02]),
+    (18, [25.92, 26.52, 27.13, 27.72, 28.29]),
+    (24, [26.65, 27.33, 28.15, 28.88, 29.49]),
+    (30, [27.13, 28.11, 29.02, 29.90, 30.54]),
+    (36, [27.92, 28.90, 30.02, 31.01, 31.76]),
+    (42, [28.59, 29.95, 31.24, 32.28, 33.12]),
+    (48, [29.13, 30.75, 32.36, 33.46, 34.49]),
+    (54, [29.34, 30.89, 32.82, 34.21, 35.19]),
+    (60, [29.98, 31.97, 34.03, 35.63, 36.61]),
+    (66, [30.90, 33.06, 35.31, 37.06, 38.09]),
+    (72, [31.63, 34.10, 36.63, 38.58, 39.63]),
+    (77, [30.80, 33.42, 36.66, 38.64, 39.68]),
 ];
 
 const V_KNOTS_GENERALIST_ACE: [(i64, [f32; 5]); 14] = [
-    (1, [23.50, 24.10, 24.82, 25.23, 25.59]),
-    (6, [23.91, 24.53, 25.25, 25.77, 26.18]),
-    (12, [24.58, 25.21, 25.97, 26.56, 27.13]),
-    (18, [25.11, 25.90, 26.71, 27.46, 27.93]),
-    (24, [25.68, 26.72, 27.64, 28.47, 29.01]),
-    (30, [26.50, 27.48, 28.48, 29.31, 29.97]),
-    (36, [27.11, 28.30, 29.45, 30.38, 31.03]),
-    (42, [28.30, 29.57, 30.73, 31.57, 32.30]),
-    (48, [28.83, 30.55, 31.71, 32.67, 33.46]),
-    (54, [29.19, 31.15, 32.36, 33.37, 34.15]),
-    (60, [30.09, 32.16, 33.56, 34.56, 35.41]),
-    (66, [31.06, 33.26, 34.78, 35.92, 36.77]),
-    (72, [32.07, 34.57, 36.06, 37.32, 38.26]),
-    (77, [31.85, 34.75, 36.30, 37.55, 38.56]),
+    (1, [23.34, 23.95, 24.46, 24.96, 25.32]),
+    (6, [23.62, 24.30, 24.97, 25.55, 25.96]),
+    (12, [24.18, 24.96, 25.72, 26.34, 26.84]),
+    (18, [24.81, 25.69, 26.55, 27.23, 27.81]),
+    (24, [25.33, 26.42, 27.39, 28.23, 28.85]),
+    (30, [25.90, 27.24, 28.31, 29.13, 29.86]),
+    (36, [26.53, 28.09, 29.29, 30.23, 30.99]),
+    (42, [27.74, 29.35, 30.60, 31.54, 32.28]),
+    (48, [28.03, 30.08, 31.51, 32.57, 33.33]),
+    (54, [28.56, 30.66, 32.18, 33.31, 34.07]),
+    (60, [29.46, 31.76, 33.33, 34.47, 35.32]),
+    (66, [30.33, 32.94, 34.65, 35.85, 36.72]),
+    (72, [31.43, 34.55, 36.18, 37.31, 38.21]),
+    (77, [30.73, 34.16, 35.90, 37.25, 38.13]),
 ];
 
 const V_KNOTS_GENERALIST_PAR: [(i64, [f32; 5]); 14] = [
-    (1, [25.12, 25.45, 25.69, 26.00, 26.35]),
-    (6, [25.61, 25.90, 26.18, 26.54, 26.88]),
-    (12, [26.36, 26.65, 27.00, 27.39, 27.75]),
-    (18, [27.08, 27.43, 27.84, 28.26, 28.62]),
-    (24, [27.92, 28.30, 28.79, 29.22, 29.64]),
-    (30, [28.49, 28.91, 29.43, 29.92, 30.36]),
-    (36, [29.04, 29.64, 30.19, 30.76, 31.23]),
-    (42, [29.95, 30.53, 31.13, 31.69, 32.17]),
-    (48, [30.46, 31.09, 31.76, 32.33, 32.87]),
-    (54, [30.84, 31.45, 32.09, 32.69, 33.23]),
-    (60, [31.44, 32.09, 32.85, 33.45, 34.02]),
-    (66, [32.26, 32.92, 33.72, 34.41, 34.98]),
-    (72, [32.98, 33.63, 34.52, 35.32, 35.98]),
-    (77, [32.82, 33.52, 34.35, 35.07, 35.68]),
+    (1, [24.94, 25.28, 25.52, 25.78, 26.17]),
+    (6, [25.38, 25.73, 26.04, 26.35, 26.74]),
+    (12, [26.08, 26.42, 26.80, 27.16, 27.55]),
+    (18, [26.84, 27.24, 27.66, 28.07, 28.46]),
+    (24, [27.68, 28.14, 28.59, 29.07, 29.52]),
+    (30, [28.24, 28.75, 29.25, 29.74, 30.24]),
+    (36, [28.97, 29.47, 30.05, 30.59, 31.07]),
+    (42, [29.87, 30.38, 30.95, 31.50, 32.06]),
+    (48, [30.33, 30.97, 31.56, 32.15, 32.76]),
+    (54, [30.67, 31.20, 31.87, 32.46, 33.07]),
+    (60, [31.34, 31.95, 32.61, 33.29, 33.95]),
+    (66, [32.06, 32.68, 33.40, 34.10, 34.80]),
+    (72, [32.81, 33.48, 34.32, 35.05, 35.79]),
+    (77, [32.61, 33.27, 34.01, 34.80, 35.42]),
 ];
 
 fn ordinal_pct(n: i64) -> String {
@@ -1986,7 +2069,7 @@ mod tests {
 
     #[test]
     fn loads_real_exported_gmev_weights_if_present_and_runs_inference() {
-        let p = PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v14\satono_cm24\gm_ev_weights.bin");
+        let p = PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v15\satono_cm24\gm_ev_weights.bin");
         if !p.is_file() {
             return;
         }
@@ -2295,5 +2378,51 @@ mod tests {
         assert_eq!(obs_act[58], 0.0);
         assert!((obs_act[168] - 1.0).abs() < 1e-6, "Active burst must preserve +20/20 SPD slate bonus!");
         assert!(obs_act[174..222].iter().all(|&v| v == 0.0), "Command shard icons must zero during active burst!");
+    }
+
+    #[test]
+    fn v15_extracts_slot_parity_color_counts_and_live_hint_icons() {
+        let mut st = mk_satono_state(18, 1321, 20);
+        st["chara_info"]["support_card_array"] = json!([
+            {"position": 1, "support_card_id": 30028}, // Kitasan (0.85)
+            {"position": 2, "support_card_id": 30078}, // Fukukitaru (0.45)
+            {"position": 5, "support_card_id": 30134}, // Ramonu (0.95)
+            {"position": 6, "support_card_id": 30137}  // Progenitors (0.75)
+        ]);
+        // 3 shards on slate: Red(1), Blue(10), Red(3) -> odd count (3), prev_sibling = Red, counts=[2,1,0]
+        st["venus_data_set"]["spirit_info_array"] = json!([
+            {"spirit_num": 1, "spirit_id": 1},
+            {"spirit_num": 2, "spirit_id": 10},
+            {"spirit_num": 3, "spirit_id": 3}
+        ]);
+        st["home_info"]["command_info_array"] = json!([
+            {"command_id": 101, "is_enable": 1, "failure_rate": 0, "training_partner_array": [1, 2], "tips_event_partner_array": [1],
+             "params_inc_dec_info_array": [{"target_type": 1, "value": 24}, {"target_type": 10, "value": -20}]},
+            {"command_id": 106, "is_enable": 1, "failure_rate": 0, "training_partner_array": [5], "tips_event_partner_array": [5],
+             "params_inc_dec_info_array": [{"target_type": 5, "value": 20}, {"target_type": 10, "value": 5}]},
+            {"command_id": 401, "is_enable": 1}
+        ]);
+        let (obs, _) = extract_obs_and_mask(&st, 18, [1500, 1200, 1200, 900, 1200], [5, 4, 3], true, false, false, 0.0);
+        assert_eq!(obs[222], 0.0, "bottom_count=3 (odd) is NOT left slot");
+        assert_eq!(obs[223], 0.0, "bottom_count=3 is NOT quad anchor");
+        assert!((obs[224] - 2.0 / 8.0).abs() < 1e-6, "2 Red shards on slate");
+        assert!((obs[225] - 1.0 / 8.0).abs() < 1e-6, "1 Blue shard on slate");
+        assert_eq!(obs[226], 0.0, "0 Yellow shards on slate");
+        assert_eq!(obs[227], 1.0, "prev_sibling (slot 3) is Red");
+        // `!` hint icons: fac 0 -> Kitasan (0.85), fac 4 -> Ramonu (0.95)
+        assert_eq!(obs[230], 1.0);
+        assert!((obs[231] - 0.85).abs() < 1e-5);
+        assert_eq!(obs[230 + 4 * 2], 1.0);
+        assert!((obs[230 + 4 * 2 + 1] - 0.95).abs() < 1e-5);
+
+        // At bottom_count == 4 -> even (left slot) AND quad anchor (Slot 5)!
+        st["venus_data_set"]["spirit_info_array"] = json!([
+            {"spirit_num": 1, "spirit_id": 1}, {"spirit_num": 2, "spirit_id": 10},
+            {"spirit_num": 3, "spirit_id": 3}, {"spirit_num": 4, "spirit_id": 18}
+        ]);
+        let (obs4, _) = extract_obs_and_mask(&st, 18, [1500, 1200, 1200, 900, 1200], [5, 4, 3], true, false, false, 0.0);
+        assert_eq!(obs4[222], 1.0);
+        assert_eq!(obs4[223], 1.0);
+        assert!(obs4[227..230].iter().all(|&v| v == 0.0), "Even slot has no unpaired left sibling");
     }
 }
