@@ -1,11 +1,11 @@
-//! Trained Grand Masters RL Neural EV Engine (`GMEV` v1, ~0.15 ms pure-Rust inference).
+//! Trained Grand Masters RL Neural EV Engine (`GMEV` v1/v2, ~0.15 ms pure-Rust inference).
 //!
-//! Loads exported `GMEV` v1 binary weights (`trackside-gm-generalist.bin` /
-//! `trackside-gm-satono.bin`) trained via Goal-Conditioned Masked PPO over 1M+
-//! calibrated Grand Masters careers, extracts the exact 240-float observation vector
-//! (v15 exact 14-node slate crystal bonuses, command shard stat icons, left-child slot
-//! parity / color counts, and live `!` hint icons) and 11-action legal mask from
-//! a `LocalDecision` with ranked action probabilities & projected terminal value `V(s)`
+//! Loads exported `GMEV` v1 (shared trunk, scalar value) and `GMEV` v2 (`UmaAi`-compatible
+//! separate Actor & Critic trunks + distributional `(v_mean, v_std)` value head) binary
+//! weights (`trackside-gm-generalist.bin` / `trackside-gm-satono.bin`), extracts the exact
+//! 240-float observation vector (v15 exact 14-node slate crystal bonuses, command shard stat
+//! icons, left-child slot parity / color counts, and live `!` hint icons) and 11-action legal
+//! mask from live state with ranked action probabilities & projected terminal value `V(s)`
 //! for both instant Autoplay execution and rich AGY Coach context.
 
 #![allow(dead_code)]
@@ -26,12 +26,17 @@ use crate::sweepy::{config_path, find_command_row, j_i64, scheduled_race_for_tur
 
 pub const GMEV_MAGIC: &[u8; 4] = b"GMEV";
 pub const GMEV_VERSION: u32 = 1;
+pub const GMEV_VERSION_V2: u32 = 2;
+pub const GMEV_FLAG_DIST_VALUE: u32 = 1;
 pub const GMEV_HEADER_BYTES: usize = 28;
 pub const OBS_DIM: usize = 240;
 pub const NUM_ACTIONS: usize = 11;
 pub const LAYER_NORM_EPS: f32 = 1e-5;
 pub const OBS_STD_MIN: f32 = 1e-5;
 pub const OBS_CLIP: f32 = 10.0;
+pub const VAL_STD_MIN: f32 = 0.10;
+pub const VAL_STD_MAX: f32 = 12.0;
+pub const DEFAULT_V1_V_STD: f32 = 1.5;
 
 const STACK_HIDDEN_MAX: usize = 512;
 const ANCESTORS_SUPPORT_CARD_ID: i64 = 30137;
@@ -52,7 +57,7 @@ pub const ACTION_NAMES: [&str; NUM_ACTIONS] = [
     "wisdom",
 ];
 
-// ── Pure-Rust GMEV v1 Model ──────────────────────────────────────────────────
+// ── Pure-Rust GMEV v1 / v2 Model ─────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RankedAction {
@@ -67,9 +72,13 @@ pub struct GmevOutput {
     pub logits: [f32; NUM_ACTIONS],
     pub probs: [f32; NUM_ACTIONS],
     pub value: f32,
+    pub v_std: f32,
     pub best_action: usize,
     pub top_k: Vec<RankedAction>,
 }
+
+/// Alias for `GmevOutput` exposing `(value, v_std)` for search / caller ergonomics.
+pub type NnEvalResult = GmevOutput;
 
 #[derive(Debug, Clone)]
 struct ResBlock {
@@ -82,12 +91,7 @@ struct ResBlock {
 }
 
 #[derive(Debug, Clone)]
-pub struct GmevModel {
-    pub hidden_dim: usize,
-    pub num_blocks: usize,
-    pub flags: u32,
-    obs_mean: [f32; OBS_DIM],
-    obs_std: [f32; OBS_DIM],
+struct TrunkWeights {
     in_w: Vec<f32>,
     in_b: Vec<f32>,
     in_ln_w: Vec<f32>,
@@ -95,10 +99,22 @@ pub struct GmevModel {
     blocks: Vec<ResBlock>,
     out_ln_w: Vec<f32>,
     out_ln_b: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GmevModel {
+    pub version: u32,
+    pub hidden_dim: usize,
+    pub num_blocks: usize,
+    pub flags: u32,
+    obs_mean: [f32; OBS_DIM],
+    obs_std: [f32; OBS_DIM],
+    actor: TrunkWeights,
     pi_w: Vec<f32>,
     pi_b: [f32; NUM_ACTIONS],
+    critic: Option<TrunkWeights>,
     v_w: Vec<f32>,
-    v_b: f32,
+    v_b: Vec<f32>,
 }
 
 struct ByteReader<'a> {
@@ -151,25 +167,123 @@ impl<'a> ByteReader<'a> {
     }
 }
 
+fn read_trunk(
+    r: &mut ByteReader<'_>,
+    hidden_dim: usize,
+    num_blocks: usize,
+) -> Result<TrunkWeights, String> {
+    let in_w = r.read_f32_vec(hidden_dim * OBS_DIM)?;
+    let in_b = r.read_f32_vec(hidden_dim)?;
+    let in_ln_w = r.read_f32_vec(hidden_dim)?;
+    let in_ln_b = r.read_f32_vec(hidden_dim)?;
+
+    let mut blocks = Vec::with_capacity(num_blocks);
+    for _ in 0..num_blocks {
+        blocks.push(ResBlock {
+            ln_w: r.read_f32_vec(hidden_dim)?,
+            ln_b: r.read_f32_vec(hidden_dim)?,
+            fc1_w: r.read_f32_vec(hidden_dim * hidden_dim)?,
+            fc1_b: r.read_f32_vec(hidden_dim)?,
+            fc2_w: r.read_f32_vec(hidden_dim * hidden_dim)?,
+            fc2_b: r.read_f32_vec(hidden_dim)?,
+        });
+    }
+
+    let out_ln_w = r.read_f32_vec(hidden_dim)?;
+    let out_ln_b = r.read_f32_vec(hidden_dim)?;
+    Ok(TrunkWeights {
+        in_w,
+        in_b,
+        in_ln_w,
+        in_ln_b,
+        blocks,
+        out_ln_w,
+        out_ln_b,
+    })
+}
+
+fn run_trunk(
+    tr: &TrunkWeights,
+    x_norm: &[f32; OBS_DIM],
+    x: &mut [f32],
+    t1: &mut [f32],
+    t2: &mut [f32],
+) {
+    let h = x.len();
+    linear_forward(&tr.in_w, &tr.in_b, x_norm, t1);
+    layer_norm(t1, &tr.in_ln_w, &tr.in_ln_b, x);
+    silu_inplace(x);
+
+    for blk in &tr.blocks {
+        layer_norm(x, &blk.ln_w, &blk.ln_b, t1);
+        linear_forward(&blk.fc1_w, &blk.fc1_b, t1, t2);
+        silu_inplace(t2);
+        linear_forward(&blk.fc2_w, &blk.fc2_b, t2, t1);
+        for i in 0..h {
+            x[i] += t1[i];
+        }
+    }
+
+    layer_norm(x, &tr.out_ln_w, &tr.out_ln_b, t1);
+}
+
+#[inline]
+fn softplus(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        x.clamp(-80.0, 20.0).exp().ln_1p()
+    }
+}
+
 impl GmevModel {
-    pub fn expected_byte_len(hidden_dim: usize, num_blocks: usize) -> Result<usize, String> {
+    #[inline]
+    pub fn distributional_value(&self) -> bool {
+        (self.flags & GMEV_FLAG_DIST_VALUE) != 0
+    }
+
+    fn trunk_float_count(hidden_dim: usize, num_blocks: usize) -> Result<usize, String> {
         let h = hidden_dim;
-        let obs_floats = 2usize.checked_mul(OBS_DIM).ok_or("overflow")?;
-        let in_floats = h.checked_mul(OBS_DIM).and_then(|v| v.checked_add(3 * h)).ok_or("overflow")?;
+        let in_floats = h
+            .checked_mul(OBS_DIM)
+            .and_then(|v| v.checked_add(3usize.checked_mul(h)?))
+            .ok_or("overflow")?;
         let blk_each = h
             .checked_mul(h)
             .and_then(|v| v.checked_mul(2))
-            .and_then(|v| v.checked_add(4 * h))
+            .and_then(|v| v.checked_add(4usize.checked_mul(h)?))
             .ok_or("overflow")?;
         let blocks_floats = blk_each.checked_mul(num_blocks).ok_or("overflow")?;
         let out_ln_floats = 2usize.checked_mul(h).ok_or("overflow")?;
-        let pi_floats = NUM_ACTIONS.checked_mul(h).and_then(|v| v.checked_add(NUM_ACTIONS)).ok_or("overflow")?;
-        let v_floats = h.checked_add(1).ok_or("overflow")?;
-        let total_floats = obs_floats
-            .checked_add(in_floats)
-            .and_then(|v| v.checked_add(blocks_floats))
+        in_floats
+            .checked_add(blocks_floats)
             .and_then(|v| v.checked_add(out_ln_floats))
+            .ok_or_else(|| "overflow".to_string())
+    }
+
+    pub fn expected_byte_len(
+        hidden_dim: usize,
+        num_blocks: usize,
+        version: u32,
+        flags: u32,
+    ) -> Result<usize, String> {
+        let h = hidden_dim;
+        let obs_floats = 2usize.checked_mul(OBS_DIM).ok_or("overflow")?;
+        let trunk_floats = Self::trunk_float_count(h, num_blocks)?;
+        let pi_floats = NUM_ACTIONS
+            .checked_mul(h)
+            .and_then(|v| v.checked_add(NUM_ACTIONS))
+            .ok_or("overflow")?;
+        let critic_floats = if version == GMEV_VERSION_V2 { trunk_floats } else { 0 };
+        let v_out: usize = if (flags & GMEV_FLAG_DIST_VALUE) != 0 { 2 } else { 1 };
+        let v_floats = v_out
+            .checked_mul(h)
+            .and_then(|v| v.checked_add(v_out))
+            .ok_or("overflow")?;
+        let total_floats = obs_floats
+            .checked_add(trunk_floats)
             .and_then(|v| v.checked_add(pi_floats))
+            .and_then(|v| v.checked_add(critic_floats))
             .and_then(|v| v.checked_add(v_floats))
             .ok_or("overflow")?;
         total_floats
@@ -188,8 +302,8 @@ impl GmevModel {
         let mut r = ByteReader::new(bytes);
         r.pos = 4;
         let version = r.read_u32()?;
-        if version != GMEV_VERSION {
-            return Err(format!("GMEV unsupported version {version}"));
+        if version != GMEV_VERSION && version != GMEV_VERSION_V2 {
+            return Err(format!("GMEV unsupported version {version} (expected 1 or 2)"));
         }
         let obs_dim = r.read_u32()? as usize;
         if obs_dim != OBS_DIM {
@@ -208,10 +322,10 @@ impl GmevModel {
             return Err(format!("GMEV invalid num_blocks {num_blocks}"));
         }
         let flags = r.read_u32()?;
-        if flags != 0 {
+        if (flags & !GMEV_FLAG_DIST_VALUE) != 0 {
             return Err(format!("GMEV unsupported flags {flags}"));
         }
-        let expected = Self::expected_byte_len(hidden_dim, num_blocks)?;
+        let expected = Self::expected_byte_len(hidden_dim, num_blocks, version, flags)?;
         if bytes.len() != expected {
             return Err(format!("GMEV byte len {} != expected {expected}", bytes.len()));
         }
@@ -223,45 +337,29 @@ impl GmevModel {
                 *s = OBS_STD_MIN;
             }
         }
-        let in_w = r.read_f32_vec(hidden_dim * OBS_DIM)?;
-        let in_b = r.read_f32_vec(hidden_dim)?;
-        let in_ln_w = r.read_f32_vec(hidden_dim)?;
-        let in_ln_b = r.read_f32_vec(hidden_dim)?;
-
-        let mut blocks = Vec::with_capacity(num_blocks);
-        for _ in 0..num_blocks {
-            blocks.push(ResBlock {
-                ln_w: r.read_f32_vec(hidden_dim)?,
-                ln_b: r.read_f32_vec(hidden_dim)?,
-                fc1_w: r.read_f32_vec(hidden_dim * hidden_dim)?,
-                fc1_b: r.read_f32_vec(hidden_dim)?,
-                fc2_w: r.read_f32_vec(hidden_dim * hidden_dim)?,
-                fc2_b: r.read_f32_vec(hidden_dim)?,
-            });
-        }
-
-        let out_ln_w = r.read_f32_vec(hidden_dim)?;
-        let out_ln_b = r.read_f32_vec(hidden_dim)?;
+        let actor = read_trunk(&mut r, hidden_dim, num_blocks)?;
         let pi_w = r.read_f32_vec(NUM_ACTIONS * hidden_dim)?;
         let pi_b = r.read_f32_array::<NUM_ACTIONS>()?;
-        let v_w = r.read_f32_vec(hidden_dim)?;
-        let v_b = r.read_f32_array::<1>()?[0];
+        let critic = if version == GMEV_VERSION_V2 {
+            Some(read_trunk(&mut r, hidden_dim, num_blocks)?)
+        } else {
+            None
+        };
+        let v_out = if (flags & GMEV_FLAG_DIST_VALUE) != 0 { 2 } else { 1 };
+        let v_w = r.read_f32_vec(v_out * hidden_dim)?;
+        let v_b = r.read_f32_vec(v_out)?;
 
         Ok(Self {
+            version,
             hidden_dim,
             num_blocks,
             flags,
             obs_mean,
             obs_std,
-            in_w,
-            in_b,
-            in_ln_w,
-            in_ln_b,
-            blocks,
-            out_ln_w,
-            out_ln_b,
+            actor,
             pi_w,
             pi_b,
+            critic,
             v_w,
             v_b,
         })
@@ -270,6 +368,19 @@ impl GmevModel {
     pub fn load_file(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| format!("read '{}': {e}", path.display()))?;
         Self::from_bytes(&bytes)
+    }
+
+    #[inline]
+    fn eval_value_head(&self, h_v: &[f32]) -> (f32, f32) {
+        let h = self.hidden_dim;
+        let v_mean = dot_product(&self.v_w[..h], h_v) + self.v_b[0];
+        let v_std = if self.distributional_value() {
+            let raw_std = dot_product(&self.v_w[h..2 * h], h_v) + self.v_b[1];
+            (softplus(raw_std) + VAL_STD_MIN).clamp(VAL_STD_MIN, VAL_STD_MAX)
+        } else {
+            DEFAULT_V1_V_STD
+        };
+        (v_mean, v_std)
     }
 
     pub fn forward(&self, obs: &[f32; OBS_DIM], mask: &[bool; NUM_ACTIONS]) -> GmevOutput {
@@ -300,30 +411,20 @@ impl GmevModel {
         t1: &mut [f32],
         t2: &mut [f32],
     ) -> GmevOutput {
-        let h = self.hidden_dim;
-        linear_forward(&self.in_w, &self.in_b, x_norm, t1);
-        layer_norm(t1, &self.in_ln_w, &self.in_ln_b, x);
-        silu_inplace(x);
-
-        for blk in &self.blocks {
-            layer_norm(x, &blk.ln_w, &blk.ln_b, t1);
-            linear_forward(&blk.fc1_w, &blk.fc1_b, t1, t2);
-            silu_inplace(t2);
-            linear_forward(&blk.fc2_w, &blk.fc2_b, t2, t1);
-            for i in 0..h {
-                x[i] += t1[i];
-            }
-        }
-
-        layer_norm(x, &self.out_ln_w, &self.out_ln_b, t1);
+        run_trunk(&self.actor, x_norm, x, t1, t2);
         let mut logits = [0.0f32; NUM_ACTIONS];
         linear_forward(&self.pi_w, &self.pi_b, t1, &mut logits);
-        let value = dot_product(&self.v_w, t1) + self.v_b;
+
+        if let Some(ref critic) = self.critic {
+            run_trunk(critic, x_norm, x, t1, t2);
+        }
+        let (value, v_std) = self.eval_value_head(t1);
         let (probs, best_action, top_k) = masked_softmax_and_rank(&logits, mask);
         GmevOutput {
             logits,
             probs,
             value,
+            v_std,
             best_action,
             top_k,
         }
@@ -504,16 +605,18 @@ fn model_cache() -> &'static Mutex<HashMap<String, Option<Arc<GmevModel>>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn candidate_weight_paths(key: &str) -> Vec<PathBuf> {
+pub(crate) fn candidate_weight_paths(key: &str) -> Vec<PathBuf> {
     let base_dir = config_path().parent().map(|p| p.to_path_buf()).unwrap_or_default();
     match key {
         "satono_cm24" => vec![
             base_dir.join("trackside-gm-satono.bin"),
-            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v18\satono_cm24\gm_ev_weights.bin"),
+            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v20\satono_cm24\gm_ev_weights.bin"),
+            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v19\satono_cm24\gm_ev_weights.bin"),
         ],
         _ => vec![
             base_dir.join("trackside-gm-generalist.bin"),
-            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v18\generalist\gm_ev_weights.bin"),
+            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v20\generalist\gm_ev_weights.bin"),
+            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v19\generalist\gm_ev_weights.bin"),
         ],
     }
 }
@@ -522,6 +625,7 @@ pub fn reload_models() {
     if let Ok(mut map) = model_cache().lock() {
         map.clear();
     }
+    crate::sweepy::gm_search::reload_nets();
 }
 
 fn load_cached_model(key: &str) -> Option<Arc<GmevModel>> {
@@ -536,10 +640,12 @@ fn load_cached_model(key: &str) -> Option<Arc<GmevModel>> {
             match GmevModel::load_file(&path) {
                 Ok(m) => {
                     crate::tools::log(&format!(
-                        "[sweepy-nn] Loaded '{key}' from {} (H={}, B={})",
+                        "[sweepy-nn] Loaded '{key}' from {} (GMEV v{}, H={}, B={}, dist={})",
                         path.display(),
+                        m.version,
                         m.hidden_dim,
-                        m.num_blocks
+                        m.num_blocks,
+                        m.distributional_value()
                     ));
                     loaded = Some(Arc::new(m));
                     break;
@@ -583,14 +689,20 @@ pub fn status_summary(profile: &str, card_id: i64, mode_parent: bool) -> (bool, 
         };
         return (
             true,
-            format!("Trained NN active: {lbl} (H={}, {}B, ~0.15ms)", m.hidden_dim, m.num_blocks),
+            format!(
+                "Trained NN active: {lbl} (v{}, H={}, {}B, ~0.15ms)",
+                m.version, m.hidden_dim, m.num_blocks
+            ),
         );
     }
     let fallback = if want == "satono_cm24" { "generalist" } else { "satono_cm24" };
     if let Some(m) = load_cached_model(fallback) {
         return (
             true,
-            format!("Trained NN active (fallback: {fallback}, H={}, {}B)", m.hidden_dim, m.num_blocks),
+            format!(
+                "Trained NN active (fallback: {fallback}, v{}, H={}, {}B)",
+                m.version, m.hidden_dim, m.num_blocks
+            ),
         );
     }
     (
@@ -601,7 +713,7 @@ pub fn status_summary(profile: &str, card_id: i64, mode_parent: bool) -> (bool, 
 
 // ── Live Feature Extractor (`OBS_DIM = 168`, `NUM_ACTIONS = 11`) ─────────────
 
-fn j_i64_opt(v: Option<&J>) -> Option<i64> {
+pub(crate) fn j_i64_opt(v: Option<&J>) -> Option<i64> {
     v.and_then(|x| {
         x.as_i64()
             .or_else(|| x.as_u64().map(|u| u as i64))
@@ -859,7 +971,7 @@ fn known_trainee_growth_pct(card_id: i64) -> Option<[f32; 5]> {
     }
 }
 
-fn extract_growth_rates_pct(chara: Option<&J>) -> [f32; 5] {
+pub(crate) fn extract_growth_rates_pct(chara: Option<&J>) -> [f32; 5] {
     let Some(c) = chara else {
         return [6.0; 5];
     };
@@ -911,7 +1023,7 @@ fn is_g1_program_id(pid: i64) -> bool {
     )
 }
 
-fn count_g1_wins(state: &J) -> usize {
+pub(crate) fn count_g1_wins(state: &J) -> usize {
     let Some(arr) = state.get("race_history").and_then(|v| v.as_array()) else {
         return 0;
     };
@@ -951,7 +1063,33 @@ fn write_shard_stat(obs: &mut [f32; OBS_DIM], offset: usize, shard: Option<Shard
     }
 }
 
-fn card_hint_value(card_id: i64) -> f32 {
+/// Exact support card facility specialty lookup (`0=SPD, 1=STA, 2=POW, 3=GUT, 4=WIT`).
+/// Uses the embedded `catalog()` (`sweepy_parent_events.json`, all 284 Global R/SR/SSR cards)
+/// first, with an explicit fallback for core meta SSRs. Returns `None` for Pal/Group cards
+/// (including `30137` Progenitors & Guides) or unknown card IDs.
+pub fn support_card_specialty(support_card_id: i64) -> Option<usize> {
+    if support_card_id <= 0 || support_card_id == ANCESTORS_SUPPORT_CARD_ID {
+        return None;
+    }
+    if let Some(spec) = crate::sweepy::catalog::catalog().support_card_specialty(support_card_id) {
+        return Some(spec);
+    }
+    match support_card_id {
+        // SPD (0)
+        30028 | 30078 | 30107 | 30002 | 30008 | 30026 | 30034 | 30086 | 30101 => Some(0),
+        // STA (1)
+        30016 | 30127 | 30009 | 30024 | 30068 | 30138 => Some(1),
+        // POW (2)
+        30011 | 30019 | 30022 | 30067 | 30133 => Some(2),
+        // GUT (3)
+        30130 | 30029 | 30081 | 30089 | 30105 | 30124 => Some(3),
+        // WIT (4)
+        30134 | 30010 | 30054 | 30073 | 30093 | 30113 => Some(4),
+        _ => None,
+    }
+}
+
+pub(crate) fn card_hint_value(card_id: i64) -> f32 {
     match card_id {
         30134 => 0.95, // [Radiant] Mejiro Ramonu (WIT)
         30127 => 0.90, // [Outrunning Misfortune] Special Week (STA)
@@ -1042,6 +1180,9 @@ pub fn extract_obs_and_mask(
     let has_practice_poor = bad_list.iter().any(|&s| s == "Practice Poor");
     let consec_races = gemini::consecutive_races_before(state, turn);
     let g1_wins = count_g1_wins(state);
+    let cur_stats = gemini::current_stats_arr(state);
+    let yellow_active = pyr.active_goddess == Some(2);
+    let cat = crate::sweepy::catalog::catalog();
 
     let mut facs: [FacObs; 5] = Default::default();
     let mut any_fac_row = false;
@@ -1104,36 +1245,65 @@ pub fn extract_obs_and_mask(
                 .filter(|&p| (1..=6).contains(&p))
                 .collect();
             let mut unbonded = 0usize;
-            let mut bonded_non_anc = 0usize;
-            let mut non_anc_supports = 0usize;
+            let mut known_non_anc_rainbows = 0usize;
+            let mut unknown_bonded_non_anc = 0usize;
             for &pid in &support_partners {
                 let is_anc = anc_pos == Some(pid);
-                if !is_anc {
-                    non_anc_supports += 1;
-                }
-                let b = eval_by_partner.get(&pid).copied().unwrap_or(0);
-                if b < 80 {
-                    unbonded += 1;
-                } else if !is_anc {
-                    bonded_non_anc += 1;
+                if is_anc {
+                    // Match `gm_sim` (`env.rs:470-472`): Ancestors counts toward
+                    // `unbonded_partners` ONLY when `!anc.outing_unlocked` (not `bond < 80`)!
+                    if !anc.outing_unlocked {
+                        unbonded += 1;
+                    }
+                } else {
+                    let b = eval_by_partner.get(&pid).copied().unwrap_or(0);
+                    if b < 80 {
+                        unbonded += 1;
+                    }
+                    // Match `gm_sim` (`env.rs:556-565`): non-Ancestors partner is a rainbow iff
+                    // `yellow_active || (spec == Some(fac_idx) && bond >= 80)`.
+                    if yellow_active {
+                        known_non_anc_rainbows += 1;
+                    } else if b >= 80 {
+                        let sc_id = card_id_by_partner.get(&pid).copied().unwrap_or(0);
+                        if sc_id > 0 {
+                            if let Some(spec) = support_card_specialty(sc_id) {
+                                if spec == fac_idx {
+                                    known_non_anc_rainbows += 1;
+                                }
+                            } else if !cat.parent_supports.contains_key(&sc_id) {
+                                // Truly unknown card ID (not in catalog as stat or PAL card)
+                                unknown_bonded_non_anc += 1;
+                            }
+                        } else {
+                            // Card ID missing from `support_card_array` (e.g. minimal fixture)
+                            unknown_bonded_non_anc += 1;
+                        }
+                    }
                 }
             }
             let has_ancestors = anc_pos.map(|ap| support_partners.contains(&ap)).unwrap_or(false);
-            let rainbow_count = if pyr.active_goddess == Some(2) {
-                // Active Yellow Wisdom (Byerley Turk) forces ALL non-Ancestors support cards
-                // into Rainbow regardless of bond < 80 (matching `gm_sim`!).
-                non_anc_supports.min(3)
-            } else if bonded_non_anc > 0 {
+            // Match `gm_sim` (`env.rs:586-589`): Ancestors (`30137`) adds +1 rainbow whenever
+            // `yellow_active || anc.passion_active`! Never `.min(3)` cap!
+            let anc_rainbow = usize::from(has_ancestors && (yellow_active || anc.passion_active));
+            let fallback_unknown_rainbows = if !yellow_active
+                && unknown_bonded_non_anc > 0
+                && cur_stats[fac_idx] < 1200
+            {
                 let primary_gain = gains[fac_idx];
                 let thresh = if fac_idx == 4 { 15 } else { 22 };
                 if primary_gain >= thresh {
-                    bonded_non_anc.min((primary_gain / thresh) as usize)
+                    let est_total = (primary_gain / thresh) as usize;
+                    est_total
+                        .saturating_sub(known_non_anc_rainbows + anc_rainbow)
+                        .min(unknown_bonded_non_anc)
                 } else {
                     0
                 }
             } else {
                 0
             };
+            let rainbow_count = known_non_anc_rainbows + fallback_unknown_rainbows + anc_rainbow;
 
             // v15: Active `!` hint icons (`tips_event_partner_array`) & card-specific hint quality.
             // Under active Blue Wisdom (`Some(1)`), ALL deck partners on the facility fire hints!
@@ -1212,7 +1382,6 @@ pub fn extract_obs_and_mask(
     obs[14] = if is_mandatory_race { 1.0 } else { 0.0 };
     obs[15] = if is_scheduled_race { 1.0 } else { 0.0 };
 
-    let cur_stats = gemini::current_stats_arr(state);
     let caps = gemini::max_stats_arr(state);
     let mut fac_levels = if is_summer || pyr.active_goddess == Some(0) {
         // Match gm_sim::eff_fac_level: Summer Camp and Active Red Wisdom push all facilities to Lv5+
@@ -1739,6 +1908,134 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
         }
     }
 
+    // Pure-Rust UmaAi Root Monte Carlo Search (`gm_sim::search` + `gm_sim::nn_eval`):
+    // Zero hardcoded turn rules — picks optimal actions purely via parallel rollouts!
+    if scen_id == 5 && cfg.search_enabled && !force_goal_race {
+        if let Some(search_out) = crate::sweepy::gm_search::run_live_search(
+            state,
+            turn,
+            eff_targets,
+            eff_goddess,
+            eff_red_anchors,
+            eff_mode_parent,
+            sched_pid.is_some() || urgent_goal_race,
+            cfg,
+        ) {
+            let rf = gm_sim::search::adjust_radical_factor(
+                if eff_mode_parent { 0.0 } else { cfg.radical_factor.max(0.0) },
+                turn.clamp(1, 78) as i32,
+            );
+            let mut ranked: Vec<(usize, gm_sim::search::ActionSummary)> = (0..NUM_ACTIONS)
+                .filter(|&a| mask[a] && search_out.action_stats[a].legal)
+                .map(|a| (a, search_out.action_stats[a]))
+                .collect();
+            ranked.sort_by(|(a1, s1), (a2, s2)| {
+                s2.tail_value
+                    .partial_cmp(&s1.tail_value)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| {
+                        s2.score_mean
+                            .partial_cmp(&s1.score_mean)
+                            .unwrap_or(Ordering::Equal)
+                    })
+                    .then_with(|| a1.cmp(a2))
+            });
+
+            // Prefer `search_out.best_action` when legal on live `mask`, else highest-tail legal action
+            let chosen = {
+                let ba = search_out.best_action as usize;
+                let direct = if ba < NUM_ACTIONS && mask[ba] {
+                    action_to_decision_json(
+                        ba,
+                        state,
+                        turn,
+                        is_summer,
+                        is_mandatory,
+                        sched_pid,
+                        top_vol_pid,
+                        run_style,
+                    )
+                    .map(|dec| (ba, dec))
+                } else {
+                    None
+                };
+                direct.or_else(|| {
+                    ranked.iter().find_map(|&(a, _)| {
+                        action_to_decision_json(
+                            a,
+                            state,
+                            turn,
+                            is_summer,
+                            is_mandatory,
+                            sched_pid,
+                            top_vol_pid,
+                            run_style,
+                        )
+                        .map(|dec| (a, dec))
+                    })
+                })
+            };
+
+            if let Some((chosen_action, decision)) = chosen {
+                let close_call = if ranked.len() >= 2 {
+                    (ranked[0].1.tail_value - ranked[1].1.tail_value) <= 0.35
+                } else {
+                    false
+                };
+                let candidates: Vec<EvCandidate> = ranked
+                    .iter()
+                    .take(5)
+                    .map(|&(a, st)| EvCandidate {
+                        key: ACTION_NAMES[a].into(),
+                        ev: st.tail_value,
+                        summary: format!(
+                            "MCTS {}r {:.0}ms | tail={:.2} ({:.2}±{:.2}, n={}) | rf={:.2} [{tag_lbl}]",
+                            search_out.total_rollouts,
+                            search_out.elapsed_ms,
+                            st.tail_value,
+                            st.score_mean,
+                            st.score_stdev,
+                            st.n,
+                            rf
+                        ),
+                    })
+                    .collect();
+
+                let best_st = search_out.action_stats[chosen_action];
+                let runner_up = ranked
+                    .iter()
+                    .find(|&&(a, _)| a != chosen_action)
+                    .map(|&(a2, s2)| format!(" | #2 {}={:.2}", ACTION_NAMES[a2], s2.tail_value))
+                    .unwrap_or_default();
+                crate::tools::log(&format!(
+                    "[sweepy] T{turn} MCTS {}r {:.1}ms | best={} tail={:.2} ({:.2}±{:.2}, n={}){} | rf={:.2} [{tag_lbl}]",
+                    search_out.total_rollouts,
+                    search_out.elapsed_ms,
+                    ACTION_NAMES[chosen_action],
+                    best_st.tail_value,
+                    best_st.score_mean,
+                    best_st.score_stdev,
+                    best_st.n,
+                    runner_up,
+                    rf
+                ));
+
+                let proj_v = if search_out.root_mean.is_finite() {
+                    search_out.root_mean as f32
+                } else {
+                    out.value
+                };
+                return LocalDecision {
+                    decision,
+                    candidates,
+                    close_call,
+                    engine_tag: format!("nn_ev_mcts_{used_key}"),
+                    projected_value: Some(proj_v),
+                };
+            }
+        }
+    }
+
     let chosen_dec = out.top_k.iter().find_map(|ra| {
         action_to_decision_json(
             ra.action,
@@ -1789,57 +2086,57 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
 
 // ── Live NN Critic V(s) Percentile & Structural "Door" Run-Quality Predictor ─
 
-/// Calibrated `v19` Smooth Anti-Cliff + Exact Blue-Passive Critic `V(s)` percentile knots
-/// `(turn, [p10, p25, p50, p75, p90])` measured over 1,024 deterministic careers each on `gm_sim_v19.dll`.
+/// Calibrated `v20b` / `v20` (`GMEV v2`, `gamma = 1.0`) Critic `V(s)` percentile knots
+/// `(turn, [p10, p25, p50, p75, p90])` measured over 1,024 deterministic careers each on `gm_sim.dll`.
 const V_KNOTS_SATONO_ACE: [(i64, [f32; 5]); 14] = [
-    (1, [22.12, 22.20, 22.29, 22.39, 22.47]),
-    (6, [22.50, 22.67, 22.85, 23.05, 23.22]),
-    (12, [23.13, 23.36, 23.65, 23.94, 24.19]),
-    (18, [23.75, 24.12, 24.52, 24.89, 25.26]),
-    (21, [24.02, 24.43, 24.94, 25.36, 25.77]),
-    (24, [24.36, 24.89, 25.43, 25.86, 26.29]),
-    (30, [25.01, 25.67, 26.34, 26.87, 27.32]),
-    (36, [25.86, 26.62, 27.30, 27.92, 28.48]),
-    (42, [26.58, 27.46, 28.37, 29.10, 29.70]),
-    (48, [27.34, 28.37, 29.35, 30.20, 30.82]),
-    (54, [28.22, 29.30, 30.41, 31.40, 32.06]),
-    (60, [29.04, 30.26, 31.61, 32.73, 33.45]),
-    (66, [29.83, 31.30, 32.78, 33.98, 34.85]),
-    (72, [30.80, 32.25, 33.89, 35.25, 36.15]),
+    (1, [29.56, 29.61, 29.66, 29.73, 29.78]),
+    (6, [29.20, 29.35, 29.53, 29.72, 29.88]),
+    (12, [28.96, 29.21, 29.51, 29.77, 30.02]),
+    (18, [28.78, 29.16, 29.52, 29.94, 30.31]),
+    (21, [28.68, 29.08, 29.57, 30.01, 30.40]),
+    (24, [28.56, 29.00, 29.56, 30.04, 30.46]),
+    (30, [28.38, 28.95, 29.56, 30.12, 30.62]),
+    (36, [28.30, 28.93, 29.59, 30.20, 30.78]),
+    (42, [28.17, 28.89, 29.63, 30.33, 30.97]),
+    (48, [28.07, 28.83, 29.59, 30.35, 31.01]),
+    (54, [27.91, 28.76, 29.55, 30.38, 31.09]),
+    (60, [27.87, 28.81, 29.67, 30.62, 31.35]),
+    (66, [27.89, 28.90, 29.81, 30.78, 31.53]),
+    (72, [27.84, 28.89, 29.84, 30.71, 31.55]),
 ];
 
 const V_KNOTS_GENERALIST_ACE: [(i64, [f32; 5]); 14] = [
-    (1, [21.47, 21.73, 22.04, 22.66, 23.03]),
-    (6, [21.99, 22.29, 22.69, 23.25, 23.71]),
-    (12, [22.65, 23.05, 23.53, 24.12, 24.55]),
-    (18, [23.34, 23.80, 24.35, 25.03, 25.49]),
-    (21, [23.75, 24.26, 24.79, 25.45, 26.03]),
-    (24, [24.04, 24.59, 25.21, 25.88, 26.47]),
-    (30, [24.79, 25.41, 26.08, 26.83, 27.43]),
-    (36, [25.60, 26.35, 27.04, 27.83, 28.58]),
-    (42, [26.52, 27.30, 28.01, 28.91, 29.71]),
-    (48, [27.16, 28.23, 29.01, 29.97, 30.79]),
-    (54, [28.12, 29.17, 30.02, 30.99, 31.82]),
-    (60, [29.07, 30.25, 31.20, 32.17, 33.03]),
-    (66, [29.95, 31.45, 32.38, 33.42, 34.29]),
-    (72, [30.67, 32.33, 33.43, 34.61, 35.51]),
+    (1, [28.70, 28.89, 29.19, 29.63, 29.86]),
+    (6, [28.42, 28.75, 29.10, 29.54, 29.86]),
+    (12, [28.35, 28.68, 29.13, 29.56, 29.93]),
+    (18, [28.20, 28.64, 29.15, 29.62, 30.06]),
+    (21, [28.16, 28.64, 29.19, 29.69, 30.16]),
+    (24, [28.04, 28.51, 29.07, 29.60, 30.02]),
+    (30, [27.98, 28.47, 29.12, 29.74, 30.19]),
+    (36, [27.76, 28.42, 29.09, 29.76, 30.33]),
+    (42, [27.79, 28.53, 29.29, 30.00, 30.54]),
+    (48, [27.62, 28.42, 29.16, 29.93, 30.51]),
+    (54, [27.33, 28.23, 29.11, 29.93, 30.57]),
+    (60, [27.30, 28.29, 29.21, 30.10, 30.78]),
+    (66, [27.11, 28.34, 29.38, 30.30, 31.00]),
+    (72, [26.81, 28.22, 29.40, 30.35, 31.03]),
 ];
 
 const V_KNOTS_GENERALIST_PAR: [(i64, [f32; 5]); 14] = [
-    (1, [23.27, 23.39, 23.57, 23.82, 24.17]),
-    (6, [23.82, 23.99, 24.18, 24.45, 24.78]),
-    (12, [24.63, 24.82, 25.06, 25.34, 25.74]),
-    (18, [25.40, 25.64, 25.91, 26.23, 26.61]),
-    (21, [25.82, 26.08, 26.35, 26.69, 27.10]),
-    (24, [26.24, 26.50, 26.78, 27.12, 27.52]),
-    (30, [27.01, 27.30, 27.64, 27.99, 28.40]),
-    (36, [28.05, 28.36, 28.70, 29.12, 29.51]),
-    (42, [28.93, 29.33, 29.71, 30.12, 30.61]),
-    (48, [29.86, 30.28, 30.69, 31.16, 31.67]),
-    (54, [30.74, 31.21, 31.69, 32.15, 32.63]),
-    (60, [31.88, 32.31, 32.81, 33.32, 33.85]),
-    (66, [32.89, 33.39, 33.90, 34.41, 34.94]),
-    (72, [33.89, 34.43, 34.99, 35.53, 36.10]),
+    (1, [35.66, 35.81, 36.00, 36.32, 36.64]),
+    (6, [35.50, 35.69, 35.94, 36.25, 36.59]),
+    (12, [35.46, 35.69, 35.97, 36.28, 36.62]),
+    (18, [35.35, 35.62, 35.96, 36.31, 36.68]),
+    (21, [35.31, 35.66, 35.99, 36.32, 36.68]),
+    (24, [35.27, 35.62, 35.99, 36.35, 36.73]),
+    (30, [35.08, 35.43, 35.86, 36.22, 36.61]),
+    (36, [35.12, 35.53, 35.99, 36.42, 36.85]),
+    (42, [35.06, 35.52, 35.99, 36.45, 36.89]),
+    (48, [35.10, 35.56, 36.07, 36.59, 37.07]),
+    (54, [34.84, 35.33, 35.86, 36.43, 36.86]),
+    (60, [35.13, 35.61, 36.21, 36.78, 37.25]),
+    (66, [34.69, 35.19, 35.80, 36.39, 36.89]),
+    (72, [35.06, 35.54, 36.22, 36.80, 37.34]),
 ];
 
 fn ordinal_pct(n: i64) -> String {
@@ -2081,20 +2378,220 @@ mod tests {
 
     #[test]
     fn loads_real_exported_gmev_weights_if_present_and_runs_inference() {
-        let p = PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v18\satono_cm24\gm_ev_weights.bin");
-        if !p.is_file() {
+        let candidates = [
+            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v20\satono_cm24\gm_ev_weights.bin"),
+            PathBuf::from(r"C:\Users\fortr\umamusume-sweepy\gm_rl\checkpoints_v19\satono_cm24\gm_ev_weights.bin"),
+        ];
+        let Some(p) = candidates.into_iter().find(|p| p.is_file()) else {
             return;
-        }
+        };
         let m = GmevModel::load_file(&p).expect("load satono_cm24 GMEV");
-        assert_eq!(m.hidden_dim, 384);
-        assert_eq!(m.num_blocks, 3);
+        assert!(m.version == 1 || m.version == 2);
+        assert!(m.hidden_dim >= 256);
+        assert!(m.num_blocks >= 2);
         let obs = [0.5f32; OBS_DIM];
         let mask = [true, true, true, true, true, true, false, true, false, false, false];
         let out = m.forward(&obs, &mask);
         assert!(out.value.is_finite());
+        assert!(out.v_std.is_finite() && out.v_std >= VAL_STD_MIN && out.v_std <= VAL_STD_MAX);
         assert!(mask[out.best_action]);
         let p_sum: f32 = out.probs.iter().sum();
         assert!((p_sum - 1.0).abs() < 1e-4);
+    }
+
+    fn build_synthetic_gmev(
+        version: u32,
+        hidden_dim: usize,
+        num_blocks: usize,
+        flags: u32,
+        pi_bias: [f32; NUM_ACTIONS],
+        v_bias: &[f32],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(GMEV_MAGIC);
+        buf.extend_from_slice(&version.to_le_bytes());
+        buf.extend_from_slice(&(OBS_DIM as u32).to_le_bytes());
+        buf.extend_from_slice(&(NUM_ACTIONS as u32).to_le_bytes());
+        buf.extend_from_slice(&(hidden_dim as u32).to_le_bytes());
+        buf.extend_from_slice(&(num_blocks as u32).to_le_bytes());
+        buf.extend_from_slice(&flags.to_le_bytes());
+
+        let push_f32s = |b: &mut Vec<u8>, n: usize, val: f32| {
+            for _ in 0..n {
+                b.extend_from_slice(&val.to_le_bytes());
+            }
+        };
+        let push_trunk = |b: &mut Vec<u8>, scale: f32| {
+            push_f32s(b, hidden_dim * OBS_DIM, scale); // in_w
+            push_f32s(b, hidden_dim, 0.0);             // in_b
+            push_f32s(b, hidden_dim, 1.0);             // in_ln_w
+            push_f32s(b, hidden_dim, 0.0);             // in_ln_b
+            for _ in 0..num_blocks {
+                push_f32s(b, hidden_dim, 1.0);                 // ln_w
+                push_f32s(b, hidden_dim, 0.0);                 // ln_b
+                push_f32s(b, hidden_dim * hidden_dim, 0.01);   // fc1_w
+                push_f32s(b, hidden_dim, 0.0);                 // fc1_b
+                push_f32s(b, hidden_dim * hidden_dim, 0.01);   // fc2_w
+                push_f32s(b, hidden_dim, 0.0);                 // fc2_b
+            }
+            push_f32s(b, hidden_dim, 1.0); // out_ln_w
+            push_f32s(b, hidden_dim, 0.0); // out_ln_b
+        };
+
+        push_f32s(&mut buf, OBS_DIM, 0.0); // obs_mean
+        push_f32s(&mut buf, OBS_DIM, 1.0); // obs_std
+        push_trunk(&mut buf, 0.02);        // actor trunk
+        push_f32s(&mut buf, NUM_ACTIONS * hidden_dim, 0.0); // pi_w = 0 -> logits == pi_bias
+        for &b in &pi_bias {
+            buf.extend_from_slice(&b.to_le_bytes());
+        }
+        if version == 2 {
+            push_trunk(&mut buf, -0.03); // distinct critic trunk
+        }
+        let v_out = if (flags & GMEV_FLAG_DIST_VALUE) != 0 { 2 } else { 1 };
+        assert_eq!(v_bias.len(), v_out);
+        push_f32s(&mut buf, v_out * hidden_dim, 0.0); // v_w = 0 -> v_raw == v_bias
+        for &b in v_bias {
+            buf.extend_from_slice(&b.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn loads_and_runs_both_synthetic_gmev_v1_and_v2_distributional_models() {
+        let mut pi_bias = [0.0f32; NUM_ACTIONS];
+        pi_bias[4] = 3.5; // prefer train_wit (action 4)
+        let obs = [0.25f32; OBS_DIM];
+        let mask = [true, true, true, true, true, true, false, false, false, false, false];
+
+        // 1) Synthetic GMEV v1 (shared trunk, scalar value)
+        let bytes_v1 = build_synthetic_gmev(1, 16, 2, 0, pi_bias, &[27.25]);
+        assert_eq!(
+            bytes_v1.len(),
+            GmevModel::expected_byte_len(16, 2, 1, 0).unwrap()
+        );
+        let m1 = GmevModel::from_bytes(&bytes_v1).expect("load synthetic GMEV v1");
+        assert_eq!(m1.version, 1);
+        assert!(!m1.distributional_value());
+        assert!(m1.critic.is_none());
+        let out1: NnEvalResult = m1.forward(&obs, &mask);
+        assert_eq!(out1.best_action, 4);
+        assert!((out1.value - 27.25).abs() < 1e-5);
+        assert!((out1.v_std - DEFAULT_V1_V_STD).abs() < 1e-5);
+
+        // 2) Synthetic GMEV v2 (separate Actor & Critic trunks + distributional value head)
+        let raw_std = 1.85f32;
+        let expected_std = (softplus(raw_std) + VAL_STD_MIN).clamp(VAL_STD_MIN, VAL_STD_MAX);
+        let bytes_v2 = build_synthetic_gmev(2, 16, 2, GMEV_FLAG_DIST_VALUE, pi_bias, &[31.5, raw_std]);
+        assert_eq!(
+            bytes_v2.len(),
+            GmevModel::expected_byte_len(16, 2, 2, GMEV_FLAG_DIST_VALUE).unwrap()
+        );
+        let m2 = GmevModel::from_bytes(&bytes_v2).expect("load synthetic GMEV v2");
+        assert_eq!(m2.version, 2);
+        assert!(m2.distributional_value());
+        assert!(m2.critic.is_some());
+        let out2 = m2.forward(&obs, &mask);
+        assert_eq!(out2.best_action, 4);
+        assert!((out2.value - 31.5).abs() < 1e-5);
+        assert!((out2.v_std - expected_std).abs() < 1e-5);
+
+        // Verify clamping on extreme negative/positive raw_std
+        let bytes_lo = build_synthetic_gmev(2, 8, 1, GMEV_FLAG_DIST_VALUE, pi_bias, &[10.0, -50.0]);
+        let out_lo = GmevModel::from_bytes(&bytes_lo).unwrap().forward(&obs, &mask);
+        assert!((out_lo.v_std - VAL_STD_MIN).abs() < 1e-6);
+
+        let bytes_hi = build_synthetic_gmev(2, 8, 1, GMEV_FLAG_DIST_VALUE, pi_bias, &[10.0, 50.0]);
+        let out_hi = GmevModel::from_bytes(&bytes_hi).unwrap().forward(&obs, &mask);
+        assert!((out_hi.v_std - VAL_STD_MAX).abs() < 1e-6);
+
+        // Unknown flags must be rejected cleanly
+        let mut bad_flags = bytes_v2.clone();
+        bad_flags[24..28].copy_from_slice(&2u32.to_le_bytes());
+        assert!(GmevModel::from_bytes(&bad_flags).is_err());
+    }
+
+    #[test]
+    fn parity_fixes_rainbow_over_1200_ancestors_unbonded_and_gm_race_consec() {
+        // 1) Stat > 1200 halved gains: Kitasan (30028 SPD, bond=95) + Fukukitaru (30078 SPD, bond=85)
+        //    on SPD (fac 0) with cur_speed=1350 and halved primary gain=+16 (< 22!) + Ancestors (30137)
+        //    with Passion active (effect_id=102), bond=55, is_outing=1 (unlocked!).
+        //    Also Super Creek (30016 STA, bond=90) off-specialty on POW (fac 2) with gain=+28!
+        let mut st = mk_satono_state(62, 120_000, 14);
+        st["chara_info"]["speed"] = json!(1350);
+        st["chara_info"]["chara_effect_id_array"] = json!([102]); // Ancestors Passion active!
+        st["chara_info"]["support_card_array"] = json!([
+            {"position": 1, "support_card_id": 30028}, // Kitasan SPD
+            {"position": 2, "support_card_id": 30078}, // Fukukitaru SPD
+            {"position": 3, "support_card_id": 30016}, // Super Creek STA
+            {"position": 4, "support_card_id": 30127}, // Special Week STA
+            {"position": 5, "support_card_id": 30134}, // Mejiro Ramonu WIT
+            {"position": 6, "support_card_id": 30137}  // Progenitors Group
+        ]);
+        st["chara_info"]["evaluation_info_array"] = json!([
+            {"target_id": 1, "evaluation": 95},
+            {"target_id": 2, "evaluation": 85},
+            {"target_id": 3, "evaluation": 90},
+            {"target_id": 4, "evaluation": 75},
+            {"target_id": 5, "evaluation": 85},
+            {"target_id": 6, "evaluation": 55, "is_outing": 1, "story_step": 1}
+        ]);
+        st["home_info"]["command_info_array"] = json!([
+            {"command_id": 101, "is_enable": 1, "failure_rate": 0, "training_partner_array": [1, 2, 6],
+             "params_inc_dec_info_array": [{"target_type": 1, "value": 16}, {"target_type": 10, "value": -20}]},
+            {"command_id": 102, "is_enable": 1, "failure_rate": 0, "training_partner_array": [3],
+             "params_inc_dec_info_array": [{"target_type": 3, "value": 28}, {"target_type": 10, "value": -20}]},
+            {"command_id": 105, "is_enable": 1, "failure_rate": 0, "training_partner_array": [4],
+             "params_inc_dec_info_array": [{"target_type": 2, "value": 25}, {"target_type": 10, "value": -20}]},
+            {"command_id": 401, "is_enable": 1}
+        ]);
+        let (obs, _) = extract_obs_and_mask(&st, 62, [1500, 1200, 1200, 900, 1200], [5, 4, 3], true, false, false, 0.0);
+        // SPD (fac 0): Kitasan (rainbow) + Fukukitaru (rainbow) + Ancestors Passion (+1 rainbow) = 3 rainbows!
+        assert!((obs[72 + 11] - 3.0 / 3.0).abs() < 1e-5, "Expected 3 rainbows on SPD >1200, got {}", obs[72 + 11] * 3.0);
+        // Ancestors has bond=55 (<80) BUT outing_unlocked=true -> unbonded_partners on SPD MUST be 0!
+        assert_eq!(obs[72 + 9], 0.0, "Unlocked Ancestors with bond<80 must NOT count as unbonded!");
+        // POW (fac 2): Super Creek (STA card, bond=90) off-specialty -> 0 rainbows even with +28 gain!
+        assert_eq!(obs[72 + 2 * 16 + 11], 0.0, "Off-specialty bonded STA card on POW must have 0 rainbows!");
+        // STA (fac 1): Special Week (STA card, bond=75 < 80) -> 0 rainbows, 1 unbonded!
+        assert_eq!(obs[72 + 16 + 11], 0.0, "Unbonded STA card on STA must have 0 rainbows!");
+        assert!((obs[72 + 16 + 9] - 1.0 / 5.0).abs() < 1e-5);
+
+        // 2) Active Yellow Wisdom with 3 non-Ancestors + Ancestors on SPD -> 4 rainbows (NO .min(3) cap!)
+        //    AND locked Ancestors (is_outing=0, bond=85) counts as unbonded!
+        st["chara_info"]["chara_effect_id_array"] = json!([]);
+        st["chara_info"]["evaluation_info_array"] = json!([
+            {"target_id": 1, "evaluation": 60},
+            {"target_id": 3, "evaluation": 60},
+            {"target_id": 5, "evaluation": 60},
+            {"target_id": 6, "evaluation": 85, "is_outing": 0, "story_step": 0}
+        ]);
+        st["venus_data_set"]["venus_spirit_active_effect_info_array"] = json!([{"chara_id": 9042}]);
+        st["home_info"]["command_info_array"] = json!([
+            {"command_id": 101, "is_enable": 1, "failure_rate": 0, "training_partner_array": [1, 3, 5, 6],
+             "params_inc_dec_info_array": [{"target_type": 1, "value": 40}, {"target_type": 10, "value": -20}]}
+        ]);
+        let (obs_y4, _) = extract_obs_and_mask(&st, 62, [1500, 1200, 1200, 900, 1200], [5, 4, 3], true, false, false, 0.0);
+        assert!((obs_y4[72 + 11] - 4.0 / 3.0).abs() < 1e-5, "Yellow + 3 cards + Ancestors must be uncapped 4/3, got {}", obs_y4[72 + 11]);
+        assert!((obs_y4[72 + 9] - 4.0 / 5.0).abs() < 1e-5, "Locked Ancestors (bond=85, is_outing=0) must count as unbonded!");
+
+        // 3) consecutive_races_before excludes GM scenario races (pid >= 2000) on T24/T48/T72!
+        let mut st_gm = mk_satono_state(25, 8000, 20);
+        st_gm["race_history"] = json!([
+            {"turn": 23, "program_id": 625, "result_rank": 1},
+            {"turn": 24, "program_id": 2801, "result_rank": 1}
+        ]);
+        assert_eq!(gemini::consecutive_races_before(&st_gm, 25), 0);
+        let (obs_t25, mask_t25) = extract_obs_and_mask(&st_gm, 25, [1500, 1200, 1200, 900, 1200], [5, 4, 3], true, false, false, 0.66);
+        assert_eq!(obs_t25[8], 0.0);
+        assert!(mask_t25[9], "T24 GM Growth Race (pid=2801) must NOT block voluntary races on T25!");
+
+        // 4) SweepyConfig serde defaults include UmaAi search knobs
+        let cfg_empty: SweepyConfig = serde_json::from_str("{}").expect("deserialize empty SweepyConfig");
+        assert!(cfg_empty.search_enabled);
+        assert_eq!(cfg_empty.search_rollouts, 768);
+        assert_eq!(cfg_empty.search_depth, 5);
+        assert_eq!(cfg_empty.search_threads, 8);
+        assert!((cfg_empty.radical_factor - 0.35).abs() < 1e-9);
     }
 
     #[test]

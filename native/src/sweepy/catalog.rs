@@ -132,6 +132,7 @@ pub struct SweepyCatalog {
     pub parent_skills: Vec<ParentSkillMeta>,
     pub parent_skill_map: HashMap<i64, ParentSkillMeta>,
     pub parent_supports: HashMap<i64, (String, Vec<i64>)>,
+    pub support_specialties: HashMap<i64, usize>,
     pub parent_trainees: HashMap<i64, (String, Vec<i64>)>,
     pub parent_events: HashMap<String, ParentEventMeta>,
     pub parent_overrides: HashMap<String, ParentEventMeta>,
@@ -366,6 +367,7 @@ pub fn catalog() -> &'static SweepyCatalog {
         let mut parent_skills = Vec::new();
         let mut parent_skill_map = HashMap::new();
         let mut parent_supports = HashMap::new();
+        let mut support_specialties = HashMap::new();
         let mut parent_trainees = HashMap::new();
         let mut parent_events = HashMap::new();
         let mut parent_overrides = HashMap::new();
@@ -397,6 +399,16 @@ pub fn catalog() -> &'static SweepyCatalog {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        if let Some(spec) = v.get("t").and_then(|x| x.as_str()).and_then(|t| match t {
+                            "SPD" => Some(0usize),
+                            "STA" => Some(1),
+                            "POW" => Some(2),
+                            "GUT" => Some(3),
+                            "WIT" => Some(4),
+                            _ => None,
+                        }) {
+                            support_specialties.insert(id, spec);
+                        }
                         parent_supports.insert(id, (nm, evs));
                     }
                 }
@@ -560,6 +572,7 @@ pub fn catalog() -> &'static SweepyCatalog {
             parent_skills,
             parent_skill_map,
             parent_supports,
+            support_specialties,
             parent_trainees,
             parent_events,
             parent_overrides,
@@ -600,6 +613,12 @@ impl SweepyCatalog {
             return nm.clone();
         }
         format!("Skill #{skill_id}")
+    }
+
+    /// Map support card ID to stat facility specialty index (`0=SPD, 1=STA, 2=POW, 3=GUT, 4=WIT`).
+    /// Returns `None` for Pal/Group cards (e.g. `30137` Progenitors & Guides) or unknown IDs.
+    pub fn support_card_specialty(&self, support_card_id: i64) -> Option<usize> {
+        self.support_specialties.get(&support_card_id).copied()
     }
 
     pub fn race_info(&self, program_id: i64) -> RaceInfo {

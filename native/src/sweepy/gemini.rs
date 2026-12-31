@@ -1167,6 +1167,13 @@ pub fn consecutive_races_before(state: &J, turn: i64) -> usize {
     };
     let mut ran_turns: std::collections::HashSet<i64> = std::collections::HashSet::new();
     for row in arr {
+        // Exclude Grand Masters / scenario races (`program_id >= 2000`, e.g. T24 Growth / T48 WBC /
+        // T72 GM Finals) matching `needs_maiden_win` below — they happen after the turn action and
+        // never count toward consecutive career race fatigue!
+        let pid = j_i64(row.get("program_id"));
+        if pid >= 2000 {
+            continue;
+        }
         let t = j_i64(row.get("turn"));
         if t > 0 {
             ran_turns.insert(t);

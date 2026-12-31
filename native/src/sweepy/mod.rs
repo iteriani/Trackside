@@ -11,6 +11,7 @@ pub mod autoplay;
 pub mod catalog;
 pub mod client;
 pub mod gemini;
+pub(crate) mod gm_search;
 pub mod local_ev;
 pub mod memory;
 pub mod nn_ev;
@@ -135,6 +136,12 @@ pub struct SweepyConfig {
     pub high_roll_pause_sum: i32, // 0 = disabled; requires FCM 3/3/3
     pub high_roll_pause_sp: i32,  // 0 = disabled; requires FCM 3/3/3
     pub high_roll_pause_fast_learner: bool,
+    // UmaAi-style Monte Carlo root search configuration
+    pub search_enabled: bool,
+    pub search_rollouts: usize,
+    pub search_depth: usize,
+    pub search_threads: usize,
+    pub radical_factor: f64,
 }
 
 fn generate_salt() -> String {
@@ -178,6 +185,11 @@ impl Default for SweepyConfig {
             high_roll_pause_sum: 5650,
             high_roll_pause_sp: 2900,
             high_roll_pause_fast_learner: true,
+            search_enabled: true,
+            search_rollouts: 768,
+            search_depth: 5,
+            search_threads: 8,
+            radical_factor: 0.35,
         }
     }
 }
@@ -337,6 +349,14 @@ fn load_config() -> SweepyConfig {
     cfg.ramonu_max_sp = cfg.ramonu_max_sp.clamp(150, 2500);
     if !matches!(cfg.terminal_skill_mode.as_str(), "skip" | "optimal" | "parent_targets") {
         cfg.terminal_skill_mode = "optimal".into();
+    }
+    cfg.search_rollouts = cfg.search_rollouts.clamp(16, 16_384);
+    cfg.search_depth = cfg.search_depth.clamp(1, 78);
+    cfg.search_threads = cfg.search_threads.clamp(1, 32);
+    if !cfg.radical_factor.is_finite() {
+        cfg.radical_factor = 2.5;
+    } else {
+        cfg.radical_factor = cfg.radical_factor.clamp(0.0, 10.0);
     }
     cfg
 }
