@@ -89,8 +89,8 @@ cbc = { version = "0.1", features = ["alloc"] }
 flate2 = "1"
 sha2 = "0.10"
 base64 = "0.22"
-# Pure-Rust Grand Masters simulator & UmaAi Root Monte Carlo Search engine.
-gm_sim = { path = "C:/Users/fortr/umamusume-sweepy/gm_rl/sim" }
+# Pure-Rust Grand Masters simulator & UmaAi Root Monte Carlo Search engine (vendored).
+gm_sim = { path = "vendor/gm_sim" }
 
 [profile.release]
 opt-level = 3
