@@ -178,12 +178,13 @@ menu and panels.
 
 ## Credits and licence
 
-Tokei is maintained by **TheCing**. It is a fork of **Heaven** by **Night DC (nighty3333)**,
+Tokei is maintained by **b4216**. It is a fork of **Trackside** by **TheCing** which is a fork of **Heaven** by **Night DC (nighty3333)**,
 who built the original overlay and much of what is described here.
 
-Thanks to **ayaliz** ([horseACT](https://github.com/ayaliz/horseACT)) and **qwcan**
-([CarrotBlender](https://github.com/qwcan/CarrotBlender)) for allowing their tools' race, veterans
-and companion feed features to be built into the original project.
+Thanks to **ayaliz** ([horseACT](https://github.com/ayaliz/horseACT)), **qwcan**
+([CarrotBlender](https://github.com/qwcan/CarrotBlender)), SweepTosher ([Sweepy](https://github.com/SweepTosher/umamusume-sweepy)) for allowing their tools' race, veterans
+and companion feed features to be built into the original project. 
+
 
 Tokei is released under the **MIT License**. See [LICENSE](LICENSE). It includes
 [hudhook](https://github.com/veeenu/hudhook) (MIT), [retour](https://github.com/Hpmason/retour-rs)
