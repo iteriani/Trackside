@@ -129,6 +129,30 @@ pub fn on_learn_screen() -> bool {
     INSTANCE.load(Ordering::Relaxed) != 0 && !offered_skill_ids().is_empty()
 }
 
+/// Live `(skill_id, next_tier_cost)` pairs captured on the Skill Learning screen.
+static OFFERED_COSTS: OnceLock<Mutex<Vec<(i32, i32)>>> = OnceLock::new();
+static DECIDE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static DECIDE_RESULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=idle, 1=ok, 2=not_found
+
+fn offered_costs_lock() -> &'static Mutex<Vec<(i32, i32)>> {
+    OFFERED_COSTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn offered_skill_costs() -> Vec<(i32, i32)> {
+    offered_costs_lock().lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Queue a main-thread Decide button invoke on `SingleModeSkillLearningViewController`.
+pub fn request_click_decide() {
+    DECIDE_RESULT.store(0, Ordering::Relaxed);
+    DECIDE_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+/// Read & clear the last Decide attempt result (`0`=pending, `1`=invoked, `2`=not found).
+pub fn take_decide_result() -> u8 {
+    DECIDE_RESULT.swap(0, Ordering::Relaxed)
+}
+
 // ── live selection tracking (drives the reactive rating) ─────────────────────
 // The nested SkillInfo layout is unknown, so instead of reading selection state we COUNT
 // the clicks: every + / − goes through OnClickPlusListItem / OnClickMinusListItem (the
@@ -376,6 +400,23 @@ pub fn pump() {
         if rem > prev_budget {
             BUDGET_SP.store(rem, Ordering::Relaxed);
         }
+        // Capture live `(skill_id, next_tier_cost)` inside the `rem != i32::MIN` guard whenever
+        // the shop first opens or its offered set changes (zero per-frame cost once cached).
+        let need_costs = rem != i32::MIN
+            && offered_costs_lock().lock().map(|g| g.is_empty()).unwrap_or(false)
+            && !apply_in_flight();
+        if need_costs {
+            let pairs = unsafe { read_offered_costs() };
+            if !pairs.is_empty() {
+                if let Ok(mut g) = offered_costs_lock().lock() {
+                    *g = pairs;
+                }
+            }
+        }
+        if DECIDE_REQUESTED.swap(false, Ordering::Relaxed) {
+            let ok = unsafe { invoke_decide(inst) };
+            DECIDE_RESULT.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+        }
     } else {
         // Off-screen: clear the live remaining AND the budget high-water mark. BUDGET_SP only ever
         // ratchets up, so leaving it set made the NEXT career's `live_spent` (= budget - remaining)
@@ -383,6 +424,10 @@ pub fn pump() {
         // spent in the optimizer window. Reset so each visit establishes its own budget.
         REMAINING.store(i32::MIN, Ordering::Relaxed);
         BUDGET_SP.store(0, Ordering::Relaxed);
+        if let Ok(mut g) = offered_costs_lock().lock() {
+            g.clear();
+        }
+        DECIDE_REQUESTED.store(false, Ordering::Relaxed);
     }
     if SCAN_REQUESTED.swap(false, Ordering::Relaxed) {
         unsafe { run_scan() };
@@ -650,6 +695,67 @@ unsafe fn click_plus(index: i32) {
     }
     let f: extern "C" fn(*mut c_void, *mut c_void, *const c_void) = std::mem::transmute(p);
     f(inst, item, m as *const c_void);
+}
+
+/// Read live `(skill_id, next_tier_cost)` for every entry in `_itemList`. Main thread only.
+unsafe fn read_offered_costs() -> Vec<(i32, i32)> {
+    let inst = live_instance();
+    if inst.is_null() {
+        return Vec::new();
+    }
+    let list = rd_ptr(inst, OFF_ITEM_LIST);
+    if list.is_null() {
+        return Vec::new();
+    }
+    let items = rd_ptr(list, 0x10);
+    let size = rd_i32(list, 0x18);
+    if items.is_null() || size <= 0 || size > 4096 {
+        return Vec::new();
+    }
+    let item_k = il2cpp::class(ITEM_CLASS_NAME);
+    let get_id = il2cpp::method(item_k, "GetSkillId", 0);
+    let mut out = Vec::with_capacity(size as usize);
+    for i in 0..size as usize {
+        let item = *((items as usize + 0x20 + i * 8) as *const *mut c_void);
+        let sid = item_skill_id(item, get_id);
+        if sid > 0 {
+            let cost = item_cost(i as i32);
+            if cost > 0 && cost < 10_000 {
+                out.push((sid, cost));
+            }
+        }
+    }
+    out
+}
+
+/// Invoke the declared confirm/decide handler on `SingleModeSkillLearningViewController`.
+unsafe fn invoke_decide(inst: *mut c_void) -> bool {
+    let mut k = il2cpp::object_class(inst as il2cpp::Object);
+    while !k.is_null() {
+        for mname in [
+            "OnClickDecideButton",
+            "OnClickDecisionButton",
+            "OnClickConfirmButton",
+            "OnClickSubmitButton",
+            "OnClickOkButton",
+            "OnClickLearnButton",
+        ] {
+            let m = il2cpp::method(k, mname, 0);
+            if !m.is_null() {
+                let (_, exc) = il2cpp::runtime_invoke_exc(m, inst as il2cpp::Object, &mut []);
+                if exc.is_null() {
+                    crate::tools::debug(&format!("[skill_buyer] invoked {mname}()"));
+                    return true;
+                }
+                crate::tools::warn(&format!(
+                    "[skill_buyer] {mname}() threw {}",
+                    il2cpp::object_class_name(exc)
+                ));
+            }
+        }
+        k = il2cpp::class_parent(k);
+    }
+    false
 }
 
 /// This list item's current next-tier SP cost (its `_needPoint` text). Returns i32::MAX if it can't

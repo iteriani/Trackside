@@ -794,6 +794,239 @@ pub fn recommend_now() -> Option<RecommendResult> {
     Some(result)
 }
 
+/// True if `skill_id` is a positive Velocity (Target Speed) skill that stacks Mejiro Ramonu
+/// Wit SSR's unique effect (`type=116, value_0=1`: +4% TrEff per Velocity skill, max 5 = +20%).
+/// Uses official `skill_data.json` `icon_id`: `20011` (white), `20012` (gold), `20013` (unique/inherit),
+/// `20016` (evolved) — excludes purple debuffs (`20014`), recovery (`2002x`), accel (`2004x`), greens (`100xx`).
+pub fn is_velocity_skill(skill_id: i32) -> bool {
+    let Some(v) = SKILL_META.get(&skill_id.to_string()) else {
+        return false;
+    };
+    let icon_id = v.get("icon_id").and_then(|x| x.as_i64()).unwrap_or(0);
+    matches!(icon_id, 20011 | 20012 | 20013 | 20016)
+}
+
+/// Skill groups that drain the runner's own HP/Stamina (`ability_type == 9, value < 0`) and
+/// must NEVER be auto-bought by Sweepy's T31 Ramonu picker or end-of-career terminal buyer:
+///   - `20203`: Risky Business (`202032`) / Nothing Ventured (`202031`)
+///   - `20215`: Full Throttle (`202152`) / Keep Going! (`202151`)
+///   - `21010`: Racing Spirit: Stamina (`210101`)
+///   - `20239`: Mad Dash (`202392`) / Givin' It 1000% (`202391`)
+///   - `20129`: Second Wind (`201292`) / Reignition (`201291`)
+///   - `20242`: Scramble (`202422`) / Claw Forward (`202421`)
+pub fn is_auto_buy_excluded_group(group_id: i32) -> bool {
+    matches!(group_id, 20203 | 20215 | 21010 | 20239 | 20129 | 20242)
+}
+
+/// True if `skill_id` belongs to a self-HP-draining skill group excluded from Sweepy auto-buy.
+pub fn is_auto_buy_excluded_skill(skill_id: i32) -> bool {
+    if matches!(
+        skill_id,
+        202031 | 202032 | 202151 | 202152 | 210101 | 202391 | 202392 | 201291 | 201292 | 202421 | 202422
+    ) {
+        return true;
+    }
+    group_of(skill_id).map(is_auto_buy_excluded_group).unwrap_or(false)
+}
+
+/// Strict role filter for T31 Ramonu auto-buy:
+///   - If a skill is style-specific (`front`/`pace`/`late`/`end`), ONLY allow it when `only_style`
+///     is explicitly specified AND matches (when `only_style` is empty, reject ALL style-specific skills!).
+///   - If `only_distance` is specified, reject off-distance skills.
+///   - Reject off-surface skills (e.g. `dirt` on a Turf trainee, `turf` on a Dirt trainee).
+pub fn ramonu_role_allowed(role: &str, only_distance: &str, only_style: &str, prefer_turf: bool) -> bool {
+    if role.is_empty() {
+        return true;
+    }
+    let parts: Vec<&str> = role.split('/').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    let distances: Vec<&str> = parts.iter().copied().filter(|p| role_group(p) == "distance").collect();
+    let styles: Vec<&str> = parts.iter().copied().filter(|p| role_group(p) == "style").collect();
+    let surfaces: Vec<&str> = parts.iter().copied().filter(|p| role_group(p) == "surface").collect();
+    if !styles.is_empty() {
+        if only_style.is_empty() || !styles.contains(&only_style) {
+            return false;
+        }
+    }
+    if !only_distance.is_empty() && !distances.is_empty() && !distances.contains(&only_distance) {
+        return false;
+    }
+    if !surfaces.is_empty() {
+        let want_surf = if prefer_turf { "turf" } else { "dirt" };
+        if !surfaces.contains(&want_surf) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pick the cheapest unowned **Velocity** skills matching `only_distance` / `only_style`
+/// (e.g. `"long"`, `"late"`) from the live Skill Learning screen so Mejiro Ramonu Wit SSR's unique
+/// reaches `target_total_velocity` (max 5 = +20% TrEff) right after Classic April Inspo (T31)
+/// without wasting SP on non-Velocity (green/recovery/accel) skills, self-HP-drain traps,
+/// off-style/off-surface skills, or overshooting 5.
+///
+/// Accounts for Velocity skills already owned (including the trainee's own innate Unique if it is
+/// a Velocity skill, e.g. NY Satono Diamond's `110671`), deduplicates by chain `group_id`, and
+/// caps total spent SP at `min(max_sp, live_rem)`.
+pub fn pick_ramonu_skills(
+    offered_costs: &[(i32, i32)],
+    target_total_velocity: usize,
+    max_sp: i32,
+    only_distance: &str,
+    only_style: &str,
+) -> Vec<i32> {
+    if target_total_velocity == 0 || max_sp <= 0 {
+        return Vec::new();
+    }
+    let Some(info) = chara_slot().lock().ok().and_then(|s| s.clone()) else {
+        return Vec::new();
+    };
+    let prefer_turf = info.proper_ground_turf >= info.proper_ground_dirt;
+    let owned: HashSet<i32> = info.skill_array.iter().map(|s| s.skill_id).collect();
+    let owned_vel = info
+        .skill_array
+        .iter()
+        .filter(|s| is_velocity_skill(s.skill_id))
+        .count();
+    let need = target_total_velocity.saturating_sub(owned_vel);
+    if need == 0 {
+        return Vec::new();
+    }
+    let live_rem = crate::skill_buyer::live_remaining().unwrap_or(info.skill_point);
+    let budget = max_sp.min(live_rem.max(0));
+    if budget <= 0 {
+        return Vec::new();
+    }
+
+    let offered_set: HashSet<i32> = offered_costs.iter().map(|&(id, _)| id).collect();
+    let cost_map: HashMap<i32, i32> = offered_costs.iter().copied().collect();
+    let (pool, _) = build_candidate_pool(&info, &offered_set);
+
+    // Keep cheapest usable single-tier Velocity skill per chain group (1 click = 1 Ramonu stack!).
+    let mut by_group: HashMap<i32, (i32, i32, i32)> = HashMap::new(); // gid -> (skill_id, cost, grade)
+    for it in pool {
+        let sid = it.chain.first().map(|c| c.skill_id).unwrap_or(it.skill_id);
+        if owned.contains(&sid)
+            || it.grade <= 0
+            || !is_velocity_skill(sid)
+            || is_auto_buy_excluded_group(it.group_id)
+            || is_auto_buy_excluded_skill(sid)
+        {
+            continue;
+        }
+        if !ramonu_role_allowed(&it.role, only_distance, only_style, prefer_turf) {
+            continue;
+        }
+        let cost = cost_map
+            .get(&sid)
+            .copied()
+            .or_else(|| cost_map.get(&it.skill_id).copied())
+            .unwrap_or(it.cost);
+        if cost <= 0 || cost > budget {
+            continue;
+        }
+        let entry = by_group.entry(it.group_id).or_insert((sid, cost, it.grade));
+        if cost < entry.1 || (cost == entry.1 && it.grade > entry.2) {
+            *entry = (sid, cost, it.grade);
+        }
+    }
+
+    let mut cands: Vec<(i32, i32, i32)> = by_group.into_values().collect();
+    cands.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+
+    let mut picks = Vec::new();
+    let mut spent = 0i32;
+    for (sid, cost, _) in cands {
+        if picks.len() >= need {
+            break;
+        }
+        if spent + cost <= budget {
+            picks.push(sid);
+            spent += cost;
+        }
+    }
+    picks
+}
+
+/// Run the end-of-career knapsack optimizer synchronously for Sweepy Auto-Loop (`"optimal"` or
+/// `"parent_targets"` mode), excluding self-HP-draining skills (Full Throttle, Risky Business,
+/// Racing Spirit: Stamina, etc.) unless explicitly listed in `extra_must_buy`.
+pub fn recommend_for_terminal(
+    only_distance: &str,
+    only_style: &str,
+    preset_id: i32,
+    extra_must_buy: &[i32],
+) -> Option<RecommendResult> {
+    let info = chara_slot().lock().ok()?.clone()?;
+    let offered_ids: HashSet<i32> = crate::skill_buyer::offered_skill_ids().into_iter().collect();
+    let (mut pool, budget) = build_candidate_pool(&info, &offered_ids);
+    if !only_distance.is_empty() || !only_style.is_empty() {
+        pool.retain(|it| skill_matches_filter(&it.role, only_distance, only_style));
+    }
+    if preset_id >= 0 {
+        if let Some(spec) = race_spec_from_preset(preset_id) {
+            pool.retain(|it| skill_passes_race(it.skill_id, &spec));
+        }
+    }
+    let explicit_groups: HashSet<i32> = extra_must_buy.iter().filter_map(|&id| group_of(id)).collect();
+    pool.retain(|it| {
+        explicit_groups.contains(&it.group_id)
+            || (!is_auto_buy_excluded_group(it.group_id) && !is_auto_buy_excluded_skill(it.skill_id))
+    });
+    let live_extra = pending_extra(&info, &crate::skill_buyer::live_selected_ids());
+    let current = compute_rating_breakdown(&info, live_extra);
+    let pool_size = pool.len();
+    let mut forced = Vec::new();
+    let mut spent = 0i32;
+    let mut grade = 0i32;
+    let mut unavailable = Vec::new();
+    for &id in extra_must_buy {
+        let Some(gid) = group_of(id) else {
+            unavailable.push(id);
+            continue;
+        };
+        let mut tiers: Vec<usize> = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.group_id == gid)
+            .map(|(i, _)| i)
+            .collect();
+        if tiers.is_empty() {
+            unavailable.push(id);
+            continue;
+        }
+        tiers.sort_by_key(|&i| std::cmp::Reverse(pool[i].grade));
+        let Some(&pick) = tiers.iter().find(|&&i| pool[i].cost <= budget - spent) else {
+            unavailable.push(id);
+            continue;
+        };
+        let it = pool[pick].clone();
+        spent += it.cost;
+        grade += it.grade;
+        forced.push(it);
+        pool.retain(|p| p.group_id != gid);
+    }
+    let must_buy: HashSet<i32> = forced.iter().map(|it| it.skill_id).collect();
+    let (mut selected, dp_spent, dp_gain) = solve_knapsack(&pool, (budget - spent).max(0));
+    selected.extend(forced);
+    selected.sort_by_key(|it| (skill_disp_order(it.skill_id), it.skill_id));
+    let total_spent = spent + dp_spent;
+    let total_gain = grade + dp_gain;
+    let projected = compute_rating_breakdown(&info, live_extra + total_gain);
+    Some(RecommendResult {
+        selected,
+        skipped: Vec::new(),
+        budget,
+        spent: total_spent,
+        rating_gain: total_gain,
+        pool_size,
+        current,
+        projected,
+        must_buy,
+        must_buy_unavailable: unavailable,
+    })
+}
+
 pub fn is_recommend_busy() -> bool {
     RECOMMEND_BUSY.load(Ordering::Relaxed)
 }
@@ -1758,5 +1991,57 @@ fn draw_results(ui: &hudhook::imgui::Ui, res: &RecommendResult, w: f32) {
             let chips = vec![format!("{} SP", it.cost), format!("+{}", it.grade)];
             result_row(ui, [0.78, 0.78, 0.84, 1.0], &it.name, detail, &chips, w);
         }
+    }
+}
+
+#[cfg(test)]
+mod auto_buy_tests {
+    use super::*;
+
+    #[test]
+    fn self_hp_drain_traps_are_excluded_from_auto_buy() {
+        for sid in [
+            202152, // Full Throttle
+            202151, // Keep Going!
+            202032, // Risky Business
+            202031, // Nothing Ventured
+            210101, // Racing Spirit: Stamina
+            202392, // Mad Dash
+            202391, // Givin' It 1000%
+            201292, // Second Wind
+            202422, // Scramble
+        ] {
+            assert!(
+                is_auto_buy_excluded_skill(sid),
+                "expected self-HP-drain skill {sid} to be excluded"
+            );
+        }
+        // Normal velocity skills & Satono's innate Unique must NOT be excluded
+        assert!(!is_auto_buy_excluded_skill(110671)); // Rain Cloud Bolt
+        assert!(!is_auto_buy_excluded_skill(210091)); // Racing Spirit: Speed (no HP drain)
+        assert!(!is_auto_buy_excluded_skill(200552)); // Normal white velocity skill
+    }
+
+    #[test]
+    fn ramonu_role_filter_blocks_wrong_style_and_unknown_style_specifics() {
+        // When style is "late" (e.g. Late Surger Satono Diamond):
+        assert!(!ramonu_role_allowed("front", "long", "late", true)); // blocks Front Runner Corners
+        assert!(!ramonu_role_allowed("pace", "long", "late", true));
+        assert!(!ramonu_role_allowed("end", "long", "late", true));
+        assert!(!ramonu_role_allowed("dirt", "long", "late", true));
+        assert!(!ramonu_role_allowed("mile", "long", "late", true));
+        assert!(ramonu_role_allowed("", "long", "late", true));
+        assert!(ramonu_role_allowed("long", "long", "late", true));
+        assert!(ramonu_role_allowed("late", "long", "late", true));
+        assert!(ramonu_role_allowed("long/late", "long", "late", true));
+        assert!(ramonu_role_allowed("late/pace", "long", "late", true));
+        assert!(ramonu_role_allowed("long/turf", "long", "late", true));
+
+        // When style is empty/unknown: NEVER buy ANY style-specific skill!
+        assert!(!ramonu_role_allowed("front", "long", "", true));
+        assert!(!ramonu_role_allowed("late", "long", "", true));
+        assert!(!ramonu_role_allowed("long/late", "long", "", true));
+        assert!(ramonu_role_allowed("", "long", "", true));
+        assert!(ramonu_role_allowed("long", "long", "", true));
     }
 }

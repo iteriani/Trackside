@@ -102,6 +102,12 @@ use crate::il2cpp;
 
 /// Set by the overlay (render thread), consumed by `poll` (main thread).
 static REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Jump straight to Home -> Wizard (used after a finished career returns to Home).
+static REQUESTED_FROM_HOME: AtomicBool = AtomicBool::new(false);
+/// Only true when launched by Sweepy Auto-Loop; manual Reset Run ALWAYS stops at `AT_CONFIRM`.
+static AUTO_CONFIRM_START: AtomicBool = AtomicBool::new(false);
+/// Bounded wait counter while waiting for post-run AGY reflection to finish before starting Run N+1.
+static START_REFLECT_TICKS: AtomicU32 = AtomicU32::new(0);
 
 /// One-shot screen probe, for building the "start the next career" flow.
 ///
@@ -136,8 +142,10 @@ mod stage {
     pub const PICK_FRIEND: u8 = 10;
     /// Card picked; wait for the dialog to close, then Next once more.
     pub const AFTER_PICK: u8 = 11;
-    /// Wait for the start-confirmation dialog, then STOP - never past it.
+    /// Wait for the start-confirmation dialog; manual flow stops here, auto-loop confirms Start.
     pub const WAIT_START_CONFIRM: u8 = 12;
+    /// Auto-loop clicked Start; verify confirm closed without popping a TP recovery dialog.
+    pub const WAIT_CAREER_STARTED: u8 = 13;
 }
 static STAGE: AtomicU8 = AtomicU8::new(stage::IDLE);
 /// The step object Next was clicked on, so ADVANCE_WAIT can tell a real swap from no-op.
@@ -257,8 +265,15 @@ pub mod status {
     pub const AT_CONFIRM: u8 = 14;
     pub const STEP_STUCK: u8 = 15;
     pub const NEEDS_CHOICE: u8 = 16;
+    pub const STARTED: u8 = 17;
+    pub const TP_EMPTY: u8 = 18;
+    pub const WAITING_REFLECT: u8 = 19;
 }
 static STATUS: AtomicU8 = AtomicU8::new(status::NONE);
+
+pub fn last_status_code() -> u8 {
+    STATUS.load(Ordering::Relaxed)
+}
 
 pub fn last_status() -> &'static str {
     match STATUS.load(Ordering::Relaxed) {
@@ -277,6 +292,9 @@ pub fn last_status() -> &'static str {
         status::AT_CONFIRM => "Paused at confirmation - review and press Start",
         status::STEP_STUCK => "Setup step did not advance - continue manually",
         status::NEEDS_CHOICE => "This screen needs a choice - pick, then Next (resumes at the deck)",
+        status::STARTED => "Next career started with same parents & deck",
+        status::TP_EMPTY => "TP empty — paused auto-loop (never spends Carats)",
+        status::WAITING_REFLECT => "Waiting for AGY post-run reflection before starting next career...",
         _ => "",
     }
 }
@@ -720,7 +738,39 @@ pub fn install() -> String {
 }
 
 /// Overlay entry point. Render-thread safe: sets a flag and returns.
+/// Manual Reset Run ALWAYS stops at `AT_CONFIRM` without auto-pressing Start.
 pub fn request() {
+    AUTO_CONFIRM_START.store(false, Ordering::Relaxed);
+    REQUESTED_FROM_HOME.store(false, Ordering::Relaxed);
+    START_REFLECT_TICKS.store(0, Ordering::Relaxed);
+    REQUESTED.store(true, Ordering::Relaxed);
+    STATUS.store(status::NONE, Ordering::Relaxed);
+    ADV_COUNT.store(0, Ordering::Relaxed);
+    WIZ_CLICKS.store(0, Ordering::Relaxed);
+    FRIEND_CLICKS.store(0, Ordering::Relaxed);
+    LEGACY_APPLIED.store(0, Ordering::Relaxed);
+}
+
+/// Auto-loop entry point from Home screen (after a completed career returns to Home).
+/// Reuses the exact same scenario, trainee, parents (`ApplyTempTrainedCharaData`), support deck,
+/// and friend support card. When `auto_confirm == true`, waits for AGY reflection and starts.
+pub fn request_start_from_home(auto_confirm: bool) {
+    AUTO_CONFIRM_START.store(auto_confirm, Ordering::Relaxed);
+    REQUESTED.store(false, Ordering::Relaxed);
+    START_REFLECT_TICKS.store(0, Ordering::Relaxed);
+    REQUESTED_FROM_HOME.store(true, Ordering::Relaxed);
+    STATUS.store(status::PRESS_CAREER, Ordering::Relaxed);
+    ADV_COUNT.store(0, Ordering::Relaxed);
+    WIZ_CLICKS.store(0, Ordering::Relaxed);
+    FRIEND_CLICKS.store(0, Ordering::Relaxed);
+    LEGACY_APPLIED.store(0, Ordering::Relaxed);
+}
+
+/// Auto-loop entry point for early brick auto-retire -> full same-parent restart.
+pub fn request_retire_and_restart(auto_confirm: bool) {
+    AUTO_CONFIRM_START.store(auto_confirm, Ordering::Relaxed);
+    REQUESTED_FROM_HOME.store(false, Ordering::Relaxed);
+    START_REFLECT_TICKS.store(0, Ordering::Relaxed);
     REQUESTED.store(true, Ordering::Relaxed);
     STATUS.store(status::NONE, Ordering::Relaxed);
     ADV_COUNT.store(0, Ordering::Relaxed);
@@ -962,12 +1012,39 @@ fn probe_static_shapes() {
 
 /// True while a reset is pending, so the button can show progress.
 pub fn is_pending() -> bool {
-    REQUESTED.load(Ordering::Relaxed) || STAGE.load(Ordering::Relaxed) != stage::IDLE
+    REQUESTED.load(Ordering::Relaxed)
+        || REQUESTED_FROM_HOME.load(Ordering::Relaxed)
+        || STAGE.load(Ordering::Relaxed) != stage::IDLE
+}
+
+/// Alias used by Sweepy Auto-Loop to check whether a restart flow is currently in flight.
+pub fn is_active() -> bool {
+    is_pending()
 }
 
 fn go(next: u8) {
     WAITED.store(0, Ordering::Relaxed);
     STAGE.store(next, Ordering::Relaxed);
+}
+
+/// True if any TP-recovery / Jewel / Shop dialog is currently live (hard Carat-spend guard!).
+unsafe fn has_tp_or_shop_dialog(api: &Api) -> bool {
+    for cname in [
+        "Gallop.DialogSingleModeRecoverTp",
+        "Gallop.DialogTpRecover",
+        "Gallop.DialogRecoverTp",
+        "Gallop.DialogShop",
+        "Gallop.DialogPurchaseJewel",
+    ] {
+        let k = il2cpp::class(cname);
+        if !k.is_null() {
+            let ty = il2cpp::type_object(k);
+            if !ty.is_null() && !first_of_type(api, ty).is_null() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// True once the wait budget is spent.
@@ -979,6 +1056,8 @@ fn waited_out() -> bool {
 pub fn poll() {
     if REQUESTED.swap(false, Ordering::Relaxed) {
         go(stage::OPEN_MENU);
+    } else if REQUESTED_FROM_HOME.swap(false, Ordering::Relaxed) {
+        go(stage::WAIT_WIZARD);
     }
     let probe = PROBE.swap(false, Ordering::Relaxed);
     let st = STAGE.load(Ordering::Relaxed);
@@ -1307,8 +1386,10 @@ pub fn poll() {
                     finish(status::NO_SAVED_CARD, "no remembered friend card");
                     return;
                 }
-                let mut clicked = false;
-                for item in all_of_type(api, api.ty_friend_item) {
+                let items = all_of_type(api, api.ty_friend_item);
+                let mut exact_item: *mut c_void = std::ptr::null_mut();
+                let mut card_fallback_item: *mut c_void = std::ptr::null_mut();
+                for item in items {
                     let info = *((item as usize + api.off_item_info) as *const *mut c_void);
                     if info.is_null() {
                         continue;
@@ -1316,24 +1397,36 @@ pub fn poll() {
                     let viewer = *((info as usize + api.off_fci_viewer) as *const i64);
                     let card = *((info as usize + api.off_fci_card) as *const i32);
                     if card == want_card && viewer == want_viewer {
-                        let m = method_on_instance(item, "OnClickFrame");
-                        if m.is_null() {
-                            break;
-                        }
+                        exact_item = item;
+                        break;
+                    }
+                    if card == want_card && card_fallback_item.is_null() {
+                        card_fallback_item = item;
+                    }
+                }
+                let chosen = if !exact_item.is_null() {
+                    exact_item
+                } else if AUTO_CONFIRM_START.load(Ordering::Relaxed) && !card_fallback_item.is_null() {
+                    log(&format!("exact friend viewer not visible — using same support card {want_card}"));
+                    card_fallback_item
+                } else {
+                    std::ptr::null_mut()
+                };
+                let mut clicked = false;
+                if !chosen.is_null() {
+                    let m = method_on_instance(chosen, "OnClickFrame");
+                    if !m.is_null() {
                         let (_, exc) =
-                            il2cpp::runtime_invoke_exc(m, item as il2cpp::Object, &mut []);
+                            il2cpp::runtime_invoke_exc(m, chosen as il2cpp::Object, &mut []);
                         if exc.is_null() {
                             clicked = true;
-                            log(&format!("picked remembered friend card {card}"));
+                            log(&format!("picked friend card {want_card}"));
                         }
-                        break;
                     }
                 }
                 if clicked {
                     go(stage::AFTER_PICK);
                 } else {
-                    // LoopScroll recycles items - only visible cards are live. Not-found means
-                    // not-on-screen, and auto-scrolling an unknown widget is a guess too far.
                     finish(status::CARD_NOT_VISIBLE, "remembered card not among visible items");
                 }
             }
@@ -1373,12 +1466,70 @@ pub fn poll() {
             }
 
             stage::WAIT_START_CONFIRM => {
-                // THE STOP. The confirmation exposes StartSingleMode one call away; this driver
-                // must never be the thing that presses it. Its appearance ends the flow.
-                if !first_of_type(api, api.ty_start_confirm).is_null() {
-                    finish(status::AT_CONFIRM, "paused at start confirmation");
+                if has_tp_or_shop_dialog(api) {
+                    finish(status::TP_EMPTY, "TP recovery dialog open — pausing auto-loop");
+                    return;
+                }
+                let dlg = first_of_type(api, api.ty_start_confirm);
+                if !dlg.is_null() {
+                    if !AUTO_CONFIRM_START.load(Ordering::Relaxed) {
+                        // Manual Reset Run: ALWAYS pause at start confirmation.
+                        finish(status::AT_CONFIRM, "paused at start confirmation");
+                        return;
+                    }
+                    // Auto-Loop: wait cleanly for any in-flight AGY post-run reflection (up to ~25s)
+                    // so Run N's updated lessons & nn_bug_flags are guaranteed to seed Run N+1!
+                    if crate::sweepy::memory::reflection_in_flight()
+                        && START_REFLECT_TICKS.fetch_add(1, Ordering::Relaxed) < 1500
+                    {
+                        STATUS.store(status::WAITING_REFLECT, Ordering::Relaxed);
+                        return;
+                    }
+                    // Invoke declared start method on `DialogSingleModeStartConfirmEntrySelectMode`
+                    let mut started = false;
+                    for mname in [
+                        "StartSingleMode",
+                        "OnClickStartButton",
+                        "OnClickDecideButton",
+                        "OnClickOkButton",
+                        "OnClickRightButton",
+                    ] {
+                        let m = method_on_instance(dlg, mname);
+                        if !m.is_null() {
+                            let (_, exc) =
+                                il2cpp::runtime_invoke_exc(m, dlg as il2cpp::Object, &mut []);
+                            if exc.is_null() {
+                                log(&format!("auto-loop invoked {mname}() on start confirmation"));
+                                started = true;
+                                break;
+                            }
+                            log(&format!(
+                                "{mname}() threw {}",
+                                il2cpp::object_class_name(exc)
+                            ));
+                        }
+                    }
+                    if started {
+                        go(stage::WAIT_CAREER_STARTED);
+                    } else {
+                        finish(status::AT_CONFIRM, "auto-start method not found — press Start manually");
+                    }
                 } else if waited_out() {
                     finish(status::STEP_STUCK, "start confirmation did not appear");
+                }
+            }
+
+            stage::WAIT_CAREER_STARTED => {
+                if has_tp_or_shop_dialog(api) {
+                    finish(status::TP_EMPTY, "TP empty after Start — pausing auto-loop");
+                    return;
+                }
+                if first_of_type(api, api.ty_start_confirm).is_null()
+                    && first_of_type(api, api.ty_wizard).is_null()
+                {
+                    finish(status::STARTED, "next career started cleanly");
+                } else if WAITED.fetch_add(1, Ordering::Relaxed) >= 480 {
+                    finish(status::STEP_STUCK, "start confirmation stayed open — check TP / dialog");
                 }
             }
 

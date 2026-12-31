@@ -3,7 +3,7 @@ name = "trackside"
 # Single source of truth for the version shown in the overlay footer. Fork restarts at 1.0.0;
 # the self-updater now tracks the Trackside repo, so the old "stay one ahead of upstream"
 # dance is gone. (Upstream Heaven is at 3.5.15 as of the last merge.)
-version = "1.2.2"
+version = "1.2.3"
 edition = "2021"
 authors = ["TheCing"]
 description = "Tokei — in-game overlay (D3D11 + imgui) for Umamusume Pretty Derby (Global). A fork of Trackside by TheCing / Heaven by Night DC."
@@ -85,6 +85,12 @@ rodio = { version = "0.19", optional = true }
 # feature provides the encrypt_padded_vec_mut API uma_bridge uses.
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
+# Sweepy Advisor native brain client (gzip wire format, SHA-256 viewer_id_hash & fingerprints, race_scenario b64).
+flate2 = "1"
+sha2 = "0.10"
+base64 = "0.22"
+# Pure-Rust Grand Masters simulator & UmaAi Root Monte Carlo Search engine (vendored).
+gm_sim = { path = "vendor/gm_sim" }
 
 [profile.release]
 opt-level = 3

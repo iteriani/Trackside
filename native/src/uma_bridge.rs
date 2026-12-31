@@ -204,6 +204,8 @@ unsafe extern "C" fn on_write(
             // Cheap content check; only writes on an actual idle start (rare).
             crate::jp_idle::note_request(slice);
             crate::plugin_api::dispatch_request(slice);
+            // Native Sweepy Advisor — non-blocking request delta capture.
+            crate::sweepy::note_request(slice);
         }
     }
     let t = WRITE_ORIG.load(Ordering::Relaxed);
