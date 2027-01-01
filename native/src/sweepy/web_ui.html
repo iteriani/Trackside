@@ -1589,16 +1589,28 @@
     return q.length ? ("/api/state?" + q.join("&")) : "/api/state";
   }
 
+  let connectedOnce = false;
+  let consecutiveFailures = 0;
+
   async function poll() {
     try {
       const res = await fetch(buildStateUrl(), { cache: "no-store" });
       if (!res.ok) throw new Error("http " + res.status);
       const data = await res.json();
+      connectedOnce = true;
+      consecutiveFailures = 0;
       render(data);
     } catch (_) {
+      consecutiveFailures++;
       els.dot.style.background = "#eb8099";
       els.statusTxt.textContent = "Disconnected";
       els.win.style.borderColor = "rgba(255,255,255,0.10)";
+      // Backup auto-close when the game's loopback server shuts down (covers fallback browser
+      // or pre-existing singleton Edge windows not bound to the Windows Job Object).
+      if (connectedOnce && consecutiveFailures >= 3) {
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        try { window.close(); } catch (_) {}
+      }
     }
   }
 

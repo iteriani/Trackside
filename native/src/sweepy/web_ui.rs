@@ -12,9 +12,10 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -46,6 +47,56 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static BOUND_PORT: AtomicU16 = AtomicU16::new(0);
 static STARTED: OnceLock<()> = OnceLock::new();
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+/// Process-lifetime Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Kept open until `UmamusumePrettyDerby.exe` exits so the OS kernel immediately closes any
+/// spawned Edge/Chrome `--app` pop-out window (and all its child processes) on normal quit,
+/// Alt+F4, crash, or Task Manager termination.
+static POPOUT_JOB: OnceLock<usize> = OnceLock::new();
+
+fn popout_job_handle() -> usize {
+    *POPOUT_JOB.get_or_init(|| {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                wlog("CreateJobObjectW failed; pop-out will rely on JS disconnect auto-close");
+                return 0;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                wlog("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed; falling back to JS auto-close");
+                return 0;
+            }
+            job as usize
+        }
+    })
+}
+
+fn assign_popout_to_job(child: &Child) -> bool {
+    let job = popout_job_handle();
+    if job == 0 {
+        return false;
+    }
+    unsafe {
+        let ok = windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+            job as windows_sys::Win32::Foundation::HANDLE,
+            child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+        );
+        ok != 0
+    }
+}
 
 fn wlog(msg: &str) {
     crate::tools::log(&format!("[sweepy-web] {msg}"));
@@ -148,6 +199,7 @@ pub fn open_popout_window() {
     ];
 
     let mut launched = false;
+    let mut job_bound = false;
     for &exe in candidates {
         if exe.contains('\\') && !Path::new(exe).is_file() {
             continue;
@@ -159,10 +211,14 @@ pub fn open_popout_window() {
                 profile_arg.as_str(),
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--noerrdialogs",
                 "--disable-extensions",
+                "--disable-background-mode",
                 "--disable-background-networking",
                 "--disable-sync",
                 "--disable-component-update",
+                "--disable-session-crashed-bubble",
+                "--hide-crash-restore-bubble",
                 "--disable-features=Translate,msEdgeSidebarV2",
             ])
             .stdin(Stdio::null())
@@ -170,7 +226,8 @@ pub fn open_popout_window() {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
-        if res.is_ok() {
+        if let Ok(child) = res {
+            job_bound = assign_popout_to_job(&child);
             launched = true;
             break;
         }
@@ -186,7 +243,9 @@ pub fn open_popout_window() {
             .spawn();
     }
 
-    wlog(&format!("Pop-out window opened at {url}"));
+    wlog(&format!(
+        "Pop-out window opened at {url} (auto_close_job={job_bound})"
+    ));
 }
 
 /// Launches the pop-out window on a detached background thread AFTER Unity finishes its D3D11
@@ -2634,5 +2693,15 @@ mod tests {
 
         // Restore original config cleanly
         update_config(|c| c.parent_config = orig_parent, false, false);
+    }
+
+    #[test]
+    fn popout_job_object_creates_with_kill_on_close_and_html_has_disconnect_close() {
+        let job = popout_job_handle();
+        assert_ne!(job, 0, "Windows Job Object with KILL_ON_JOB_CLOSE must initialize");
+        assert!(
+            WEB_UI_HTML.contains("window.close()"),
+            "web_ui.html should also attempt window.close() after game server disconnects"
+        );
     }
 }
