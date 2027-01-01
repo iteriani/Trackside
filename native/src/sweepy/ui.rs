@@ -1186,6 +1186,35 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
             crate::sweepy::nn_ev::reload_models();
             reask_now();
         }
+        let wt_st = crate::sweepy::weights_updater::status_snapshot();
+        ui.same_line();
+        let upd_lbl = if wt_st.busy { "Updating..." } else { "Update .bin" };
+        if btn(ui, "##sw_nn_update", upd_lbl) && !wt_st.busy {
+            crate::sweepy::weights_updater::check_async(true);
+        }
+        if sweepy_toggle_row(
+            ui,
+            "##sw_nn_autodl",
+            "Auto-download latest NN weights",
+            cfg.auto_download_weights,
+            w,
+        ) {
+            let nxt = !cfg.auto_download_weights;
+            update_config(|c| c.auto_download_weights = nxt, false, false);
+            if nxt {
+                crate::sweepy::weights_updater::check_async(false);
+            }
+        }
+        if !wt_st.message.is_empty() {
+            let col = if !wt_st.error.is_empty() {
+                BAD
+            } else if wt_st.busy {
+                GOLD
+            } else {
+                DIM
+            };
+            ui.text_colored(col, &wt_st.message);
+        }
     }
     ui.dummy([0.0, 4.0]);
 

@@ -18,6 +18,7 @@ pub mod nn_ev;
 pub mod stripper;
 pub mod ui;
 pub mod web_ui;
+pub mod weights_updater;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -135,6 +136,7 @@ pub struct SweepyConfig {
     pub auto_ask: bool,
     pub brain_engine: String,     // "nn_ev" | "local_ev" | "sweepy_rl"
     pub nn_model_profile: String, // "auto" | "generalist" | "satono_cm24"
+    pub auto_download_weights: bool,
     pub mode: String,             // "scoremaxxer" | "parent_farmer"
     pub force_schedule_in_scoremaxxer: bool,
     pub parent_config: ParentConfig,
@@ -188,6 +190,7 @@ impl Default for SweepyConfig {
             auto_ask: true,
             brain_engine: "nn_ev".into(),
             nn_model_profile: "auto".into(),
+            auto_download_weights: true,
             mode: "scoremaxxer".into(),
             force_schedule_in_scoremaxxer: false,
             parent_config: ParentConfig::default(),
@@ -1714,6 +1717,9 @@ pub fn init() {
     if cfg.enabled && cfg.auto_open_popout {
         // Defer launching Edge/Chrome until Unity finishes D3D11 init so startup never stalls.
         web_ui::open_popout_window_deferred();
+    }
+    if cfg.enabled && cfg.auto_download_weights {
+        weights_updater::check_async(false);
     }
     send_cmd(EngineMsg::CheckBrain);
 }

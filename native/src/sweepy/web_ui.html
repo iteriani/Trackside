@@ -323,6 +323,12 @@
     font-size: 10.5px;
     line-height: 1.3;
   }
+  .note {
+    font-size: 10px;
+    color: var(--dim);
+    line-height: 1.3;
+    word-break: break-word;
+  }
   .chip-bar {
     display: flex;
     flex-wrap: wrap;
@@ -597,6 +603,7 @@
           <button class="chk-btn" data-cfg="pause_on_restart_pace" type="button"><span>Pause Door</span><span class="st">OFF</span></button>
           <button class="chk-btn" data-cfg="auto_open_popout" type="button"><span>Auto-Open</span><span class="st">ON</span></button>
           <button class="chk-btn" data-cfg="auto_buy_pre_long_recovery" type="button" title="Parent Mode: auto-buy Swinging Maestro (or Corner Recovery) right before Long races (>=2500m)"><span>Pre-Long Recov</span><span class="st">ON</span></button>
+          <button class="chk-btn" data-cfg="auto_download_weights" type="button" title="Automatically fetch newer Sweepy NN .bin weights from GitHub Releases on startup"><span>Auto Weights</span><span class="st">ON</span></button>
         </div>
         <div class="row">
           <span class="lbl">Engine</span>
@@ -614,7 +621,9 @@
           <button id="btnReask" class="btn" type="button">Re-ask</button>
           <button id="btnReset" class="btn" type="button">Reset</button>
           <button id="btnReloadCfg" class="btn" type="button" title="Hot-reload trackside-sweepy.json and trackside-sweepy-presets.json from disk">Reload JSON</button>
+          <button id="btnUpdateWeights" class="btn" type="button" title="Check GitHub Releases and download the latest Sweepy NN .bin weights">Update .bin</button>
         </div>
+        <div id="weightsStatus" class="note hidden"></div>
       </div>
 
       <!-- Race Schedules & Presets (default OFF) -->
@@ -745,6 +754,8 @@
     btnReask:           document.getElementById("btnReask"),
     btnReset:           document.getElementById("btnReset"),
     btnReloadCfg:       document.getElementById("btnReloadCfg"),
+    btnUpdateWeights:   document.getElementById("btnUpdateWeights"),
+    weightsStatus:      document.getElementById("weightsStatus"),
     selBlueprint:       document.getElementById("selBlueprint"),
     selSchedule:        document.getElementById("selSchedule"),
     btnAutoFitMileDirt: document.getElementById("btnAutoFitMileDirt"),
@@ -1243,6 +1254,16 @@
       if (document.activeElement !== els.selProfile && cfg.nn_model_profile) {
         els.selProfile.value = cfg.nn_model_profile;
       }
+      const wu = st.weights_update || {};
+      if (els.btnUpdateWeights) {
+        els.btnUpdateWeights.disabled = !!wu.busy;
+        els.btnUpdateWeights.textContent = wu.busy ? "Updating..." : "Update .bin";
+      }
+      if (els.weightsStatus) {
+        const msg = wu.message || "";
+        els.weightsStatus.textContent = msg;
+        els.weightsStatus.classList.toggle("hidden", !msg);
+      }
     }
 
     if (ui.sched) {
@@ -1371,6 +1392,13 @@
     if (!res.ok && ui.sched) {
       showSchedError((res.data && res.data.error) || "Could not reload config.");
     }
+  });
+  els.btnUpdateWeights.addEventListener("click", async () => {
+    if (els.btnUpdateWeights) {
+      els.btnUpdateWeights.disabled = true;
+      els.btnUpdateWeights.textContent = "Updating...";
+    }
+    await postAction({ action: "update_weights" });
   });
 
   // Schedules & Presets controls

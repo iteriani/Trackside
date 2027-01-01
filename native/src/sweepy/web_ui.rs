@@ -1010,6 +1010,7 @@ pub(crate) fn build_state_json_from(
         },
         "presets": presets,
         "config": build_scrubbed_config_json(cfg, env_gemini_key),
+        "weights_update": crate::sweepy::weights_updater::status_json(),
         "logs": logs,
         "memory": memory_j,
     })
@@ -1449,6 +1450,9 @@ pub(crate) fn apply_config_patch(cfg: &mut SweepyConfig, patch: &JsonMap<String,
             cfg.nn_model_profile = v.to_string();
             out.should_reask = true;
         }
+    }
+    if let Some(v) = patch.get("auto_download_weights").and_then(|v| v.as_bool()) {
+        cfg.auto_download_weights = v;
     }
     if let Some(v) = patch.get("search_enabled").and_then(|v| v.as_bool()) {
         cfg.search_enabled = v;
@@ -2032,6 +2036,17 @@ fn handle_action_post(body: &[u8]) -> (u16, &'static str, J) {
                     "warnings_by_turn": audit.by_turn,
                     "total_warnings": audit.total_warnings,
                     "goal_clashes": clashes,
+                }),
+            )
+        }
+        "update_weights" => {
+            crate::sweepy::weights_updater::check_async(true);
+            (
+                200,
+                "OK",
+                json!({
+                    "ok": true,
+                    "weights_update": crate::sweepy::weights_updater::status_json(),
                 }),
             )
         }
