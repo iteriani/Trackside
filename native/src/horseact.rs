@@ -209,8 +209,47 @@ pub fn output_dir() -> PathBuf {
 
 // ── state the overlay reads ─────────────────────────────────────────────────────────────────────
 
+// Cached disk status (2s TTL) so `draw_horseact` never hits the filesystem 4x per frame on the
+// D3D11 render thread while the Plugins tab is open.
+struct DiskCache {
+    checked_at: std::time::Instant,
+    installed: bool,
+    tag: Option<String>,
+}
+
+fn disk_cache() -> &'static Mutex<Option<DiskCache>> {
+    static C: std::sync::OnceLock<Mutex<Option<DiskCache>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+
+fn read_disk_cached() -> (bool, Option<String>) {
+    if let Ok(mut g) = disk_cache().lock() {
+        if let Some(ref c) = *g {
+            if c.checked_at.elapsed() < std::time::Duration::from_secs(2) {
+                return (c.installed, c.tag.clone());
+            }
+        }
+        let inst = dll_path().is_file();
+        let tag = if inst {
+            std::fs::read_to_string(sidecar_path())
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        *g = Some(DiskCache {
+            checked_at: std::time::Instant::now(),
+            installed: inst,
+            tag: tag.clone(),
+        });
+        return (inst, tag);
+    }
+    (dll_path().is_file(), None)
+}
+
 pub fn installed() -> bool {
-    MOCK_INSTALLED.load(Ordering::Relaxed) || dll_path().is_file()
+    MOCK_INSTALLED.load(Ordering::Relaxed) || read_disk_cached().0
 }
 
 /// Release tag written by the installer. `None` for a DLL the user dropped in by hand.
@@ -218,7 +257,7 @@ pub fn installed_tag() -> Option<String> {
     if MOCK_INSTALLED.load(Ordering::Relaxed) {
         return Some("v1.1.6".into());
     }
-    std::fs::read_to_string(sidecar_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    read_disk_cached().1
 }
 
 /// Did the plugin host initialise horseACT this session? This is what makes the native

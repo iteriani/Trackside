@@ -76,6 +76,9 @@ pub fn is_train_enabled() -> bool {
     }
     SKIP_ENABLED.load(Ordering::Relaxed)
 }
+pub fn raw_train_enabled() -> bool {
+    SKIP_ENABLED.load(Ordering::Relaxed)
+}
 // Events
 pub fn set_event_enabled(on: bool) {
     EVENT_ENABLED.store(on, Ordering::Relaxed);
@@ -84,6 +87,9 @@ pub fn is_event_enabled() -> bool {
     if suppressed() {
         return false;
     }
+    EVENT_ENABLED.load(Ordering::Relaxed)
+}
+pub fn raw_event_enabled() -> bool {
     EVENT_ENABLED.load(Ordering::Relaxed)
 }
 // Pro Shop (buy/use performance animations)
@@ -96,6 +102,9 @@ pub fn is_shop_enabled() -> bool {
     }
     SHOP_ENABLED.load(Ordering::Relaxed)
 }
+pub fn raw_shop_enabled() -> bool {
+    SHOP_ENABLED.load(Ordering::Relaxed)
+}
 // Rival-race entry intro ("RIVAL <name>" splash before a rival race)
 pub fn set_rival_enabled(on: bool) {
     RIVAL_ENABLED.store(on, Ordering::Relaxed);
@@ -104,6 +113,9 @@ pub fn is_rival_enabled() -> bool {
     if suppressed() {
         return false;
     }
+    RIVAL_ENABLED.load(Ordering::Relaxed)
+}
+pub fn raw_rival_enabled() -> bool {
     RIVAL_ENABLED.load(Ordering::Relaxed)
 }
 pub fn set_scene_enabled(_on: bool) {}
@@ -296,6 +308,9 @@ pub fn is_race_result_enabled() -> bool {
     if suppressed() {
         return false;
     }
+    result::RACE_RESULT_ENABLED.load(Ordering::Relaxed)
+}
+pub fn raw_race_result_enabled() -> bool {
     result::RACE_RESULT_ENABLED.load(Ordering::Relaxed)
 }
 

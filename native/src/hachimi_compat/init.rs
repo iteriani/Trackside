@@ -159,8 +159,11 @@ pub fn init_plugins() -> String {
             continue; // self-contained mod, not an SDK plugin
         };
         plog(&format!("calling hachimi_init: {name} (host v{SDK_VERSION})"));
-        let res = unsafe { init(&VTABLE, SDK_VERSION) };
-        if res == InitResult::Ok {
+        let mut res = InitResult::Error;
+        let ok = crate::seh::guard_void("hachimi_compat::hachimi_init", || {
+            res = unsafe { init(&VTABLE, SDK_VERSION) };
+        });
+        if ok && res == InitResult::Ok {
             inited += 1;
             if let Ok(mut v) = ACTIVE.lock() {
                 v.push(name.clone());

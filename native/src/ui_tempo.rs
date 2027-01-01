@@ -36,6 +36,11 @@ pub fn tempo() -> f32 {
     f32::from_bits(TEMPO.load(Ordering::Relaxed))
 }
 
+/// Configured UI tempo without Streamer Mode suppression (for menu display & persistence).
+pub fn raw_tempo() -> f32 {
+    f32::from_bits(TEMPO.load(Ordering::Relaxed))
+}
+
 /// Set the UI tempo (clamped to a sane 1..=10x).
 pub fn set_tempo(t: f32) {
     TEMPO.store(t.clamp(1.0, 10.0).to_bits(), Ordering::Relaxed);
@@ -65,6 +70,7 @@ unsafe extern "C" fn update_hook(update_type: i32, mut dt: f32, mut idt: f32, mi
     // consolidated here: one detour, every pump. All pumps are idempotent/guarded and safe on the main
     // thread (the only place RequestBase.Send / SoftwareReset may run).
     let pump_t0 = std::time::Instant::now();
+    crate::hachimi_compat::record_main_thread();
     crate::crashlog::step("tween:perf-pump");
     crate::seh::guard_void("fps::poll", crate::performance::fps::poll);
     crate::seh::guard_void("graphics::poll", crate::performance::graphics::poll);

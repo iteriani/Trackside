@@ -211,10 +211,10 @@ pub fn model() -> Vec<Tab> {
             icon: '\u{E768}',
             blurb: "",
             controls: vec![
-                Ctrl::Toggle { id: "ev", label: "Events", get: crate::skip::is_event_enabled, set: crate::skip::set_event_enabled },
-                Ctrl::Toggle { id: "tr", label: "Training", get: crate::skip::is_train_enabled, set: crate::skip::set_train_enabled },
-                Ctrl::Toggle { id: "rr", label: "Races (won only)", get: crate::skip::is_race_result_enabled, set: crate::skip::set_race_result_enabled },
-                Ctrl::Toggle { id: "sh", label: "Shop", get: crate::skip::is_shop_enabled, set: crate::skip::set_shop_enabled },
+                Ctrl::Toggle { id: "ev", label: "Events", get: crate::skip::raw_event_enabled, set: crate::skip::set_event_enabled },
+                Ctrl::Toggle { id: "tr", label: "Training", get: crate::skip::raw_train_enabled, set: crate::skip::set_train_enabled },
+                Ctrl::Toggle { id: "rr", label: "Races (won only)", get: crate::skip::raw_race_result_enabled, set: crate::skip::set_race_result_enabled },
+                Ctrl::Toggle { id: "sh", label: "Shop", get: crate::skip::raw_shop_enabled, set: crate::skip::set_shop_enabled },
             ],
         },
         Section {
@@ -223,7 +223,7 @@ pub fn model() -> Vec<Tab> {
             blurb: "",
             controls: vec![Ctrl::SliderF32 {
                 id: "speed", label: "Speed", min: 1.0, max: 10.0,
-                get: crate::ui_tempo::tempo, set: crate::ui_tempo::set_tempo, unit: "x",
+                get: crate::ui_tempo::raw_tempo, set: crate::ui_tempo::set_tempo, unit: "x",
             }],
         },
     ];

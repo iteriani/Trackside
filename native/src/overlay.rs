@@ -722,6 +722,12 @@ impl ImguiRenderLoop for HeavenOverlay {
         #[cfg(feature = "freecam")]
         {
             let base = crate::paths::local_dir_migrated("trackside-icons", "heaven-icons");
+            // Cache decoded icon RGBA slices across DX11 swapchain resets (resolution/portrait
+            // changes, alt-tab) so we never `Box::leak` megabytes on every `initialize()` call.
+            static ICON_SLICE_CACHE: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, &'static [u8]>>,
+            > = std::sync::OnceLock::new();
+            let cache_mtx = ICON_SLICE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
             let mut load_dir = |sub: &str, px: usize| -> std::collections::HashMap<i32, imgui::TextureId> {
                 let mut out = std::collections::HashMap::new();
                 if let Ok(rd) = std::fs::read_dir(base.join(sub)) {
@@ -734,14 +740,25 @@ impl ImguiRenderLoop for HeavenOverlay {
                             Some(i) => i,
                             None => continue,
                         };
-                        if let Ok(bytes) = std::fs::read(&p) {
+                        let cached_slice = cache_mtx.lock().ok().and_then(|m| m.get(&p).copied());
+                        let slice_opt: Option<&'static [u8]> = if let Some(s) = cached_slice {
+                            Some(s)
+                        } else if let Ok(bytes) = std::fs::read(&p) {
                             if bytes.len() == px * px * 4 {
-                                // The loader ties the data to its lifetime, so leak the bytes
-                                // (one-time, ~16-64KB each) to get a 'static slice.
                                 let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-                                if let Ok(t) = _loader(leaked, px as u32, px as u32) {
-                                    out.insert(id, t);
+                                if let Ok(mut m) = cache_mtx.lock() {
+                                    m.insert(p, leaked);
                                 }
+                                Some(leaked)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(slice) = slice_opt {
+                            if let Ok(t) = _loader(slice, px as u32, px as u32) {
+                                out.insert(id, t);
                             }
                         }
                     }
@@ -907,11 +924,15 @@ impl ImguiRenderLoop for HeavenOverlay {
         // While all in-game UI is hidden, no overlay is drawn and none may ever swallow
         // mouse or keyboard input from reaching the game.
         should_block_messages_eval(
-            is_all_ingame_ui_hidden(),
+            is_all_ingame_ui_hidden() || crate::settings::streamer_mode(),
             self.show,
             crate::affinity::edit_mode(),
             crate::energy_counter::edit_mode(),
-            crate::skill_advisor::window_open(),
+            crate::skill_advisor::window_open()
+                || crate::race_summary::window_open()
+                || crate::selfupdate::pending().is_some()
+                || !crate::plugin_api::active_huds().is_empty()
+                || crate::sweepy::is_hud_open(),
             crate::skill_advisor::search_active(),
             io.want_capture_mouse,
             io.want_capture_keyboard,
@@ -1058,6 +1079,8 @@ impl HeavenOverlay {
                     self.intro_force = false;
                     crate::audio::stop();
                     crate::intro_player::stop();
+                    crate::bgm::restore();
+                    crate::bgm::restore_voice();
                 }
             }
         }
@@ -1125,6 +1148,8 @@ impl HeavenOverlay {
         // Nothing functional is disabled: capture, logging and automation keep running. The point is
         // a clean stream, not a kill switch.
         if crate::settings::streamer_mode() && !self.show {
+            #[cfg(feature = "freecam")]
+            crate::freecam::set_ui_capture(false);
             return;
         }
 
@@ -1296,7 +1321,7 @@ impl HeavenOverlay {
         let fps_now = self.fps_display.round() as i32; // true FPS = frames/sec (see render)
         let [dw, dh] = ui.io().display_size;
         let centered = crate::settings::menu_centered();
-        let portrait_menu = dh > dw * 1.05 && dw < 700.0;
+        let portrait_menu = dh > dw * 1.05;
         let orient_changed = portrait_menu != self.last_menu_portrait;
         self.last_menu_portrait = portrait_menu;
         let menu_key = if portrait_menu { "menu_portrait" } else { "menu" };
@@ -1765,7 +1790,25 @@ impl HeavenOverlay {
                                         }
                                         #[cfg(feature = "banner")]
                                         Ctrl::Custom(Custom::Intro) => {
-                                            let has_file = crate::paths::local_file("intro_full.bin").exists();
+                                            static INTRO_EXISTS: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, bool)>> =
+                                                std::sync::OnceLock::new();
+                                            let has_file = {
+                                                let m = INTRO_EXISTS.get_or_init(|| {
+                                                    std::sync::Mutex::new((
+                                                        std::time::Instant::now() - std::time::Duration::from_secs(10),
+                                                        false,
+                                                    ))
+                                                });
+                                                if let Ok(mut g) = m.lock() {
+                                                    if g.0.elapsed() >= std::time::Duration::from_secs(2) {
+                                                        g.1 = crate::paths::local_file("intro_full.bin").exists();
+                                                        g.0 = std::time::Instant::now();
+                                                    }
+                                                    g.1
+                                                } else {
+                                                    false
+                                                }
+                                            };
                                             ui.text_colored(DIM, "Status:");
                                             ui.same_line();
                                             let playing = crate::intro_player::is_playing();
@@ -1996,6 +2039,11 @@ impl HeavenOverlay {
         let rail_right = &mut self.rail_right;
         let fps_on = &mut self.fps_on;
         let fps_val = &mut self.fps_val;
+        let unfocused_fps_val = &mut self.unfocused_fps_val;
+        let cur_uf = crate::performance::fps::unfocused_cap();
+        if cur_uf > 0 {
+            *unfocused_fps_val = cur_uf;
+        }
         #[cfg(feature = "banner")]
         let self_banner_tex = self.banner_tex;
         #[cfg(feature = "banner")]
@@ -2133,6 +2181,18 @@ impl HeavenOverlay {
                                             crate::performance::fps::set_cap(*fps_val);
                                             crate::settings::save_current();
                                         }
+                                        let uf_cur = crate::performance::fps::unfocused_cap();
+                                        let mut uf_on = uf_cur > 0;
+                                        if ui.checkbox("Limit FPS when unfocused##unfocc", &mut uf_on) {
+                                            let next = if uf_on { *unfocused_fps_val } else { 0 };
+                                            crate::performance::fps::set_unfocused_cap(next);
+                                            crate::settings::save_current();
+                                        }
+                                        ui.set_next_item_width(-1.0);
+                                        if ui.slider("##unfocfpsc", 5, 60, unfocused_fps_val) {
+                                            crate::performance::fps::set_unfocused_cap(*unfocused_fps_val);
+                                            crate::settings::save_current();
+                                        }
                                     }
                                     #[cfg(feature = "freecam")]
                                     Ctrl::Custom(Custom::Freecam) => {
@@ -2180,6 +2240,11 @@ impl HeavenOverlay {
                                         );
                                     }
                                     Ctrl::Custom(Custom::Updates) => {
+                                        let mut dev = crate::settings::dev_mode();
+                                        if ui.checkbox("Dev mode (ignore updates)##devmodec", &mut dev) {
+                                            crate::settings::set_dev_mode(dev);
+                                            crate::selfupdate::on_dev_mode_changed(dev);
+                                        }
                                         if ui.button("Check for updates##cuc") {
                                             crate::selfupdate::check(true);
                                         }
@@ -2215,6 +2280,13 @@ impl HeavenOverlay {
                                         menu_key_button(ui, false);
                                     }
                                     Ctrl::Custom(Custom::Credits) => {
+                                        if ui.button("GitHub##ghc") {
+                                            open_url("https://github.com/b4216/Tokei");
+                                        }
+                                        ui.same_line();
+                                        if ui.button("Changelog##chlc") {
+                                            open_url(crate::update::RELEASES_URL);
+                                        }
                                         reset_button(ui);
                                     }
                                     Ctrl::Custom(Custom::TeamTrials) => {
@@ -2223,7 +2295,9 @@ impl HeavenOverlay {
                                             crate::settings::set_tt_capture(tt);
                                         }
                                         ui.same_line();
-                                        if tt {
+                                        if crate::friendlyplugins::horseact_active() {
+                                            ui.text_colored(DIM, "Handled by horseACT this session");
+                                        } else if tt {
                                             ui.text_colored(GOOD, format!("ON  ({} saved)", crate::htt::saved()));
                                         } else {
                                             ui.text_colored(DIM, "OFF");
@@ -2260,6 +2334,12 @@ impl HeavenOverlay {
                                     Ctrl::Custom(Custom::SweepyAdvisor) => {
                                         let w = ui.content_region_avail()[0].max(180.0);
                                         crate::sweepy::ui::draw_menu_panel(ui, w);
+                                    }
+                                    Ctrl::Custom(Custom::ResetRun) => {
+                                        reset_run_panel(ui);
+                                    }
+                                    Ctrl::Custom(Custom::ScreenProbe) => {
+                                        draw_screen_probe(ui);
                                     }
                                     Ctrl::Custom(Custom::CareerLog) => {
                                         career_log_panel(ui);
@@ -5643,7 +5723,8 @@ fn draw_skill_optimizer(ui: &Ui) {
                     text_wrapped_colored(ui, WARN, &st);
                     ui.set_window_font_scale(s);
                 }
-                if !crate::skill_buyer::driver_ready() {
+                let showed_scan = !crate::skill_buyer::driver_ready();
+                if showed_scan {
                     if btn_primary(ui, "##skscan", "Scan learn screen") {
                         crate::skill_buyer::request_scan();
                     }
@@ -5652,7 +5733,9 @@ fn draw_skill_optimizer(ui: &Ui) {
                 // emblem on the career screen, skill icons on the learn screen, ...).
                 #[cfg(feature = "banner")]
                 {
-                    ui.same_line_with_spacing(0.0, 8.0 * s);
+                    if showed_scan {
+                        ui.same_line_with_spacing(0.0, 8.0 * s);
+                    }
                     if btn_primary(ui, "##skdump", "Dump icons") {
                         crate::icon_dump::request_dump();
                     }

@@ -2004,6 +2004,7 @@ pub(crate) fn draw_keybinds_panel(ui: &hudhook::imgui::Ui, w: f32) {
         (7, "Next Uma"),
         (8, "Cycle preset"),
         (9, "Save preset"),
+        (10, "First-person toggle"),
     ];
     for &(idx, label) in BINDS {
         let row_y = ui.cursor_screen_pos()[1];

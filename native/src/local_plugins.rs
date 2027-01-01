@@ -440,18 +440,45 @@ fn write_file_atomic(path: &PathBuf, content: &str) -> std::io::Result<()> {
 
 pub fn save_cfg(config_name: &str, title: &str, entries: Vec<(String, String)>) {
     let path = crate::paths::local_file(config_name);
-    let _ = write_file_atomic(&path, &serialize_kv(title, &entries));
-    let mt = file_mtime(&path);
-    let slot = CFG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut map) = slot.lock() {
-        map.insert(
-            config_name.to_string(),
-            CfgCacheEntry {
-                last_checked: Instant::now(),
-                mtime: mt,
-                entries,
-            },
-        );
+    // Preserve any keys updated on disk by the external plugin itself (e.g. uma_portrait.dll
+    // saving window position or hotkey flips) unless explicitly changed in `entries`.
+    let merged = if let Ok(disk_txt) = std::fs::read_to_string(&path) {
+        let mut disk_entries = parse_kv(&disk_txt);
+        let slot = CFG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let prev_cached: Vec<(String, String)> = slot
+            .lock()
+            .ok()
+            .and_then(|m| m.get(config_name).map(|e| e.entries.clone()))
+            .unwrap_or_default();
+        // Start from fresh disk entries, then apply keys that were added/modified/removed vs cache.
+        for (k, v) in &entries {
+            let prev_v = prev_cached.iter().find(|(pk, _)| pk == k).map(|(_, pv)| pv.as_str());
+            if prev_v != Some(v.as_str()) {
+                kv_set(&mut disk_entries, k, v);
+            }
+        }
+        for (pk, _) in &prev_cached {
+            if !entries.iter().any(|(k, _)| k == pk) {
+                disk_entries.retain(|(dk, _)| dk != pk);
+            }
+        }
+        disk_entries
+    } else {
+        entries
+    };
+    if write_file_atomic(&path, &serialize_kv(title, &merged)).is_ok() {
+        let mt = file_mtime(&path);
+        let slot = CFG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut map) = slot.lock() {
+            map.insert(
+                config_name.to_string(),
+                CfgCacheEntry {
+                    last_checked: Instant::now(),
+                    mtime: mt,
+                    entries: merged,
+                },
+            );
+        }
     }
 }
 

@@ -156,7 +156,27 @@ pub(crate) unsafe extern "C" fn vt_runtime_object_init(obj: Object) {
         (a.runtime_object_init)(obj);
     }
 }
+static MAIN_IL2CPP_THREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Capture the real Unity main IL2CPP thread handle (called on the Unity main thread from `ui_tempo`).
+/// Single relaxed atomic check once captured.
+pub(crate) fn record_main_thread() {
+    if MAIN_IL2CPP_THREAD.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        return;
+    }
+    if let Some(a) = api() {
+        let th = unsafe { (a.thread_current)() };
+        if !th.is_null() {
+            MAIN_IL2CPP_THREAD.store(th as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 pub(crate) unsafe extern "C" fn vt_get_main_thread() -> ThreadPtr {
+    let cached = MAIN_IL2CPP_THREAD.load(std::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        return cached as ThreadPtr;
+    }
     match api() {
         Some(a) => (a.thread_current)(),
         None => std::ptr::null_mut(),
@@ -218,9 +238,12 @@ pub(crate) unsafe extern "C" fn vt_register_on_game_initialized(cb: *mut c_void,
     if cb.is_null() {
         return false;
     }
-    let f: GameInitFn = std::mem::transmute(cb);
-    f(userdata);
-    true
+    let cb_addr = cb as usize;
+    let ud_addr = userdata as usize;
+    crate::seh::guard_void("hachimi_compat::on_game_initialized", move || {
+        let f: GameInitFn = std::mem::transmute(cb_addr);
+        f(ud_addr as *mut c_void);
+    })
 }
 // Present callback (per-frame draw) is not wired into Heaven's render loop yet;
 // a packet-capture plugin doesn't need it to capture. Accept it so the plugin

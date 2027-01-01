@@ -358,13 +358,47 @@ fn load_file() -> Settings {
 ///
 /// Serialisation stays inline because it is in-memory and fast. Only the write moves. WRITE_LOCK
 /// keeps writes ordered with respect to each other without ever being touched by a reader.
+/// Single coalescing background writer thread: dragging sliders or rapid toggles never spawns
+/// a storm of OS threads and can never write an older snapshot over a newer one. Uses atomic
+/// `.tmp` -> rename so a crash mid-save never truncates `trackside-settings.json`.
 fn write_file(s: &Settings) {
-    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+    use std::sync::Condvar;
+    static WRITER: OnceLock<(Mutex<Option<String>>, Condvar)> = OnceLock::new();
     let Ok(j) = serde_json::to_string_pretty(s) else { return };
-    std::thread::spawn(move || {
-        let _g = WRITE_LOCK.lock();
-        let _ = std::fs::write(settings_path(), j);
+    let pair = WRITER.get_or_init(|| {
+        let p = (Mutex::new(None::<String>), Condvar::new());
+        let _ = std::thread::Builder::new()
+            .name("trackside-settings-io".into())
+            .spawn(move || {
+                let Some((lock, cv)) = WRITER.get() else { return };
+                loop {
+                    let payload = {
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while g.is_none() {
+                            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                        g.take()
+                    };
+                    if let Some(json) = payload {
+                        let path = settings_path();
+                        let tmp = path.with_extension("json.tmp");
+                        if std::fs::write(&tmp, &json).is_ok() {
+                            if std::fs::rename(&tmp, &path).is_err() {
+                                let _ = std::fs::remove_file(&tmp);
+                                let _ = std::fs::write(&path, &json);
+                            }
+                        } else {
+                            let _ = std::fs::write(&path, &json);
+                        }
+                    }
+                }
+            });
+        p
     });
+    if let Ok(mut g) = pair.0.lock() {
+        *g = Some(j);
+        pair.1.notify_one();
+    }
 }
 
 /// Apply persisted settings at startup. Call after all modules are installed.
@@ -527,15 +561,16 @@ pub fn save_current() {
     // free to consult settings themselves; one of them did (streamer mode, via the skip gates),
     // and calling it with the mutex already held deadlocked the render thread on every toggle in
     // 1.0.8 and 1.0.9. Nothing outside this module runs while the lock is held now.
-    let skip_training = skip::is_train_enabled();
-    let skip_events = skip::is_event_enabled();
-    let skip_shop = skip::is_shop_enabled();
-    let skip_rival = skip::is_rival_enabled();
+    let skip_training = skip::raw_train_enabled();
+    let skip_events = skip::raw_event_enabled();
+    let skip_shop = skip::raw_shop_enabled();
+    let skip_rival = skip::raw_rival_enabled();
     let skip_scene_cutt = skip::is_scene_enabled();
-    let race_result = skip::is_race_result_enabled();
+    let race_result = skip::raw_race_result_enabled();
     let fps = fps::current();
     let unfocused_fps = fps::unfocused_cap();
-    let ui_tempo = crate::ui_tempo::tempo();
+    let ui_tempo = crate::ui_tempo::raw_tempo();
+    let companion_bridge = crate::friendlyplugins::bridge_enabled();
     if let Ok(mut c) = cache().lock() {
         c.skip_training = skip_training;
         c.skip_events = skip_events;
@@ -546,6 +581,7 @@ pub fn save_current() {
         c.fps = fps;
         c.unfocused_fps = unfocused_fps;
         c.ui_tempo = ui_tempo;
+        c.companion_bridge = companion_bridge;
         write_file(&c);
     }
 }

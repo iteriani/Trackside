@@ -393,6 +393,7 @@ mod il2cpp_bridge {
     unsafe extern "C" fn initview_hook(this: *mut c_void, mi: *const c_void) -> *mut c_void {
         if !this.is_null() {
             VC.store(this as usize, Ordering::Relaxed);
+            crate::skip::set_in_team_trials(true);
         }
         let o = INITVIEW_ORIG.load(Ordering::Relaxed);
         if o != 0 {
@@ -408,6 +409,7 @@ mod il2cpp_bridge {
     unsafe extern "C" fn playin_hook(this: *mut c_void, mi: *const c_void) -> *mut c_void {
         if !this.is_null() {
             VC.store(this as usize, Ordering::Relaxed);
+            crate::skip::set_in_team_trials(true);
         }
         let o = PLAYIN_ORIG.load(Ordering::Relaxed);
         if o != 0 {

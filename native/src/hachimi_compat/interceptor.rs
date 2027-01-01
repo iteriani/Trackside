@@ -39,7 +39,7 @@ pub(crate) unsafe extern "C" fn vt_interceptor_hook(_this: *const c_void, orig: 
         return std::ptr::null_mut();
     }
     if let Ok(g) = hooks().lock() {
-        if let Some(e) = g.iter().find(|e| e.hook_addr == hook as usize) {
+        if let Some(e) = g.iter().find(|e| e.orig_addr == orig as usize) {
             return e.tramp as *mut c_void;
         }
     }
