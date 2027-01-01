@@ -205,8 +205,10 @@ unsafe fn rebuild_selected() {
         .lock()
         .map(|c| c.iter().map(|(k, v)| (*k, *v)).filter(|(_, v)| *v > 0).collect())
         .unwrap_or_default();
-    let item_k = il2cpp::class(ITEM_CLASS_NAME);
-    let get_id = il2cpp::method(item_k, "GetSkillId", 0);
+    let get_id = get_skill_id_method();
+    if get_id.is_null() {
+        return Default::default();
+    }
     let mut out = Vec::new();
     for (item_ptr, n) in counts {
         let sid = item_skill_id(item_ptr as *mut c_void, get_id);
@@ -319,6 +321,23 @@ pub fn install() -> String {
 
 // ── live item-list read (main thread only) ───────────────────────────────────
 
+/// Cached lookup for `PartsSingleModeSkillLearningListItem.GetSkillId()` so we never linearly
+/// scan all ~80 IL2CPP assemblies on every frame.
+fn get_skill_id_method() -> il2cpp::Method {
+    static M_GET_SKILL_ID: AtomicUsize = AtomicUsize::new(0);
+    let mut m = M_GET_SKILL_ID.load(Ordering::Relaxed) as il2cpp::Method;
+    if m.is_null() {
+        let item_k = il2cpp::class(ITEM_CLASS_NAME);
+        if !item_k.is_null() {
+            m = il2cpp::method(item_k, "GetSkillId", 0);
+            if !m.is_null() {
+                M_GET_SKILL_ID.store(m as usize, Ordering::Relaxed);
+            }
+        }
+    }
+    m
+}
+
 /// Call `PartsSingleModeSkillLearningListItem.GetSkillId()` on one item.
 unsafe fn item_skill_id(item: *mut c_void, get_skill_id: il2cpp::Method) -> i32 {
     if item.is_null() || get_skill_id.is_null() {
@@ -347,8 +366,10 @@ unsafe fn read_offered() -> Vec<i32> {
     if items.is_null() || size <= 0 || size > 4096 {
         return Vec::new();
     }
-    let item_k = il2cpp::class(ITEM_CLASS_NAME);
-    let get_id = il2cpp::method(item_k, "GetSkillId", 0);
+    let get_id = get_skill_id_method();
+    if get_id.is_null() {
+        return Default::default();
+    }
     let mut out = Vec::with_capacity(size as usize);
     for i in 0..size as usize {
         // IL2CPP array payload starts at 0x20, 8-byte reference slots.
@@ -620,8 +641,10 @@ unsafe fn build_index_map() -> std::collections::HashMap<i32, i32> {
     if items.is_null() || size <= 0 || size > 4096 {
         return out;
     }
-    let item_k = il2cpp::class(ITEM_CLASS_NAME);
-    let get_id = il2cpp::method(item_k, "GetSkillId", 0);
+    let get_id = get_skill_id_method();
+    if get_id.is_null() {
+        return Default::default();
+    }
     for i in 0..size as usize {
         let item = *((items as usize + 0x20 + i * 8) as *const *mut c_void);
         let sid = item_skill_id(item, get_id);
@@ -724,8 +747,10 @@ unsafe fn read_offered_costs() -> Vec<(i32, i32)> {
     if items.is_null() || size <= 0 || size > 4096 {
         return Vec::new();
     }
-    let item_k = il2cpp::class(ITEM_CLASS_NAME);
-    let get_id = il2cpp::method(item_k, "GetSkillId", 0);
+    let get_id = get_skill_id_method();
+    if get_id.is_null() {
+        return Default::default();
+    }
     let mut out = Vec::with_capacity(size as usize);
     for i in 0..size as usize {
         let item = *((items as usize + 0x20 + i * 8) as *const *mut c_void);

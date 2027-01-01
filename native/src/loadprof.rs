@@ -20,7 +20,9 @@
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -31,6 +33,67 @@ const WARN_PARSE: f64 = 15.0;
 const WARN_RENDER: f64 = 8.0;
 const WARN_PUMP: f64 = 4.0;
 const WARN_STALL: f64 = 200.0; // inter-frame gap over this = a hitch worth a line
+const MAX_CSV_BYTES: u64 = 2 * 1024 * 1024; // cap trackside-loadprof.csv at 2 MiB (+1 rotated .1)
+
+enum IoMsg {
+    Csv(String),
+    Summary(String),
+}
+
+fn rotate_csv_if_oversized(path: &Path, max_bytes: u64) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() < max_bytes {
+        return;
+    }
+    let backup = path.with_file_name(format!(
+        "{}.1",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("trackside-loadprof.csv")
+    ));
+    let _ = std::fs::remove_file(&backup);
+    if std::fs::rename(path, &backup).is_err() {
+        let _ = std::fs::OpenOptions::new().write(true).truncate(true).open(path);
+    }
+}
+
+fn io_tx() -> &'static SyncSender<IoMsg> {
+    static TX: OnceLock<SyncSender<IoMsg>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = sync_channel::<IoMsg>(512);
+        let _ = std::thread::Builder::new()
+            .name("trackside-loadprof-io".into())
+            .spawn(move || {
+                let mut writes_since_size_check: u32 = 64;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        IoMsg::Csv(line) => {
+                            let path = crate::paths::log_file("trackside-loadprof.csv");
+                            writes_since_size_check = writes_since_size_check.wrapping_add(1);
+                            if writes_since_size_check >= 64 {
+                                writes_since_size_check = 0;
+                                rotate_csv_if_oversized(&path, MAX_CSV_BYTES);
+                            }
+                            let need_header = !path.exists();
+                            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+                                if need_header {
+                                    let _ = writeln!(f, "t_seconds,category,ms,detail");
+                                }
+                                let _ = f.write_all(line.as_bytes());
+                            }
+                        }
+                        IoMsg::Summary(text) => {
+                            let path = crate::paths::log_file("trackside-loadprof-summary.txt");
+                            if let Ok(mut f) = std::fs::File::create(&path) {
+                                let _ = f.write_all(text.as_bytes());
+                            }
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 pub fn set_enabled(on: bool) {
@@ -87,14 +150,7 @@ pub fn note(cat: &'static str, ms: f64, warn: f64, detail: &str) {
 }
 
 fn csv_line(at: f64, cat: &str, ms: f64, detail: &str) {
-    let path = crate::paths::log_file("trackside-loadprof.csv");
-    let need_header = !path.exists();
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        if need_header {
-            let _ = writeln!(f, "t_seconds,category,ms,detail");
-        }
-        let _ = writeln!(f, "{at:.1},{cat},{ms:.1},{detail}");
-    }
+    let _ = io_tx().try_send(IoMsg::Csv(format!("{at:.1},{cat},{ms:.1},{detail}\n")));
 }
 
 // ── frame stall + Heaven's own render cost ─────────────────────────────────
@@ -183,10 +239,7 @@ pub fn snapshot() -> Vec<(String, u64, f64, f64, u64)> {
 }
 
 pub fn dump_summary() {
-    let path = crate::paths::log_file("trackside-loadprof-summary.txt");
-    if let Ok(mut f) = std::fs::File::create(&path) {
-        let _ = f.write_all(report().as_bytes());
-    }
+    let _ = io_tx().try_send(IoMsg::Summary(report()));
 }
 
 /// Clear all aggregates (menu "reset" button); the CSV history is kept.
@@ -195,4 +248,30 @@ pub fn reset() {
         m.clear();
     }
     LAST_FRAME_US.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_csv_if_oversized_caps_size_with_single_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "trackside_loadprof_rot_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let csv = dir.join("trackside-loadprof.csv");
+        let bak = dir.join("trackside-loadprof.csv.1");
+        let _ = std::fs::remove_file(&csv);
+        let _ = std::fs::remove_file(&bak);
+
+        std::fs::write(&csv, vec![b'x'; 256]).unwrap();
+        rotate_csv_if_oversized(&csv, 128);
+        assert!(!csv.exists(), "oversized CSV should be rotated away");
+        assert!(bak.exists(), "single .1 backup should be created");
+        assert_eq!(std::fs::metadata(&bak).unwrap().len(), 256);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

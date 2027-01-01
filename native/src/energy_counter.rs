@@ -1976,7 +1976,11 @@ unsafe fn poll_inner() {
         hptr = std::ptr::null_mut();
         clear_native_refs();
     }
-    if !ENABLED.load(Ordering::Relaxed) || MOCK_MODE.load(Ordering::Relaxed) {
+    if !ENABLED.load(Ordering::Relaxed)
+        || MOCK_MODE.load(Ordering::Relaxed)
+        || crate::settings::hide_all_ingame_ui()
+        || crate::settings::streamer_mode()
+    {
         set_native_visible(false);
         return;
     }
@@ -2010,6 +2014,12 @@ unsafe fn poll_inner() {
 
     // Update native Unity UI Text locked directly to the energy bar.
     update_native_text(gptr, hptr);
+
+    // When native Unity text is active, the ImGui fallback isn't drawn — skip per-frame
+    // viewport/camera projection & FindObjectsOfType fallback work completely.
+    if NATIVE_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
 
     // Sample DialogManager.get_IsShowDialog() for modal dimming.
     let df = M_IS_DLG_FN.load(Ordering::Relaxed);

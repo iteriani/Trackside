@@ -97,6 +97,9 @@ pub(crate) fn button_name(this: *mut c_void) -> String {
         String::new()
     };
     if let Ok(mut m) = name_cache().lock() {
+        if m.len() >= 2048 {
+            m.clear();
+        }
         m.insert(key, name.clone());
     }
     // Diagnostic: log each distinct button name seen while the result window is
@@ -135,6 +138,7 @@ pub(crate) unsafe fn make_pointer_event() -> *mut c_void {
 }
 
 static CACHED_PTR_OFF: OnceLock<usize> = OnceLock::new();
+static K_UNITY_OBJECT: AtomicUsize = AtomicUsize::new(0);
 
 /// True iff `obj` is a plausible live `UnityEngine.Object` whose native C++ backing pointer
 /// (`m_CachedPtr`) is still non-null (not destroyed by Unity).
@@ -148,7 +152,13 @@ pub(crate) unsafe fn is_unity_alive(obj: *mut c_void) -> bool {
     if kp < 0x10000 || (kp & 7) != 0 {
         return false;
     }
-    let k_obj = il2cpp::class("UnityEngine.Object");
+    let mut k_obj = K_UNITY_OBJECT.load(Ordering::Relaxed) as il2cpp::Class;
+    if k_obj.is_null() {
+        k_obj = il2cpp::class("UnityEngine.Object");
+        if !k_obj.is_null() {
+            K_UNITY_OBJECT.store(k_obj as usize, Ordering::Relaxed);
+        }
+    }
     if !k_obj.is_null() && !il2cpp::object_is(obj, k_obj) {
         return false;
     }
