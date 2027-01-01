@@ -1780,18 +1780,6 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                 "Forced Race Schedule (Scoremaxxer)"
             },
         );
-        if cfg.mode == "parent_farmer"
-            && sweepy_toggle_row(
-                ui,
-                "##sw_pre_long_recov",
-                "Auto-buy Swinging Maestro / Corner Recovery before Long races (>=2500m)",
-                cfg.parent_config.auto_buy_pre_long_recovery,
-                w,
-            )
-        {
-            let nxt = !cfg.parent_config.auto_buy_pre_long_recovery;
-            update_config(|c| c.parent_config.auto_buy_pre_long_recovery = nxt, false, false);
-        }
 
         // Race Schedule Preset combo (defines the base race set)
         let cur_slug = cfg.parent_config.schedule_preset.as_str();

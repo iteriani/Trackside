@@ -192,10 +192,6 @@ pub struct ParentConfig {
     pub event_locks: BTreeMap<String, i32>,
     #[serde(default)]
     pub custom_presets: BTreeMap<String, CustomSchedulePreset>,
-    /// In Parent Farmer mode, auto-buy Swinging Maestro (200351) — or fallback Corner Recovery ○
-    /// (200352) — from the Skills screen right before entering a Long race (>= 2500m, e.g. Kikuka Sho,
-    /// Tenno Sho Spring, Arima Kinen).
-    pub auto_buy_pre_long_recovery: bool,
     /// In Parent Farmer mode, auto-buy hinted & affordable skills in `target_skills` once after
     /// each Inspiration (1st Inspiration T31+, 2nd Inspiration T55+), including prerequisite tiers.
     pub auto_buy_target_skills: bool,
@@ -211,7 +207,6 @@ impl Default for ParentConfig {
             target_skills: Vec::new(),
             event_locks: BTreeMap::new(),
             custom_presets: BTreeMap::new(),
-            auto_buy_pre_long_recovery: true,
             auto_buy_target_skills: true,
         }
     }
@@ -482,7 +477,6 @@ pub fn normalize_parent_config(raw: &ParentConfig) -> ParentConfig {
         target_skills,
         event_locks,
         custom_presets,
-        auto_buy_pre_long_recovery: raw.auto_buy_pre_long_recovery,
         auto_buy_target_skills: raw.auto_buy_target_skills,
     }
 }
@@ -3588,7 +3582,6 @@ fn run_decide_worker(
                     target_rank: *clock_limit as i32,
                 });
             }
-            maybe_trigger_pre_long_recovery_buy(&state_snapshot, turn, *pid, op, &cfg_now);
         }
     }
     maybe_trigger_parent_target_skills_buy(&state_snapshot, turn, &adv.action, &cfg_now);
@@ -3642,14 +3635,9 @@ fn run_decide_worker(
     push_log(log_line);
 }
 
-const SWINGING_MAESTRO_SKILL_ID: i32 = 200351;
-const CORNER_RECOVERY_SKILL_ID: i32 = 200352;
-const CORNER_RECOVERY_GROUP_ID: i32 = 20035;
-const CORNER_RECOVERY_BASE_SP: i32 = 170;
 const FAST_LEARNER_EFFECT_ID: i64 = 7;
-const LONG_RACE_MIN_DISTANCE: i64 = 2500;
 
-fn pre_long_effective_cost(base_cost: i32, hint_level: i32, fast_learner: bool) -> i32 {
+fn skill_effective_cost(base_cost: i32, hint_level: i32, fast_learner: bool) -> i32 {
     const HINT_DISCOUNTS: [f64; 6] = [0.0, 0.10, 0.20, 0.30, 0.35, 0.40];
     let lvl = hint_level.clamp(0, 5) as usize;
     let mut discount = HINT_DISCOUNTS[lvl];
@@ -3660,159 +3648,18 @@ fn pre_long_effective_cost(base_cost: i32, hint_level: i32, fast_learner: bool) 
     ((base_cost as f64) * mult + 1e-9).floor().max(0.0) as i32
 }
 
-/// Pure helper: right before a Long race (`>= 2500m`) in Parent Farmer mode, decide whether to
-/// auto-buy Swinging Maestro (`200351`) — with prerequisite Corner Recovery ○ (`200352`) if needed
-/// — or fall back to Corner Recovery ○ (`200352`) if Maestro hasn't popped yet or SP is short.
-pub(crate) fn plan_pre_long_recovery_skills(state: &J) -> Option<(Vec<i32>, String)> {
-    let ci = state.get("chara_info")?;
-    let sp = j_i64(ci.get("skill_point")) as i32;
-    if sp <= 0 {
-        return None;
-    }
-    let mut owned = std::collections::HashSet::<i32>::new();
-    if let Some(arr) = ci.get("skill_array").and_then(|v| v.as_array()) {
-        for s in arr {
-            let sid = j_i64(s.get("skill_id")) as i32;
-            if sid > 0 {
-                owned.insert(sid);
-            }
-        }
-    }
-    if owned.contains(&SWINGING_MAESTRO_SKILL_ID) {
-        return None;
-    }
-    let has_corner = owned.contains(&CORNER_RECOVERY_SKILL_ID);
-    let fast_learner = ci
-        .get("chara_effect_id_array")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().any(|x| j_i64(Some(x)) == FAST_LEARNER_EFFECT_ID))
-        .unwrap_or(false);
-
-    let mut maestro_tip_lv: Option<i32> = None;
-    let mut corner_tip_lv: Option<i32> = None;
-    if let Some(tips) = ci.get("skill_tips_array").and_then(|v| v.as_array()) {
-        for t in tips {
-            let gid = j_i64(t.get("group_id")) as i32;
-            if gid != CORNER_RECOVERY_GROUP_ID {
-                continue;
-            }
-            let rarity = j_i64(t.get("rarity")) as i32;
-            let lv = j_i64(t.get("level")) as i32;
-            if rarity == 2 {
-                maestro_tip_lv = Some(maestro_tip_lv.map_or(lv, |p| p.max(lv)));
-            } else if rarity == 1 {
-                corner_tip_lv = Some(corner_tip_lv.map_or(lv, |p| p.max(lv)));
-            }
-        }
-    }
-
-    let corner_cost = pre_long_effective_cost(
-        CORNER_RECOVERY_BASE_SP,
-        corner_tip_lv.unwrap_or(0),
-        fast_learner,
-    );
-    if let Some(m_lv) = maestro_tip_lv {
-        let maestro_cost = pre_long_effective_cost(CORNER_RECOVERY_BASE_SP, m_lv, fast_learner);
-        if has_corner {
-            if sp >= maestro_cost {
-                return Some((vec![SWINGING_MAESTRO_SKILL_ID], "Swinging Maestro".into()));
-            }
-            return None;
-        }
-        if sp >= corner_cost + maestro_cost {
-            return Some((
-                vec![CORNER_RECOVERY_SKILL_ID, SWINGING_MAESTRO_SKILL_ID],
-                "Corner Recovery ○ + Swinging Maestro".into(),
-            ));
-        }
-        if sp >= corner_cost {
-            return Some((
-                vec![CORNER_RECOVERY_SKILL_ID],
-                "Corner Recovery ○ (SP short for Maestro)".into(),
-            ));
-        }
-        return None;
-    }
-
-    // No Maestro hint yet: fall back to Corner Recovery ○ if hinted & unowned.
-    if !has_corner && corner_tip_lv.is_some() && sp >= corner_cost {
-        return Some((vec![CORNER_RECOVERY_SKILL_ID], "Corner Recovery ○".into()));
-    }
-    None
-}
-
-static LAST_PRE_LONG_BUY: OnceLock<Mutex<(i64, i64)>> = OnceLock::new();
-
-fn maybe_trigger_pre_long_recovery_buy(
-    state: &J,
-    turn: i64,
-    program_id: i64,
-    op: &str,
-    cfg: &SweepyConfig,
-) {
-    if cfg.mode != "parent_farmer"
-        || !cfg.parent_config.auto_buy_pre_long_recovery
-        || !autoplay::is_enabled()
-        || autoplay::has_active_loop_task()
-        || op == "race_resume_macro"
-        || program_id <= 0
-    {
-        return;
-    }
-    let playing_state = state
-        .get("chara_info")
-        .map(|c| j_i64(c.get("playing_state")))
-        .unwrap_or(0);
-    let has_event = state
-        .get("unchecked_event_array")
-        .and_then(|v| v.as_array())
-        .map(|a| !a.is_empty())
-        .unwrap_or(false);
-    if playing_state != 1 || has_event {
-        return;
-    }
-    let info = catalog().race_info(program_id);
-    if info.distance < LONG_RACE_MIN_DISTANCE {
-        return;
-    }
-    let sm_cid = state
-        .get("chara_info")
-        .map(|c| j_i64(c.get("single_mode_chara_id")))
-        .unwrap_or(0);
-    let key = (sm_cid, turn);
-    {
-        let mut g = LAST_PRE_LONG_BUY
-            .get_or_init(|| Mutex::new((0, 0)))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if *g == key {
-            return;
-        }
-        if let Some((picks, label)) = plan_pre_long_recovery_skills(state) {
-            *g = key;
-            autoplay::start_targeted_skill_buy(picks, label.clone());
-            push_log(format!(
-                "T{turn}: Pre-Long ({} {}m) — auto-buying {label}",
-                info.name, info.distance
-            ));
-        }
-    }
-}
-
-/// Pure planner: in Parent Farmer mode, immediately pick any hinted, unowned, affordable skills
-/// from `target_skills` (in priority order), automatically including prerequisite tiers (e.g.
-/// Fast-Paced -> Escape Artist, Front Runner Corners ○ -> ◎) and respecting `reserve_sp`.
+/// Pure planner: in Parent Farmer mode, pick any hinted, unowned, affordable skills from
+/// `target_skills` (in priority order), automatically including prerequisite tiers (e.g.
+/// Fast-Paced -> Escape Artist, Front Runner Corners ○ -> ◎).
 pub(crate) fn plan_parent_target_skills(
     state: &J,
     target_skills: &[i64],
-    reserve_sp: i32,
 ) -> Option<(Vec<i32>, String)> {
     if target_skills.is_empty() {
         return None;
     }
     let ci = state.get("chara_info")?;
-    let total_sp = j_i64(ci.get("skill_point")) as i32;
-    let mut avail_sp = total_sp - reserve_sp.max(0);
+    let mut avail_sp = j_i64(ci.get("skill_point")) as i32;
     if avail_sp <= 0 {
         return None;
     }
@@ -3899,7 +3746,7 @@ pub(crate) fn plan_parent_target_skills(
             .iter()
             .map(|e| {
                 let lv = tips_map.get(&(e.group_id, e.rarity)).copied().unwrap_or(0);
-                pre_long_effective_cost(e.base_cost, lv, fast_learner)
+                skill_effective_cost(e.base_cost, lv, fast_learner)
             })
             .collect();
         let full_cost: i32 = step_costs.iter().sum();
@@ -3996,37 +3843,6 @@ fn maybe_trigger_parent_target_skills_buy(
         return;
     }
     let sm_cid = j_i64(ci.get("single_mode_chara_id"));
-    {
-        let g = LAST_TARGET_SKILL_STAGE
-            .get_or_init(|| Mutex::new((0, 0)))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if g.0 == sm_cid && g.1 >= stage {
-            return;
-        }
-    }
-    // Keep a small SP buffer right before Kikuka Sho (T44) / Tenno Sho Spring (T56) if
-    // Pre-Long Recovery is enabled and we haven't bought Corner Recovery / Maestro yet.
-    let has_recovery = ci
-        .get("skill_array")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter().any(|s| {
-                matches!(
-                    j_i64(s.get("skill_id")) as i32,
-                    SWINGING_MAESTRO_SKILL_ID | CORNER_RECOVERY_SKILL_ID
-                )
-            })
-        })
-        .unwrap_or(false);
-    let reserve_sp = if cfg.parent_config.auto_buy_pre_long_recovery
-        && !has_recovery
-        && (36..=56).contains(&turn)
-    {
-        220
-    } else {
-        0
-    };
     // Mark this Inspiration stage done even if 0 skills are eligible right now, so we only
     // attempt once after 1st Inspiration (T31+) and once after 2nd Inspiration (T55+) — never
     // looping every turn.
@@ -4039,7 +3855,7 @@ fn maybe_trigger_parent_target_skills_buy(
     }
     *g = (sm_cid, stage);
     let Some((picks, label)) =
-        plan_parent_target_skills(state, &cfg.parent_config.target_skills, reserve_sp)
+        plan_parent_target_skills(state, &cfg.parent_config.target_skills)
     else {
         return;
     };
@@ -5414,86 +5230,6 @@ mod tests {
     }
 
     #[test]
-    fn pre_long_recovery_plans_maestro_and_corner_recovery_accurately() {
-        // 1) Already owns Swinging Maestro -> None
-        let st_owned = json!({
-            "chara_info": {
-                "skill_point": 800,
-                "skill_array": [{"skill_id": 200351}],
-                "skill_tips_array": [{"group_id": 20035, "rarity": 2, "level": 3}]
-            }
-        });
-        assert!(plan_pre_long_recovery_skills(&st_owned).is_none());
-
-        // 2) Maestro hint Lv1 (153 SP) + Corner unhinted (170 SP) = 323 SP -> buys [200352, 200351]
-        let st_both = json!({
-            "chara_info": {
-                "skill_point": 323,
-                "skill_array": [],
-                "skill_tips_array": [{"group_id": 20035, "rarity": 2, "level": 1}]
-            }
-        });
-        let (ids, lbl) = plan_pre_long_recovery_skills(&st_both).expect("both");
-        assert_eq!(ids, vec![200352, 200351]);
-        assert!(lbl.contains("Swinging Maestro"));
-
-        // 3) SP short for Maestro (200 SP < 323), covers Corner Recovery (170 SP) -> fallback [200352]
-        let st_short = json!({
-            "chara_info": {
-                "skill_point": 200,
-                "skill_array": [],
-                "skill_tips_array": [{"group_id": 20035, "rarity": 2, "level": 1}]
-            }
-        });
-        let (ids_s, _) = plan_pre_long_recovery_skills(&st_short).expect("corner fallback");
-        assert_eq!(ids_s, vec![200352]);
-
-        // 4) Already owns Corner Recovery + Maestro hint Lv3 (30%) + Fast Learner (10%) = 102 SP exact
-        let st_upgrade = json!({
-            "chara_info": {
-                "skill_point": 102,
-                "chara_effect_id_array": [7],
-                "skill_array": [{"skill_id": 200352}],
-                "skill_tips_array": [{"group_id": 20035, "rarity": 2, "level": 3}]
-            }
-        });
-        let (ids_u, _) = plan_pre_long_recovery_skills(&st_upgrade).expect("upgrade to maestro");
-        assert_eq!(ids_u, vec![200351]);
-
-        // 5) 101 SP is 1 SP short -> None
-        let st_101 = json!({
-            "chara_info": {
-                "skill_point": 101,
-                "chara_effect_id_array": [7],
-                "skill_array": [{"skill_id": 200352}],
-                "skill_tips_array": [{"group_id": 20035, "rarity": 2, "level": 3}]
-            }
-        });
-        assert!(plan_pre_long_recovery_skills(&st_101).is_none());
-
-        // 6) No Maestro hint yet, Corner Recovery hint Lv2 (136 SP) -> buys [200352]
-        let st_white = json!({
-            "chara_info": {
-                "skill_point": 136,
-                "skill_array": [],
-                "skill_tips_array": [{"group_id": 20035, "rarity": 1, "level": 2}]
-            }
-        });
-        let (ids_w, _) = plan_pre_long_recovery_skills(&st_white).expect("white corner");
-        assert_eq!(ids_w, vec![200352]);
-
-        // 7) No Maestro hint yet, already owns Corner Recovery -> None
-        let st_white_owned = json!({
-            "chara_info": {
-                "skill_point": 500,
-                "skill_array": [{"skill_id": 200352}],
-                "skill_tips_array": [{"group_id": 20035, "rarity": 1, "level": 2}]
-            }
-        });
-        assert!(plan_pre_long_recovery_skills(&st_white_owned).is_none());
-    }
-
-    #[test]
     fn effective_clock_limit_respects_real_goal_rank_and_gm_races() {
         // Ines Fujin T23 Asahi Hai F.S. is a Top-5 mandatory goal: finishing P2 must NOT trigger Alarm Clock.
         let ines_st = json!({ "chara_info": { "card_id": 103102 } });
@@ -5515,7 +5251,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_parent_target_skills_buys_hinted_targets_chains_and_respects_reserve() {
+    fn plan_parent_target_skills_buys_hinted_targets_and_chains() {
         let targets = vec![200541, 201251, 201611, 201651]; // Escape Artist, FR Corners ◎, Tail Held High, Slipstream
         // 1) Hinted Escape Artist (gold g=20054 r=2 lv1 = 162, Fast-Paced base=180 -> 342) + Tail Held High (g=20161 r=1 lv2 = 80)
         //    with 450 SP -> buys [200542, 200541, 201611]
@@ -5529,13 +5265,23 @@ mod tests {
                 ]
             }
         });
-        let (picks, lbl) = plan_parent_target_skills(&st, &targets, 0).expect("should plan targets");
+        let (picks, lbl) = plan_parent_target_skills(&st, &targets).expect("should plan targets");
         assert_eq!(picks, vec![200542, 200541, 201611]);
         assert!(lbl.contains("Escape Artist"));
 
-        // 2) Same state with 220 SP Maestro reserve (avail = 230 SP):
-        //    cannot afford full Escape Artist (342), buys prereq Fast-Paced (180), 50 SP left < 80 for Tail Held High.
-        let (picks_res, _) = plan_parent_target_skills(&st, &targets, 220).expect("should buy prereq");
+        // 2) Same hints with partial SP (230 SP): cannot afford full Escape Artist (342),
+        //    buys prereq Fast-Paced (180), 50 SP left < 80 for Tail Held High.
+        let st_partial = json!({
+            "chara_info": {
+                "skill_point": 230,
+                "skill_array": [],
+                "skill_tips_array": [
+                    {"group_id": 20054, "rarity": 2, "level": 1},
+                    {"group_id": 20161, "rarity": 1, "level": 2}
+                ]
+            }
+        });
+        let (picks_res, _) = plan_parent_target_skills(&st_partial, &targets).expect("should buy prereq");
         assert_eq!(picks_res, vec![200542]);
 
         // 3) Front Runner Corners ◎ (201251, g=20125, r=1) when ○ (201252) is already owned -> upgrades to [201251]
@@ -5546,7 +5292,7 @@ mod tests {
                 "skill_tips_array": [{"group_id": 20125, "rarity": 1, "level": 2}]
             }
         });
-        let (picks_dbl, _) = plan_parent_target_skills(&st_dbl, &targets, 0).expect("upgrade ◎");
+        let (picks_dbl, _) = plan_parent_target_skills(&st_dbl, &targets).expect("upgrade ◎");
         assert_eq!(picks_dbl, vec![201251]);
 
         // 4) Unhinted target skills must NOT trigger shop opens.
@@ -5557,7 +5303,7 @@ mod tests {
                 "skill_tips_array": []
             }
         });
-        assert!(plan_parent_target_skills(&st_unhinted, &targets, 0).is_none());
+        assert!(plan_parent_target_skills(&st_unhinted, &targets).is_none());
 
         // 5) Owning tier-3 Gold/evolved skill (e.g. 201253 above Front Runner Corners ◎)
         //    must suppress re-buying lower tiers 201252 / 201251!
@@ -5568,7 +5314,7 @@ mod tests {
                 "skill_tips_array": [{"group_id": 20125, "rarity": 1, "level": 3}]
             }
         });
-        assert!(plan_parent_target_skills(&st_t3, &[201252, 201251], 0).is_none());
+        assert!(plan_parent_target_skills(&st_t3, &[201252, 201251]).is_none());
 
         // 6) Post-Inspiration stage & clean Home action guards
         assert_eq!(post_inspiration_buy_stage(29), 0);

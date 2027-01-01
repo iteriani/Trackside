@@ -760,10 +760,6 @@ pub(crate) fn build_scrubbed_config_json(cfg: &SweepyConfig, env_gemini_key: boo
         obj.insert("has_api_key".into(), json!(has_coach_key));
         obj.insert("has_sweepy_api_key".into(), json!(has_sweepy_key));
         obj.insert(
-            "auto_buy_pre_long_recovery".into(),
-            json!(clean.parent_config.auto_buy_pre_long_recovery),
-        );
-        obj.insert(
             "auto_buy_target_skills".into(),
             json!(clean.parent_config.auto_buy_target_skills),
         );
@@ -1505,17 +1501,6 @@ pub(crate) fn apply_config_patch(cfg: &mut SweepyConfig, patch: &JsonMap<String,
     }
     if let Some(v) = patch.get("auto_buy_ramonu_skills").and_then(|v| v.as_bool()) {
         cfg.auto_buy_ramonu_skills = v;
-    }
-    if let Some(v) = patch
-        .get("auto_buy_pre_long_recovery")
-        .or_else(|| {
-            patch
-                .get("parent_config")
-                .and_then(|p| p.get("auto_buy_pre_long_recovery"))
-        })
-        .and_then(|v| v.as_bool())
-    {
-        cfg.parent_config.auto_buy_pre_long_recovery = v;
     }
     if let Some(v) = patch
         .get("auto_buy_target_skills")
