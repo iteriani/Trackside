@@ -874,6 +874,7 @@ pub fn pick_ramonu_skills(
     max_sp: i32,
     only_distance: &str,
     only_style: &str,
+    min_hint_level: i32,
 ) -> Vec<i32> {
     if target_total_velocity == 0 || max_sp <= 0 {
         return Vec::new();
@@ -881,6 +882,29 @@ pub fn pick_ramonu_skills(
     let Some(info) = chara_slot().lock().ok().and_then(|s| s.clone()) else {
         return Vec::new();
     };
+    pick_ramonu_skills_from_info(
+        &info,
+        offered_costs,
+        target_total_velocity,
+        max_sp,
+        only_distance,
+        only_style,
+        min_hint_level,
+    )
+}
+
+pub(crate) fn pick_ramonu_skills_from_info(
+    info: &CharaInfo,
+    offered_costs: &[(i32, i32)],
+    target_total_velocity: usize,
+    max_sp: i32,
+    only_distance: &str,
+    only_style: &str,
+    min_hint_level: i32,
+) -> Vec<i32> {
+    if target_total_velocity == 0 || max_sp <= 0 {
+        return Vec::new();
+    }
     let prefer_turf = info.proper_ground_turf >= info.proper_ground_dirt;
     let owned: HashSet<i32> = info.skill_array.iter().map(|s| s.skill_id).collect();
     let owned_vel = info
@@ -900,12 +924,17 @@ pub fn pick_ramonu_skills(
 
     let offered_set: HashSet<i32> = offered_costs.iter().map(|&(id, _)| id).collect();
     let cost_map: HashMap<i32, i32> = offered_costs.iter().copied().collect();
-    let (pool, _) = build_candidate_pool(&info, &offered_set);
+    let (pool, _) = build_candidate_pool(info, &offered_set);
 
     // Keep cheapest usable single-tier Velocity skill per chain group (1 click = 1 Ramonu stack!).
     let mut by_group: HashMap<i32, (i32, i32, i32)> = HashMap::new(); // gid -> (skill_id, cost, grade)
     for it in pool {
-        let sid = it.chain.first().map(|c| c.skill_id).unwrap_or(it.skill_id);
+        let first_step = it.chain.first();
+        let sid = first_step.map(|c| c.skill_id).unwrap_or(it.skill_id);
+        let first_hint = first_step.map(|c| c.hint_level).unwrap_or(it.hint_level);
+        if min_hint_level > 0 && first_hint < min_hint_level {
+            continue;
+        }
         if owned.contains(&sid)
             || it.grade <= 0
             || !is_velocity_skill(sid)
@@ -914,14 +943,20 @@ pub fn pick_ramonu_skills(
         {
             continue;
         }
-        if !ramonu_role_allowed(&it.role, only_distance, only_style, prefer_turf) {
+        let sid_role = if sid == it.skill_id {
+            it.role.as_str()
+        } else {
+            SKILL_ROLES.get(&sid.to_string()).map(String::as_str).unwrap_or("")
+        };
+        if !ramonu_role_allowed(sid_role, only_distance, only_style, prefer_turf) {
             continue;
         }
+        let default_cost = first_step.map(|c| c.cost).unwrap_or(it.cost);
         let cost = cost_map
             .get(&sid)
             .copied()
-            .or_else(|| cost_map.get(&it.skill_id).copied())
-            .unwrap_or(it.cost);
+            .or_else(|| if it.chain.len() <= 1 { cost_map.get(&it.skill_id).copied() } else { None })
+            .unwrap_or(default_cost);
         if cost <= 0 || cost > budget {
             continue;
         }
@@ -951,15 +986,38 @@ pub fn pick_ramonu_skills(
 /// Run the end-of-career knapsack optimizer synchronously for Sweepy Auto-Loop (`"optimal"` or
 /// `"parent_targets"` mode), excluding self-HP-draining skills (Full Throttle, Risky Business,
 /// Racing Spirit: Stamina, etc.) unless explicitly listed in `extra_must_buy`.
+/// When `min_hint_level > 0` (e.g. `3`), every skill step purchased must have at least
+/// `min_hint_level` hint discount.
 pub fn recommend_for_terminal(
     only_distance: &str,
     only_style: &str,
     preset_id: i32,
     extra_must_buy: &[i32],
+    min_hint_level: i32,
 ) -> Option<RecommendResult> {
     let info = chara_slot().lock().ok()?.clone()?;
     let offered_ids: HashSet<i32> = crate::skill_buyer::offered_skill_ids().into_iter().collect();
-    let (mut pool, budget) = build_candidate_pool(&info, &offered_ids);
+    Some(recommend_for_terminal_from_info(
+        &info,
+        &offered_ids,
+        only_distance,
+        only_style,
+        preset_id,
+        extra_must_buy,
+        min_hint_level,
+    ))
+}
+
+pub(crate) fn recommend_for_terminal_from_info(
+    info: &CharaInfo,
+    offered_ids: &HashSet<i32>,
+    only_distance: &str,
+    only_style: &str,
+    preset_id: i32,
+    extra_must_buy: &[i32],
+    min_hint_level: i32,
+) -> RecommendResult {
+    let (mut pool, budget) = build_candidate_pool(info, offered_ids);
     if !only_distance.is_empty() || !only_style.is_empty() {
         pool.retain(|it| skill_matches_filter(&it.role, only_distance, only_style));
     }
@@ -973,8 +1031,17 @@ pub fn recommend_for_terminal(
         explicit_groups.contains(&it.group_id)
             || (!is_auto_buy_excluded_group(it.group_id) && !is_auto_buy_excluded_skill(it.skill_id))
     });
-    let live_extra = pending_extra(&info, &crate::skill_buyer::live_selected_ids());
-    let current = compute_rating_breakdown(&info, live_extra);
+    if min_hint_level > 0 {
+        pool.retain(|it| {
+            if it.chain.is_empty() {
+                it.hint_level >= min_hint_level
+            } else {
+                it.chain.iter().all(|step| step.hint_level >= min_hint_level)
+            }
+        });
+    }
+    let live_extra = pending_extra(info, &crate::skill_buyer::live_selected_ids());
+    let current = compute_rating_breakdown(info, live_extra);
     let pool_size = pool.len();
     let mut forced = Vec::new();
     let mut spent = 0i32;
@@ -1012,8 +1079,8 @@ pub fn recommend_for_terminal(
     selected.sort_by_key(|it| (skill_disp_order(it.skill_id), it.skill_id));
     let total_spent = spent + dp_spent;
     let total_gain = grade + dp_gain;
-    let projected = compute_rating_breakdown(&info, live_extra + total_gain);
-    Some(RecommendResult {
+    let projected = compute_rating_breakdown(info, live_extra + total_gain);
+    RecommendResult {
         selected,
         skipped: Vec::new(),
         budget,
@@ -1024,7 +1091,7 @@ pub fn recommend_for_terminal(
         projected,
         must_buy,
         must_buy_unavailable: unavailable,
-    })
+    }
 }
 
 pub fn is_recommend_busy() -> bool {
@@ -2043,5 +2110,203 @@ mod auto_buy_tests {
         assert!(!ramonu_role_allowed("long/late", "long", "", true));
         assert!(ramonu_role_allowed("", "long", "", true));
         assert!(ramonu_role_allowed("long", "long", "", true));
+    }
+
+    fn test_chara(sp: i32, fast_learner: bool, owned: Vec<i32>, tips: Vec<(i32, i32, i32)>) -> CharaInfo {
+        CharaInfo {
+            skill_point: sp,
+            card_id: 100101,
+            talent_level: 1,
+            speed: 1000,
+            stamina: 900,
+            power: 900,
+            guts: 500,
+            wiz: 600,
+            proper_ground_turf: 7,
+            proper_ground_dirt: 1,
+            proper_distance_short: 2,
+            proper_distance_mile: 6,
+            proper_distance_middle: 7,
+            proper_distance_long: 7,
+            proper_running_style_nige: 7,
+            proper_running_style_senko: 7,
+            proper_running_style_sashi: 7,
+            proper_running_style_oikomi: 4,
+            skill_array: owned
+                .into_iter()
+                .map(|skill_id| OwnedSkill { skill_id, level: 1 })
+                .collect(),
+            skill_tips_array: tips
+                .into_iter()
+                .map(|(group_id, rarity, level)| SkillTip {
+                    group_id,
+                    rarity,
+                    level,
+                })
+                .collect(),
+            has_fast_learner: fast_learner,
+        }
+    }
+
+    #[test]
+    fn pick_ramonu_skills_enforces_min_hint_level_3_and_toggle_off() {
+        // Velocity skills (generic, no style restriction):
+        //   200332 (g=20033, r=1) Corner Adept ○
+        //   201611 (g=20161, r=1) Tail Held High
+        //   201651 (g=20165, r=1) Slipstream
+        //   201661 (g=20166, r=1) Playtime's Over!
+        //   200462 (g=20046, r=1) Ramp Up
+        //   200362 (g=20036, r=1) Straightaway Adept
+        for sid in [200332, 201611, 201651, 201661, 200462, 200362] {
+            assert!(is_velocity_skill(sid), "expected {sid} to be velocity");
+        }
+
+        let info = test_chara(
+            1500,
+            true, // Fast Learner MUST NOT allow Lv2 to sneak past Hint Lv3+!
+            vec![],
+            vec![
+                (20161, 1, 1), // Lv1 -> reject when min_hint=3
+                (20165, 1, 2), // Lv2 (+FL = 30% off) -> STILL reject when min_hint=3
+                (20166, 1, 3), // Lv3 -> accept
+                (20036, 1, 4), // Lv4 -> accept
+                (20046, 1, 5), // Lv5 -> accept
+            ],
+        );
+        // Also offer an unhinted velocity skill (Lv0) directly in offered_costs
+        let offered = vec![
+            (200332, 80),  // Lv0 (cheapest!) -> must NOT be bought when min_hint=3
+            (201611, 90),  // Lv1
+            (201651, 95),  // Lv2
+            (201661, 110), // Lv3
+            (200362, 112), // Lv4
+            (200462, 115), // Lv5
+        ];
+
+        // Hint Lv3+ ON: ONLY buys Lv3 (201661), Lv4 (200362), and Lv5 (200462)
+        let picks_lv3 = pick_ramonu_skills_from_info(&info, &offered, 5, 1500, "", "", 3);
+        assert_eq!(picks_lv3, vec![201661, 200362, 200462], "expected only Lv3+ velocity skills");
+        assert!(!picks_lv3.contains(&200332), "must never buy Lv0 skill");
+        assert!(!picks_lv3.contains(&201611), "must never buy Lv1 skill");
+        assert!(!picks_lv3.contains(&201651), "must never buy Lv2 skill even with Fast Learner");
+
+        // Respects max_sp cap while still enforcing Hint Lv3+ (225 SP fits 110+112=222, not +115)
+        let picks_capped = pick_ramonu_skills_from_info(&info, &offered, 5, 225, "", "", 3);
+        assert_eq!(picks_capped, vec![201661, 200362]);
+
+        // Hint Lv3+ OFF (min_hint_level = 0): buys 5 cheapest velocity skills including Lv0/1/2
+        let picks_off = pick_ramonu_skills_from_info(&info, &offered, 5, 1500, "", "", 0);
+        assert_eq!(picks_off.len(), 5, "toggle OFF should buy 5 velocity skills, got {picks_off:?}");
+        assert!(picks_off.contains(&200332));
+        assert!(picks_off.contains(&201611));
+        assert!(picks_off.contains(&201651));
+    }
+
+    #[test]
+    fn recommend_for_terminal_enforces_min_hint_level_3_chains_and_must_buy() {
+        // 1) Mixed hints:
+        //    - Tail Held High (201611, g=20161, r=1): Lv2 -> REJECT
+        //    - Slipstream (201651, g=20165, r=1): Lv3 -> ACCEPT
+        //    - Fast-Paced (200542, g=20054, r=1): Lv2 + Escape Artist (200541, r=2): Lv4 -> REJECT BOTH!
+        //    - Unhinted offered skill 201601 (g=20160, r=1, Lv0) -> REJECT
+        let info = test_chara(
+            2000,
+            true, // Fast Learner still cannot bypass Lv3 requirement
+            vec![],
+            vec![
+                (20161, 1, 2),
+                (20165, 1, 3),
+                (20054, 1, 2),
+                (20054, 2, 4),
+            ],
+        );
+        let offered: HashSet<i32> = [201611, 201651, 200542, 200541, 201601].into_iter().collect();
+
+        // Hint Lv3+ ON with extra_must_buy containing Lv2 Tail Held High + Lv4/Lv2 Escape Artist + Lv3 Slipstream
+        let res_lv3 = recommend_for_terminal_from_info(
+            &info,
+            &offered,
+            "",
+            "",
+            -1,
+            &[201611, 200541, 201651],
+            3,
+        );
+        let ids_lv3 = res_lv3.apply_ids();
+        assert_eq!(ids_lv3, vec![201651], "only Lv3 Slipstream may be bought, got {ids_lv3:?}");
+        assert!(res_lv3.must_buy_unavailable.contains(&201611));
+        assert!(res_lv3.must_buy_unavailable.contains(&200541));
+
+        // 2) White prereq Lv3 + Gold Lv2: ONLY white prereq (200542) may be bought, NEVER Lv2 gold (200541)!
+        let info_w3_g2 = test_chara(
+            2000,
+            false,
+            vec![],
+            vec![(20054, 1, 3), (20054, 2, 2)],
+        );
+        let res_w3_g2 = recommend_for_terminal_from_info(
+            &info_w3_g2,
+            &[200542, 200541].into_iter().collect(),
+            "",
+            "",
+            -1,
+            &[200541],
+            3,
+        );
+        let ids_w3_g2 = res_w3_g2.apply_ids();
+        assert!(ids_w3_g2.contains(&200542), "Lv3 white prereq should be bought");
+        assert!(!ids_w3_g2.contains(&200541), "Lv2 gold MUST NOT be bought");
+
+        // 3) Both White (Lv3) and Gold (Lv3): full chain [200542, 200541] IS bought!
+        let info_both3 = test_chara(
+            2000,
+            false,
+            vec![],
+            vec![(20054, 1, 3), (20054, 2, 3)],
+        );
+        let res_both3 = recommend_for_terminal_from_info(
+            &info_both3,
+            &[200542, 200541].into_iter().collect(),
+            "",
+            "",
+            -1,
+            &[200541],
+            3,
+        );
+        assert_eq!(res_both3.apply_ids(), vec![200542, 200541]);
+
+        // 4) White already owned + Gold Lv3 -> buys ONLY [200541]!
+        let info_owned_w = test_chara(
+            2000,
+            false,
+            vec![200542],
+            vec![(20054, 2, 3)],
+        );
+        let res_owned_w = recommend_for_terminal_from_info(
+            &info_owned_w,
+            &[200541].into_iter().collect(),
+            "",
+            "",
+            -1,
+            &[200541],
+            3,
+        );
+        assert_eq!(res_owned_w.apply_ids(), vec![200541]);
+
+        // 5) Toggle OFF (min_hint_level = 0): buys Lv0/Lv2 skills + Escape Artist chain normally!
+        let res_off = recommend_for_terminal_from_info(
+            &info,
+            &offered,
+            "",
+            "",
+            -1,
+            &[201611, 200541, 201651],
+            0,
+        );
+        let ids_off = res_off.apply_ids();
+        assert!(ids_off.contains(&201611));
+        assert!(ids_off.contains(&201651));
+        assert!(ids_off.contains(&200542));
+        assert!(ids_off.contains(&200541));
     }
 }

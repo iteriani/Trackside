@@ -1570,6 +1570,9 @@ pub(crate) fn apply_config_patch(cfg: &mut SweepyConfig, patch: &JsonMap<String,
     if let Some(v) = patch.get("auto_buy_ramonu_skills").and_then(|v| v.as_bool()) {
         cfg.auto_buy_ramonu_skills = v;
     }
+    if let Some(v) = patch.get("auto_buy_min_hint_lvl3").and_then(|v| v.as_bool()) {
+        cfg.auto_buy_min_hint_lvl3 = v;
+    }
     if let Some(v) = patch
         .get("auto_buy_target_skills")
         .or_else(|| {
@@ -2713,6 +2716,40 @@ mod tests {
         assert!(
             WEB_UI_HTML.contains("window.close()"),
             "web_ui.html should also attempt window.close() after game server disconnects"
+        );
+    }
+
+    #[test]
+    fn auto_buy_min_hint_lvl3_toggle_wires_through_patch_state_and_html() {
+        let mut cfg = SweepyConfig::default();
+        assert!(cfg.auto_buy_min_hint_lvl3);
+
+        // Toggle OFF via config patch
+        let patch_off = json!({ "auto_buy_min_hint_lvl3": false })
+            .as_object()
+            .unwrap()
+            .clone();
+        let out_off = apply_config_patch(&mut cfg, &patch_off);
+        assert_eq!(out_off, PatchOutcome::default());
+        assert!(!cfg.auto_buy_min_hint_lvl3);
+        let state_off = build_scrubbed_config_json(&cfg, false);
+        assert_eq!(state_off["auto_buy_min_hint_lvl3"], json!(false));
+
+        // Toggle back ON via config patch
+        let patch_on = json!({ "auto_buy_min_hint_lvl3": true })
+            .as_object()
+            .unwrap()
+            .clone();
+        let out_on = apply_config_patch(&mut cfg, &patch_on);
+        assert_eq!(out_on, PatchOutcome::default());
+        assert!(cfg.auto_buy_min_hint_lvl3);
+        let state_on = build_scrubbed_config_json(&cfg, false);
+        assert_eq!(state_on["auto_buy_min_hint_lvl3"], json!(true));
+
+        // Pop-out HTML exposes the toggle button wired to data-cfg="auto_buy_min_hint_lvl3"
+        assert!(
+            WEB_UI_HTML.contains(r#"data-cfg="auto_buy_min_hint_lvl3""#),
+            "Pop-out HTML must include toggle for auto_buy_min_hint_lvl3"
         );
     }
 }

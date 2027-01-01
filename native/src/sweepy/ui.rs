@@ -973,6 +973,16 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
     ) {
         if sweepy_toggle_row(
             ui,
+            "##sw_autobuy_hint3",
+            "Only auto-buy skills with Hint Lv3+ (>=30% off)",
+            cfg.auto_buy_min_hint_lvl3,
+            w,
+        ) {
+            let nxt = !cfg.auto_buy_min_hint_lvl3;
+            update_config(|c| c.auto_buy_min_hint_lvl3 = nxt, false, false);
+        }
+        if sweepy_toggle_row(
+            ui,
             "##sw_ramonu_auto",
             "Auto-buy cheap Velocity skills after First Inspo (Ramonu unique)",
             cfg.auto_buy_ramonu_skills,
@@ -2329,10 +2339,15 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                     update_config(|c| c.parent_config.target_skills.clear(), true, false);
                 }
             }
+            let ts_buy_lbl = if cfg.auto_buy_min_hint_lvl3 {
+                "Auto-buy Target Skills after each Inspiration (T31 / T55, Hint Lv3+)"
+            } else {
+                "Auto-buy Target Skills after each Inspiration (T31 / T55)"
+            };
             if sweepy_toggle_row(
                 ui,
                 "##sw_buy_targets",
-                "Auto-buy Target Skills after each Inspiration (T31 / T55)",
+                ts_buy_lbl,
                 cfg.parent_config.auto_buy_target_skills,
                 w,
             ) {

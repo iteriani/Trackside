@@ -239,6 +239,9 @@ pub struct SweepyConfig {
     pub autoplay_delay_ms: u64,
     // Mid-run Ramonu skill auto-buy + Full Same-Parent Auto-Loop (all opt-in, default OFF)
     pub auto_buy_ramonu_skills: bool,
+    /// When true (default), mid-career auto-buy skills (Target Skills & Ramonu Velocity) only
+    /// buy skills with Hint Lv3 or higher (>= 30% hint discount). Toggleable in Auto-Buy Skills UI.
+    pub auto_buy_min_hint_lvl3: bool,
     pub ramonu_skill_count: u32,
     pub ramonu_max_sp: i32,
     pub ramonu_distance_filter: String, // "long" | "medium" | "mile" | "sprint" | ""
@@ -292,6 +295,7 @@ impl Default for SweepyConfig {
             autoplay_dry_run: false,
             autoplay_delay_ms: 650,
             auto_buy_ramonu_skills: false,
+            auto_buy_min_hint_lvl3: true,
             ramonu_skill_count: 5,
             ramonu_max_sp: 900,
             ramonu_distance_filter: "long".into(),
@@ -3682,12 +3686,26 @@ fn skill_effective_cost(base_cost: i32, hint_level: i32, fast_learner: bool) -> 
     ((base_cost as f64) * mult + 1e-9).floor().max(0.0) as i32
 }
 
+pub(crate) const AUTO_BUY_MIN_HINT_LVL: i32 = 3;
+
+/// Minimum hint level required for mid-career auto-buy skills (`3` when toggle is ON, `0` when OFF).
+pub(crate) fn auto_buy_min_hint_level(cfg: &SweepyConfig) -> i32 {
+    if cfg.auto_buy_min_hint_lvl3 {
+        AUTO_BUY_MIN_HINT_LVL
+    } else {
+        0
+    }
+}
+
 /// Pure planner: in Parent Farmer mode, pick any hinted, unowned, affordable skills from
 /// `target_skills` (in priority order), automatically including prerequisite tiers (e.g.
 /// Fast-Paced -> Escape Artist, Front Runner Corners ○ -> ◎).
+/// When `min_hint_level > 0` (e.g. `3`), every skill step purchased must have a hint level of at
+/// least `min_hint_level` in `skill_tips_array`.
 pub(crate) fn plan_parent_target_skills(
     state: &J,
     target_skills: &[i64],
+    min_hint_level: i32,
 ) -> Option<(Vec<i32>, String)> {
     if target_skills.is_empty() {
         return None;
@@ -3762,8 +3780,12 @@ pub(crate) fn plan_parent_target_skills(
         if cur_tier >= entry.tier {
             continue;
         }
-        // Only buy skills explicitly hinted in this run so locked awakening innates never stall.
-        if !tips_map.contains_key(&(entry.group_id, entry.rarity)) {
+        // Only buy skills explicitly hinted in this run so locked awakening innates never stall,
+        // and enforce `min_hint_level` (e.g. Hint Lv3+) when enabled.
+        let Some(&target_hint_lv) = tips_map.get(&(entry.group_id, entry.rarity)) else {
+            continue;
+        };
+        if target_hint_lv < min_hint_level {
             continue;
         }
         // Collect prerequisite tiers from `cur_tier + 1` up to `entry.tier` within the group.
@@ -3776,16 +3798,20 @@ pub(crate) fn plan_parent_target_skills(
         if chain.is_empty() || !chain.iter().any(|e| e.skill_id == sid) {
             continue;
         }
+        let step_hints: Vec<i32> = chain
+            .iter()
+            .map(|e| tips_map.get(&(e.group_id, e.rarity)).copied().unwrap_or(0))
+            .collect();
         let step_costs: Vec<i32> = chain
             .iter()
-            .map(|e| {
-                let lv = tips_map.get(&(e.group_id, e.rarity)).copied().unwrap_or(0);
-                skill_effective_cost(e.base_cost, lv, fast_learner)
-            })
+            .zip(step_hints.iter())
+            .map(|(e, &lv)| skill_effective_cost(e.base_cost, lv, fast_learner))
             .collect();
         let full_cost: i32 = step_costs.iter().sum();
+        let all_steps_meet_hint = min_hint_level <= 0
+            || step_hints.iter().all(|&lv| lv >= min_hint_level);
 
-        if avail_sp >= full_cost {
+        if avail_sp >= full_cost && all_steps_meet_hint {
             avail_sp -= full_cost;
             for e in &chain {
                 if seen_picks.insert(e.skill_id) {
@@ -3794,8 +3820,12 @@ pub(crate) fn plan_parent_target_skills(
             }
             owned_max_tier.insert(entry.group_id, entry.tier);
             labels.push(cat.skill_name(sid as i64));
-        } else if chain.len() > 1 && avail_sp >= step_costs[0] {
-            // Buy the prerequisite white/○ tier now if affordable while waiting for gold/◎ SP.
+        } else if chain.len() > 1
+            && avail_sp >= step_costs[0]
+            && (min_hint_level <= 0 || step_hints[0] >= min_hint_level)
+        {
+            // Buy the prerequisite white/○ tier now if affordable (and meets hint threshold)
+            // while waiting for gold/◎ SP.
             let first = chain[0];
             if !owned_ids.contains(&first.skill_id) && seen_picks.insert(first.skill_id) {
                 avail_sp -= step_costs[0];
@@ -3888,15 +3918,21 @@ fn maybe_trigger_parent_target_skills_buy(
         return;
     }
     *g = (sm_cid, stage);
+    let min_hint = auto_buy_min_hint_level(cfg);
     let Some((picks, label)) =
-        plan_parent_target_skills(state, &cfg.parent_config.target_skills)
+        plan_parent_target_skills(state, &cfg.parent_config.target_skills, min_hint)
     else {
         return;
     };
     let stage_lbl = if stage == 1 { "Post-1st Inspo" } else { "Post-2nd Inspo" };
+    let hint_tag = if min_hint > 0 {
+        format!(", Hint Lv{min_hint}+")
+    } else {
+        String::new()
+    };
     autoplay::start_targeted_skill_buy(picks, label.clone());
     push_log(format!(
-        "T{turn}: Target Skills ({stage_lbl}) — auto-buying {label}"
+        "T{turn}: Target Skills ({stage_lbl}{hint_tag}) — auto-buying {label}"
     ));
 }
 
@@ -5287,8 +5323,8 @@ mod tests {
     #[test]
     fn plan_parent_target_skills_buys_hinted_targets_and_chains() {
         let targets = vec![200541, 201251, 201611, 201651]; // Escape Artist, FR Corners ◎, Tail Held High, Slipstream
-        // 1) Hinted Escape Artist (gold g=20054 r=2 lv1 = 162, Fast-Paced base=180 -> 342) + Tail Held High (g=20161 r=1 lv2 = 80)
-        //    with 450 SP -> buys [200542, 200541, 201611]
+        // 1) Toggle OFF (min_hint_level = 0): Hinted Escape Artist (gold g=20054 r=2 lv1 = 162, Fast-Paced base=180 -> 342)
+        //    + Tail Held High (g=20161 r=1 lv2 = 80) with 450 SP -> buys [200542, 200541, 201611]
         let st = json!({
             "chara_info": {
                 "skill_point": 450,
@@ -5299,7 +5335,7 @@ mod tests {
                 ]
             }
         });
-        let (picks, lbl) = plan_parent_target_skills(&st, &targets).expect("should plan targets");
+        let (picks, lbl) = plan_parent_target_skills(&st, &targets, 0).expect("should plan targets");
         assert_eq!(picks, vec![200542, 200541, 201611]);
         assert!(lbl.contains("Escape Artist"));
 
@@ -5315,7 +5351,7 @@ mod tests {
                 ]
             }
         });
-        let (picks_res, _) = plan_parent_target_skills(&st_partial, &targets).expect("should buy prereq");
+        let (picks_res, _) = plan_parent_target_skills(&st_partial, &targets, 0).expect("should buy prereq");
         assert_eq!(picks_res, vec![200542]);
 
         // 3) Front Runner Corners ◎ (201251, g=20125, r=1) when ○ (201252) is already owned -> upgrades to [201251]
@@ -5326,7 +5362,7 @@ mod tests {
                 "skill_tips_array": [{"group_id": 20125, "rarity": 1, "level": 2}]
             }
         });
-        let (picks_dbl, _) = plan_parent_target_skills(&st_dbl, &targets).expect("upgrade ◎");
+        let (picks_dbl, _) = plan_parent_target_skills(&st_dbl, &targets, 0).expect("upgrade ◎");
         assert_eq!(picks_dbl, vec![201251]);
 
         // 4) Unhinted target skills must NOT trigger shop opens.
@@ -5337,7 +5373,7 @@ mod tests {
                 "skill_tips_array": []
             }
         });
-        assert!(plan_parent_target_skills(&st_unhinted, &targets).is_none());
+        assert!(plan_parent_target_skills(&st_unhinted, &targets, 0).is_none());
 
         // 5) Owning tier-3 Gold/evolved skill (e.g. 201253 above Front Runner Corners ◎)
         //    must suppress re-buying lower tiers 201252 / 201251!
@@ -5348,7 +5384,7 @@ mod tests {
                 "skill_tips_array": [{"group_id": 20125, "rarity": 1, "level": 3}]
             }
         });
-        assert!(plan_parent_target_skills(&st_t3, &[201252, 201251]).is_none());
+        assert!(plan_parent_target_skills(&st_t3, &[201252, 201251], AUTO_BUY_MIN_HINT_LVL).is_none());
 
         // 6) Post-Inspiration stage & clean Home action guards
         assert_eq!(post_inspiration_buy_stage(29), 0);
@@ -5391,5 +5427,187 @@ mod tests {
                 assert!(e.tier > 0 && e.base_cost > 0, "invalid preset skill {sid}");
             }
         }
+    }
+
+    #[test]
+    fn auto_buy_min_hint_lvl3_enforces_hint_threshold_across_all_edge_cases() {
+        let targets = vec![200541, 201251, 201611, 201651]; // Escape Artist, FR Corners ◎, Tail Held High, Slipstream
+
+        // 1) Default config enables Hint Lv3+ gate; toggling OFF drops threshold to 0;
+        //    missing JSON key defaults to true, explicit false loads false.
+        let def = SweepyConfig::default();
+        assert!(def.auto_buy_min_hint_lvl3);
+        assert_eq!(auto_buy_min_hint_level(&def), 3);
+        let mut off = def.clone();
+        off.auto_buy_min_hint_lvl3 = false;
+        assert_eq!(auto_buy_min_hint_level(&off), 0);
+        let missing_key: SweepyConfig = serde_json::from_str("{}").expect("empty cfg");
+        assert!(missing_key.auto_buy_min_hint_lvl3);
+        let explicit_false: SweepyConfig =
+            serde_json::from_str(r#"{"auto_buy_min_hint_lvl3":false}"#).expect("false cfg");
+        assert!(!explicit_false.auto_buy_min_hint_lvl3);
+
+        // 2) Rejects Lv0, Lv1, Lv2 — EVEN WITH Fast Learner (effect id 7, which adds +10% discount to 30% total!)
+        let st_low = json!({
+            "chara_info": {
+                "skill_point": 1200,
+                "chara_effect_id_array": [7],
+                "skill_array": [],
+                "skill_tips_array": [
+                    {"group_id": 20161, "rarity": 1, "level": 0},
+                    {"group_id": 20165, "rarity": 1, "level": 1},
+                    {"group_id": 20125, "rarity": 1, "level": 2}
+                ]
+            }
+        });
+        assert!(
+            plan_parent_target_skills(&st_low, &targets, AUTO_BUY_MIN_HINT_LVL).is_none(),
+            "must NEVER buy Lv0/Lv1/Lv2 skills when Hint Lv3+ is enabled (even with Fast Learner)"
+        );
+        // Same state with toggle OFF (min_hint_level = 0) buys them!
+        let (picks_off, _) = plan_parent_target_skills(&st_low, &targets, 0).expect("toggle OFF buys Lv0-2");
+        assert!(picks_off.contains(&201611) && picks_off.contains(&201651));
+
+        // 3) Accepts Lv3, Lv4, Lv5 and skips Lv2 in the same run.
+        let st_mixed = json!({
+            "chara_info": {
+                "skill_point": 1200,
+                "skill_array": [],
+                "skill_tips_array": [
+                    {"group_id": 20161, "rarity": 1, "level": 3}, // Tail Held High -> PASS
+                    {"group_id": 20165, "rarity": 1, "level": 4}, // Slipstream -> PASS
+                    {"group_id": 20125, "rarity": 1, "level": 2}  // FR Corners -> REJECT
+                ]
+            }
+        });
+        let (picks_mixed, _) =
+            plan_parent_target_skills(&st_mixed, &targets, AUTO_BUY_MIN_HINT_LVL).expect("Lv3/4 pass");
+        assert_eq!(picks_mixed, vec![201611, 201651]);
+
+        // Lv5 passes as well
+        let st_lv5 = json!({
+            "chara_info": {
+                "skill_point": 500,
+                "skill_array": [],
+                "skill_tips_array": [{"group_id": 20161, "rarity": 1, "level": 5}]
+            }
+        });
+        let (picks_lv5, _) =
+            plan_parent_target_skills(&st_lv5, &[201611], AUTO_BUY_MIN_HINT_LVL).expect("Lv5 pass");
+        assert_eq!(picks_lv5, vec![201611]);
+
+        // 4) 2-tier white -> gold chain (Fast-Paced 200542 -> Escape Artist 200541):
+        //    a) Gold is Lv3, White prereq is only Lv2 (unowned) -> MUST reject BOTH (never sneak-buy Lv2 prereq!)
+        let st_gold3_white2 = json!({
+            "chara_info": {
+                "skill_point": 900,
+                "skill_array": [],
+                "skill_tips_array": [
+                    {"group_id": 20054, "rarity": 1, "level": 2},
+                    {"group_id": 20054, "rarity": 2, "level": 3}
+                ]
+            }
+        });
+        assert!(
+            plan_parent_target_skills(&st_gold3_white2, &[200541], AUTO_BUY_MIN_HINT_LVL).is_none(),
+            "must NOT buy Lv2 prereq white skill to reach Lv3 gold"
+        );
+
+        //    b) Gold is Lv3, White prereq is unhinted -> MUST reject BOTH
+        let st_gold3_white0 = json!({
+            "chara_info": {
+                "skill_point": 900,
+                "skill_array": [],
+                "skill_tips_array": [
+                    {"group_id": 20054, "rarity": 2, "level": 3}
+                ]
+            }
+        });
+        assert!(
+            plan_parent_target_skills(&st_gold3_white0, &[200541], AUTO_BUY_MIN_HINT_LVL).is_none(),
+            "must NOT buy unhinted white prereq to reach Lv3 gold"
+        );
+
+        //    c) BOTH White (Lv3) and Gold (Lv3) -> buys full chain [200542, 200541]
+        let st_both3 = json!({
+            "chara_info": {
+                "skill_point": 900,
+                "skill_array": [],
+                "skill_tips_array": [
+                    {"group_id": 20054, "rarity": 1, "level": 3},
+                    {"group_id": 20054, "rarity": 2, "level": 3}
+                ]
+            }
+        });
+        let (picks_both3, _) =
+            plan_parent_target_skills(&st_both3, &[200541], AUTO_BUY_MIN_HINT_LVL).expect("both Lv3");
+        assert_eq!(picks_both3, vec![200542, 200541]);
+
+        //    d) Both White (Lv3) and Gold (Lv3), partial SP (140 SP -> covers discounted Fast-Paced 126 SP only) -> buys [200542]
+        let st_both3_partial = json!({
+            "chara_info": {
+                "skill_point": 140,
+                "skill_array": [],
+                "skill_tips_array": [
+                    {"group_id": 20054, "rarity": 1, "level": 3},
+                    {"group_id": 20054, "rarity": 2, "level": 3}
+                ]
+            }
+        });
+        let (picks_part3, _) =
+            plan_parent_target_skills(&st_both3_partial, &[200541], AUTO_BUY_MIN_HINT_LVL)
+                .expect("partial Lv3 white");
+        assert_eq!(picks_part3, vec![200542]);
+
+        //    e) White prereq ALREADY OWNED + Gold Lv3 (even with no white tip) -> buys [200541]
+        let st_owned_w_gold3 = json!({
+            "chara_info": {
+                "skill_point": 400,
+                "skill_array": [{"skill_id": 200542}],
+                "skill_tips_array": [
+                    {"group_id": 20054, "rarity": 2, "level": 3}
+                ]
+            }
+        });
+        let (picks_g3, _) =
+            plan_parent_target_skills(&st_owned_w_gold3, &[200541], AUTO_BUY_MIN_HINT_LVL)
+                .expect("owned white + Lv3 gold");
+        assert_eq!(picks_g3, vec![200541]);
+
+        // 5) Same-rarity ○ -> ◎ (Front Runner Corners 201252 -> 201251): Lv2 rejected even when ○ owned; Lv3 buys upgrade!
+        let st_dbl_lv2 = json!({
+            "chara_info": {
+                "skill_point": 300,
+                "skill_array": [{"skill_id": 201252}],
+                "skill_tips_array": [{"group_id": 20125, "rarity": 1, "level": 2}]
+            }
+        });
+        assert!(plan_parent_target_skills(&st_dbl_lv2, &[201251], AUTO_BUY_MIN_HINT_LVL).is_none());
+
+        let st_dbl_lv3 = json!({
+            "chara_info": {
+                "skill_point": 300,
+                "skill_array": [{"skill_id": 201252}],
+                "skill_tips_array": [{"group_id": 20125, "rarity": 1, "level": 3}]
+            }
+        });
+        let (picks_dbl3, _) =
+            plan_parent_target_skills(&st_dbl_lv3, &[201251], AUTO_BUY_MIN_HINT_LVL).expect("Lv3 ◎");
+        assert_eq!(picks_dbl3, vec![201251]);
+
+        // 6) Duplicate tips for same (group_id, rarity) take max level: [lv=1, lv=4] -> max 4 >= 3 -> passes!
+        let st_dup_tips = json!({
+            "chara_info": {
+                "skill_point": 400,
+                "skill_array": [],
+                "skill_tips_array": [
+                    {"group_id": 20161, "rarity": 1, "level": 1},
+                    {"group_id": 20161, "rarity": 1, "level": 4}
+                ]
+            }
+        });
+        let (picks_dup, _) =
+            plan_parent_target_skills(&st_dup_tips, &[201611], AUTO_BUY_MIN_HINT_LVL).expect("max tip lv4");
+        assert_eq!(picks_dup, vec![201611]);
     }
 }

@@ -1693,12 +1693,14 @@ unsafe fn step_skill_buy_subflow(
                         _ => String::new(),
                     }
                 };
+                let min_hint = crate::sweepy::auto_buy_min_hint_level(&get_config());
                 crate::skill_advisor::pick_ramonu_skills(
                     &costs,
                     target_count,
                     max_sp,
                     ramonu_dist,
                     &ramonu_style,
+                    min_hint,
                 )
             } else {
                 let cfg = get_config();
@@ -1710,7 +1712,8 @@ unsafe fn step_skill_buy_subflow(
                 } else {
                     Vec::new()
                 };
-                crate::skill_advisor::recommend_for_terminal(&dist, &style, preset, &extra)
+                let min_hint = crate::sweepy::auto_buy_min_hint_level(&cfg);
+                crate::skill_advisor::recommend_for_terminal(&dist, &style, preset, &extra, min_hint)
                     .map(|r| r.apply_ids())
                     .unwrap_or_default()
             };
