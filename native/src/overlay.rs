@@ -14,7 +14,6 @@ use hudhook::{ImguiRenderLoop, TextureLoader};
 
 use std::time::Instant;
 
-use crate::data::GameState;
 use crate::ipc;
 
 // ── Heaven palette (RGBA 0..1) — muted slate-violet, softened from the original neon theme ──
@@ -505,8 +504,6 @@ pub struct HeavenOverlay {
     fps_on: bool,
     fps_val: i32,
     unfocused_fps_val: i32,
-    energy_pos: [f32; 2],
-    energy_dirty: bool,
     last_frame: Option<Instant>,
     fps_display: f32, // true FPS = frames counted per real-time window (no smoothing)
     fps_frames: u32,  // frames counted in the current window
@@ -618,7 +615,6 @@ impl HeavenOverlay {
         // Activate the persisted silk theme (or roll a random one) before the first frame.
         crate::theme::apply_from_settings();
         let cur = crate::performance::fps::current();
-        let (ex, ey) = crate::settings::energy_pos();
         // Preview host: TRACKSIDE_PREVIEW_OPEN=<tab name> starts with the menu open on that tab, so
         // a capture needs no clicking. Inert in-game (the var is never set there).
         let preview_open = std::env::var("TRACKSIDE_PREVIEW_OPEN").ok().filter(|s| !s.is_empty());
@@ -637,8 +633,6 @@ impl HeavenOverlay {
                 let uf = crate::performance::fps::unfocused_cap();
                 if uf > 0 { uf } else { 15 }
             },
-            energy_pos: [ex, ey],
-            energy_dirty: false,
             last_frame: None,
             fps_display: 0.0,
             fps_frames: 0,
@@ -953,9 +947,6 @@ impl HeavenOverlay {
         // render cost when this scope drops at the end of the frame.
         let _lp = crate::loadprof::frame();
 
-        // (The update prompt is the shared rich dialog drawn by selfupdate::draw_dialog below.)
-        // Keep DOTween's timeScale pinned to our UI tempo (survives any game reset).
-        crate::ui_tempo::enforce();
         // Poll foreground window focus for unfocused FPS limiting.
         crate::performance::fps::poll_focus();
 
@@ -2418,21 +2409,6 @@ fn nav_icon_idx(name: &str) -> Option<usize> {
     })
 }
 
-fn cat_icon(name: &str) -> &'static str {
-    match name {
-        "Gameplay" => "\u{E768}",    // Play
-        "Plugins" => "\u{E71D}",     // AllApps (companion plugins)
-        "Team Trials" => "\u{E716}", // People (team)
-        "Automation" => "\u{E895}",  // Sync (auto-refresh loops)
-        "Race Director" => "\u{E722}", // Camera (was "Camera")
-        "Visuals" => "\u{E790}",     // Brightness/visuals
-        "Performance" => "\u{E9D9}", // Speed
-        "Interface" => "\u{E8A9}",   // ViewAll
-        "About" => "\u{E946}",       // Info
-        _ => "\u{E700}",             // GlobalNav
-    }
-}
-
 /// First-launch hint pill (top-center): "Press <key> to open Trackside". Shown only until the
 /// user opens the menu once, so a closed menu with an unknown toggle key isn't a dead end.
 
@@ -2938,18 +2914,6 @@ pub(crate) fn auto_card(ui: &Ui, w: f32, h: f32, live: bool) -> [f32; 2] {
 pub(crate) fn auto_card_end(ui: &Ui, p: [f32; 2], h: f32) {
     ui.set_cursor_screen_pos([p[0], p[1] + h]);
     ui.dummy([1.0, 8.0 * zk(ui)]);
-}
-
-/// Crisp flat status dot (no pulsing halo). Advances the cursor like status_dot.
-pub(crate) fn pulse_dot(ui: &Ui, _key: &str, color: [f32; 4], live: bool) {
-    let k = zk(ui);
-    let p = ui.cursor_screen_pos();
-    let h = ui.text_line_height_with_spacing();
-    let c = [p[0] + 6.0 * k, p[1] + h * 0.5];
-    let a = if live { 1.0 } else { 0.45 };
-    let dl = ui.get_window_draw_list();
-    dl.add_circle(c, 4.0 * k, [color[0], color[1], color[2], a]).filled(true).build();
-    ui.dummy([16.0 * k, h]);
 }
 
 /// Solid accent progress bar on a dim track, eased. `label_l` sits above-left, `label_r` above-right.

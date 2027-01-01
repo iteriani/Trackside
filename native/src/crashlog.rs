@@ -819,7 +819,7 @@ static PREV_FILTER: AtomicUsize = AtomicUsize::new(0);
 fn arm() {
     unsafe {
         if let Some(prev) = SetUnhandledExceptionFilter(Some(handler)) {
-            if prev as usize != handler as usize {
+            if prev as usize != handler as *const () as usize {
                 PREV_FILTER.store(prev as usize, Ordering::Relaxed);
             }
         }

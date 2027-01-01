@@ -1158,19 +1158,7 @@ pub fn extract_facility_table(state: &J, shards: &BTreeMap<i64, ShardInfo>) -> V
     rows
 }
 
-fn aptitude_letter(val: i64) -> &'static str {
-    match val {
-        1 => "G",
-        2 => "F",
-        3 => "E",
-        4 => "D",
-        5 => "C",
-        6 => "B",
-        7 => "A",
-        8 => "S",
-        _ => "?",
-    }
-}
+use crate::sweepy::aptitude_letter;
 
 #[derive(Debug, Clone)]
 pub struct AvailableRace {

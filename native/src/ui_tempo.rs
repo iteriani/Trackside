@@ -51,10 +51,6 @@ pub fn apply(s: &crate::settings::Settings) {
     set_tempo(s.ui_tempo);
 }
 
-/// Kept for the overlay's per-frame call site — the hook now does the work, so this is a
-/// no-op (no global field to re-assert).
-pub fn enforce() {}
-
 // TweenManager.Update is a STATIC method → (updateType, deltaTime, independentTime, MethodInfo*).
 type UpdateFn = unsafe extern "C" fn(i32, f32, f32, *mut c_void);
 

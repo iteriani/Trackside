@@ -760,7 +760,7 @@ fn mood_info(mood: i64) -> (&'static str, [f32; 4]) {
     }
 }
 
-fn summer_countdown(turn: i64) -> String {
+pub(crate) fn summer_countdown(turn: i64) -> String {
     if turn <= 0 {
         "?".into()
     } else if turn < 37 {

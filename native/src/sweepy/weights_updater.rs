@@ -79,10 +79,6 @@ fn set_status(phase: u8, message: impl Into<String>, tag: Option<String>, error:
     }
 }
 
-pub fn is_busy() -> bool {
-    RUNNING.load(Ordering::Relaxed)
-}
-
 pub fn status_snapshot() -> WeightsUpdateStatus {
     let mut snap = status_store()
         .lock()

@@ -4052,10 +4052,6 @@ mod bridge {
         component_transform(ret as *mut c_void)
     }
 
-    pub unsafe fn check_danger_screens() -> Option<String> {
-        check_danger_screens_scoped(false, false)
-    }
-
     pub unsafe fn check_danger_screens_scoped(
         allow_skill_screen: bool,
         allow_retire_dialog: bool,

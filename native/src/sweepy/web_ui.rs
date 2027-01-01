@@ -575,22 +575,6 @@ fn mood_label(mood: i64) -> &'static str {
     }
 }
 
-fn summer_countdown(turn: i64) -> String {
-    if turn <= 0 {
-        "?".into()
-    } else if turn < 37 {
-        format!("{}t", 37 - turn)
-    } else if turn <= 40 {
-        "ACTIVE!".into()
-    } else if turn < 61 {
-        format!("{}t", 61 - turn)
-    } else if turn <= 64 {
-        "ACTIVE!".into()
-    } else {
-        "Done".into()
-    }
-}
-
 fn round2(val: f32) -> f64 {
     ((val as f64) * 100.0).round() / 100.0
 }
@@ -1037,13 +1021,7 @@ pub(crate) fn build_state_json_from(
         })
     });
 
-    let ac = crate::theme::accent();
-    let theme_accent = format!(
-        "#{:02x}{:02x}{:02x}",
-        (ac[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (ac[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (ac[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-    );
+    let theme_accent = theme_accent_hex();
 
     json!({
         "port": port,
@@ -1066,7 +1044,7 @@ pub(crate) fn build_state_json_from(
         "mood_label": mood_label(t.mood),
         "skill_points": t.sp,
         "fans": t.fans,
-        "summer_countdown": summer_countdown(t.turn),
+        "summer_countdown": crate::sweepy::ui::summer_countdown(t.turn),
         "gm_pyramid": gm_pyramid,
         "ancestors": ancestors,
         "advice": advice,
