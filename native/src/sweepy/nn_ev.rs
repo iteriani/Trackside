@@ -956,7 +956,19 @@ fn parse_gm_pyramid_obs(state: &J) -> GmPyramidObs {
             let (Some(cid_v), Some(sid_v)) = (obj.get("command_id"), obj.get("spirit_id")) else {
                 continue;
             };
-            let cid = j_i64(Some(cid_v));
+            let raw_cid = j_i64(Some(cid_v));
+            let ctype = j_i64(obj.get("command_type"));
+            let cid = if raw_cid > 0 {
+                raw_cid
+            } else {
+                match ctype {
+                    7 => 701,
+                    3 => 301,
+                    4 => 401,
+                    8 => 801,
+                    _ => raw_cid,
+                }
+            };
             let sid = j_i64(Some(sid_v));
             if let Some(ci) = spirit_id_to_color_idx(sid) {
                 let is_double = j_i64(obj.get("is_boost")) > 0
@@ -1544,7 +1556,12 @@ pub fn extract_obs_and_mask(
     }
 
     let rest_shard = if is_summer {
-        pyr.command_shards.get(&304).or_else(|| pyr.command_shards.get(&901)).copied()
+        pyr.command_shards
+            .get(&304)
+            .or_else(|| pyr.command_shards.get(&901))
+            .or_else(|| pyr.command_shards.get(&301))
+            .or_else(|| pyr.command_shards.get(&701))
+            .copied()
     } else {
         pyr.command_shards.get(&701).copied()
     };

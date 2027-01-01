@@ -32,7 +32,7 @@ pub const SEARCH_POLICY_TEMP: f64 = 0.20;
 pub const OPTIMAL_STOP_PLIES: i32 = 4;
 
 /// Turn from which rollouts run all the way to exact T78 terminal (zero Value Head truncation).
-pub const EXACT_ENDGAME_START_TURN: i32 = 62;
+pub const EXACT_ENDGAME_START_TURN: i32 = 56;
 
 /// Configuration parameters for `UmaSearch` (matching `hzyhhzy/UmaAi` semantics).
 #[derive(Clone, Debug)]
@@ -431,19 +431,33 @@ impl UmaSearch {
         let mut branches: Vec<RootBranch> = Vec::with_capacity(NUM_ACTIONS + 16);
         let mut include_wisdom = false;
         let mut non_wis_rank = 0usize;
+        let mut train_kept = 0usize;
+        // On critical pyramid tiebreak slots (Slot 1 = 0/8, Slot 5 = 4/8) and SWBC anchor window
+        // (T65..=T71), expand ALL legal actions so a 99% NN prior (e.g. Pal Outing) never starves
+        // Red-shard trainings or strong rainbows to 0 rollouts!
+        let critical_slate_turn = root.pyramid.bottom_count == 0
+            || root.pyramid.bottom_count == 4
+            || (65..=71).contains(&root.turn);
         for &(a, p) in ranked.iter() {
             if a == ACT_WISDOM {
                 include_wisdom = true;
             } else {
                 let p_cond = if wis_legal { p / non_wis_mass } else { p };
+                let is_train = (a as usize) < 5;
                 let is_safe_recovery = top_is_risky_train && (a == ACT_REST || a == ACT_OUTING_PAL);
-                let keep = non_wis_rank < (if wis_legal { 3 } else { 2 })
+                let guaranteed_train = is_train && train_kept < 2;
+                let keep = non_wis_rank < 4
+                    || guaranteed_train
+                    || critical_slate_turn
                     || p >= 0.005
                     || (wis_legal && p_cond >= 0.03)
                     || is_safe_recovery
                     || root.turn >= 73
                     || (a == ACT_RACE && root.pyramid.active_goddess == Color::Red);
                 if keep {
+                    if is_train {
+                        train_kept += 1;
+                    }
                     // Symmetric PUCT prior floor for Hold branches (mirroring 2-ply Wisdom's `pp * 0.25`)
                     let mut eff_prior = if wis_legal {
                         p.max(p_cond * 0.25)
@@ -452,6 +466,9 @@ impl UmaSearch {
                     };
                     if is_safe_recovery {
                         eff_prior = eff_prior.max(0.05);
+                    }
+                    if guaranteed_train || critical_slate_turn {
+                        eff_prior = eff_prior.max(0.03);
                     }
                     branches.push(RootBranch {
                         first_action: a,

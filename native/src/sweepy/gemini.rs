@@ -915,7 +915,19 @@ pub fn parse_gm_pyramid(state: &J) -> Option<GmPyramid> {
             let (Some(cid_v), Some(sid_v)) = (obj.get("command_id"), obj.get("spirit_id")) else {
                 continue;
             };
-            let cid = j_i64(Some(cid_v));
+            let raw_cid = j_i64(Some(cid_v));
+            let ctype = j_i64(obj.get("command_type"));
+            let cid = if raw_cid > 0 {
+                raw_cid
+            } else {
+                match ctype {
+                    7 => 701,
+                    3 => 301,
+                    4 => 401,
+                    8 => 801,
+                    _ => raw_cid,
+                }
+            };
             let sid = j_i64(Some(sid_v));
             if let Some((col, stat)) = spirit_id_to_color_stat(sid) {
                 let is_double = j_i64(obj.get("is_boost")) > 0
@@ -3735,6 +3747,45 @@ pub fn format_board_audit_line(state: &J, turn: i64, scen_id: i64) -> Option<Str
             out.push_str(",Anc");
         }
         out.push(')');
+    }
+
+    if let Some(ref p) = pyr {
+        let fmt_sh = |sh: &ShardInfo| {
+            let c = sh.color.chars().next().unwrap_or('?');
+            if sh.double { format!("2x{c}") } else { format!("{c}") }
+        };
+        let is_sum = matches!(turn, 37..=40 | 61..=64);
+        let rst = if is_sum {
+            p.command_shards
+                .get(&304)
+                .or_else(|| p.command_shards.get(&901))
+                .or_else(|| p.command_shards.get(&301))
+                .or_else(|| p.command_shards.get(&701))
+        } else {
+            p.command_shards.get(&701)
+        };
+        let out_sh = if is_sum {
+            None
+        } else {
+            p.command_shards
+                .get(&390)
+                .or_else(|| p.command_shards.get(&301))
+                .or_else(|| p.command_shards.get(&302))
+                .or_else(|| p.command_shards.get(&303))
+        };
+        let rac = p.command_shards.get(&401);
+        if rst.is_some() || out_sh.is_some() || rac.is_some() {
+            out.push_str(" |");
+            if let Some(s) = rst {
+                let _ = write!(out, " Rst:{}", fmt_sh(s));
+            }
+            if let Some(s) = out_sh {
+                let _ = write!(out, " Out:{}", fmt_sh(s));
+            }
+            if let Some(s) = rac {
+                let _ = write!(out, " Rac:{}", fmt_sh(s));
+            }
+        }
     }
 
     let races = available_voluntary_races(state, turn);

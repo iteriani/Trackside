@@ -313,21 +313,35 @@ fn parse_live_pyramid_and_shards(state: &J) -> (Pyramid, BTreeMap<i64, Shard>) {
             let (Some(cid_v), Some(sid_v)) = (obj.get("command_id"), obj.get("spirit_id")) else {
                 continue;
             };
-            let cid = j_i64(Some(cid_v));
+            let raw_cid = j_i64(Some(cid_v));
+            let ctype = j_i64(obj.get("command_type"));
+            // Umamusume `single_mode_venus` sends `command_id: 0` for non-training commands
+            // (Rest `command_type=7`, Outing/Summer-Rest `command_type=3`, Race `command_type=4`,
+            // Infirmary `command_type=8`). Map `command_id <= 0` via `command_type` so Rest &
+            // Outing shards are never dropped to `Color::None`!
+            let cid = if raw_cid > 0 {
+                raw_cid
+            } else {
+                match ctype {
+                    7 => 701,
+                    3 => 301,
+                    4 => 401,
+                    8 => 801,
+                    _ => raw_cid,
+                }
+            };
             let sid = j_i64(Some(sid_v));
             let col = spirit_id_to_color(sid);
             if col != Color::None {
                 let is_double = j_i64(obj.get("is_boost")) > 0
                     || j_i64(obj.get("boost_flag")) > 0
                     || j_i64(obj.get("spirit_num")) >= 2;
-                cmd_shards.insert(
-                    cid,
-                    Shard {
-                        color: col as u8,
-                        stat_type: spirit_id_to_stat_type(sid).unwrap_or(5),
-                        is_double,
-                    },
-                );
+                let sh = Shard {
+                    color: col as u8,
+                    stat_type: spirit_id_to_stat_type(sid).unwrap_or(5),
+                    is_double,
+                };
+                cmd_shards.insert(cid, sh);
             }
         }
     }
@@ -830,6 +844,8 @@ pub fn reconstruct_live_gm_env(
         cmd_shards
             .get(&304)
             .or_else(|| cmd_shards.get(&901))
+            .or_else(|| cmd_shards.get(&301))
+            .or_else(|| cmd_shards.get(&701))
             .copied()
             .unwrap_or_default()
     } else {
@@ -2142,5 +2158,86 @@ mod tests {
         populate_future_scheduled_races(&mut env, &st, false, &cfg);
         assert!(!env.strict_schedule);
         assert_eq!(env.action_mask()[ACT_RACE as usize], 1);
+    }
+
+    #[test]
+    fn command_type_fallback_populates_rest_outing_and_race_shards_when_command_id_is_zero() {
+        // Real Umamusume `single_mode_venus` packets send `command_id: 0` with `command_type`:
+        // 7=Rest, 3=Outing (or Summer Rest), 4=Race. Verify gm_search, nn_ev, and gemini all parse them!
+        let st = json!({
+            "chara_info": {
+                "turn": 60,
+                "card_id": 106702,
+                "vital": 80,
+                "max_vital": 104,
+                "motivation": 5,
+                "speed": 1100, "stamina": 1000, "power": 930, "guts": 550, "wiz": 630,
+                "skill_point": 1500,
+                "fans": 120000
+            },
+            "home_info": {
+                "command_info_array": [
+                    {"command_id": 101, "is_enable": 1, "failure_rate": 0, "training_partner_array": [], "params_inc_dec_info_array": [{"target_type": 1, "value": 20}]},
+                    {"command_id": 701, "is_enable": 1},
+                    {"command_id": 301, "is_enable": 1},
+                    {"command_id": 401, "is_enable": 1}
+                ]
+            },
+            "venus_data_set": {
+                "venus_chara_info_array": [
+                    {"chara_id": 9040, "venus_level": 4},
+                    {"chara_id": 9041, "venus_level": 3},
+                    {"chara_id": 9042, "venus_level": 2}
+                ],
+                "venus_spirit_active_effect_info_array": [],
+                "spirit_info_array": [],
+                "venus_chara_command_info_array": [
+                    {"command_type": 1, "command_id": 101, "spirit_id": 9, "is_boost": 1},
+                    {"command_type": 7, "command_id": 0, "spirit_id": 1, "is_boost": 0},
+                    {"command_type": 3, "command_id": 0, "spirit_id": 18, "is_boost": 1},
+                    {"command_type": 4, "command_id": 0, "spirit_id": 6, "is_boost": 1}
+                ]
+            }
+        });
+
+        let env = reconstruct_live_gm_env(
+            &st,
+            60,
+            [1500, 1200, 1200, 900, 1180],
+            [5, 4, 3],
+            true,
+            false,
+            true,
+            7,
+        );
+        assert_eq!(env.rest_shard.as_color(), Color::Red, "Rest shard (command_type=7, cid=0) must be Red");
+        assert!(!env.rest_shard.is_double);
+        assert_eq!(env.outing_shard.as_color(), Color::Yellow, "Outing shard (command_type=3, cid=0) must be Yellow");
+        assert!(env.outing_shard.is_double, "Outing shard is_boost=1 must set is_double");
+        assert_eq!(env.race_shard.as_color(), Color::Red, "Race shard (command_type=4, cid=0) must be Red");
+        assert!(env.race_shard.is_double);
+
+        // Summer turn (T61): command_type=3 with command_id=0 maps to Summer Rest (`rest_shard`)!
+        let mut st_sum = st.clone();
+        st_sum["chara_info"]["turn"] = json!(61);
+        let env_sum = reconstruct_live_gm_env(
+            &st_sum,
+            61,
+            [1500, 1200, 1200, 900, 1180],
+            [5, 4, 3],
+            true,
+            false,
+            true,
+            7,
+        );
+        assert_eq!(env_sum.rest_shard.as_color(), Color::Yellow, "Summer Rest (command_type=3, cid=0) must map to rest_shard");
+        assert!(env_sum.rest_shard.is_double);
+        assert_eq!(env_sum.outing_shard.as_color(), Color::None, "Summer has no separate outing_shard");
+
+        // Board audit line includes non-training shards (`Rst:R Out:2xY Rac:2xR`)
+        let line = crate::sweepy::gemini::format_board_audit_line(&st, 60, 5).expect("board line");
+        assert!(line.contains("Rst:R"), "missing Rst:R in {line}");
+        assert!(line.contains("Out:2xY"), "missing Out:2xY in {line}");
+        assert!(line.contains("Rac:2xR"), "missing Rac:2xR in {line}");
     }
 }
