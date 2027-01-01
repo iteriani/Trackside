@@ -221,8 +221,10 @@ impl DriverState {
 }
 
 /// Decide whether a UI click on the same `state_gen` represents genuine forward progress
-/// (e.g. Open Races -> Select Race -> Enter Race -> Confirm Entry) vs. a repeated stuck click loop.
-/// Caps refreshes at `MAX_PROGRESS_REFRESH_STEPS` so an A->B->A oscillation still trips the watchdog.
+/// (e.g. Open Races -> Select Race -> Enter Race -> Confirm Entry, or tapping through a long
+/// multi-dialogue story intro) vs. a repeated stuck click loop.
+/// Caps refreshes at `MAX_PROGRESS_REFRESH_STEPS` (or 40 for `"Advancing event"` story taps) so
+/// a true infinite loop still trips the watchdog.
 pub(crate) fn should_refresh_progress_on_step(
     steps_on_state_gen: u32,
     prev_status: &str,
@@ -231,9 +233,26 @@ pub(crate) fn should_refresh_progress_on_step(
     if steps_on_state_gen <= 1 {
         return true;
     }
+    if new_status == "Advancing event" && steps_on_state_gen <= 40 {
+        return true;
+    }
     steps_on_state_gen <= MAX_PROGRESS_REFRESH_STEPS
         && !new_status.is_empty()
         && new_status != prev_status
+}
+
+/// True if a button path belongs to the persistent Career HUD header/footer chrome that stays
+/// mounted even during Unity loading screens, cutscenes, and transitions.
+pub(crate) fn is_persistent_hud_chrome_path(path: &str) -> bool {
+    path.contains("PartsSingleModeCommonHeader") || path.contains("PartsSingleModeCommonFooter")
+}
+
+/// Count actionable play-pane buttons (excluding persistent Career header/footer chrome) so the
+/// 60s loading-stall watchdog extension activates accurately during scene loads & cutscenes.
+pub(crate) fn count_actionable_play_btns(btns: &[LiveBtn]) -> usize {
+    btns.iter()
+        .filter(|b| !is_persistent_hud_chrome_path(&b.path))
+        .count()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -940,6 +959,21 @@ pub fn pump() {
 
     // 1) Immediate safety pause checks on the advice itself
     if let Some(reason) = manual_pause_reason(&pend.advice.action) {
+        // Auto-Loop race guard: at the end of T78 before `SingleModeConfirmCompleteViewController`
+        // finishes mounting, advice can emit `ManualPause("Career finish screen")`. When Auto-Loop
+        // is enabled, keep waiting (or launch FinishAndLoop after High-Roll Ace check) instead of
+        // aborting the loop prematurely.
+        if cfg.auto_loop_careers && reason == "Career finish screen" {
+            if let Some(st) = crate::sweepy::latest_state_for_guard() {
+                if let Some(hr_reason) = crate::sweepy::is_high_roll_ace_guard(&st, &cfg) {
+                    set_enabled(false, &hr_reason);
+                    crate::sweepy::push_log(hr_reason);
+                    return;
+                }
+            }
+            set_status("Waiting for Career finish screen (Auto-Loop)...");
+            return;
+        }
         set_enabled(false, &reason);
         return;
     }
@@ -949,8 +983,9 @@ pub fn pump() {
     }
 
     // 2) Stuck watchdog — pause cleanly and leave `[stuck-probe]` button paths in the log.
-    //    When `0` live play-pane buttons are visible (Unity loading/transition stall), extend the
-    //    watchdog from `STUCK_PAUSE_MS` (16s) to `STUCK_LOADING_PAUSE_MS` (60s) with throttled logs.
+    //    Count only actionable (non-persistent-chrome) buttons so Unity loading stalls & cutscenes
+    //    properly extend the watchdog from `STUCK_PAUSE_MS` (16s) to `STUCK_LOADING_PAUSE_MS` (60s).
+    let actionable_btn_count = count_actionable_play_btns(&live_btns);
     let idle_ms = now.saturating_sub(LAST_PROGRESS_MS.load(Ordering::Relaxed));
     let watchdog_action = if let Ok(mut g) = driver().lock() {
         let mut in_stall = g.in_loading_stall;
@@ -958,7 +993,7 @@ pub fn pump() {
         let mut last_log = g.last_loading_log_ms;
         let act = evaluate_stuck_watchdog(
             idle_ms,
-            live_btns.len(),
+            actionable_btn_count,
             now,
             &mut in_stall,
             &mut rec_used,
@@ -976,8 +1011,9 @@ pub fn pump() {
         StuckWatchdogAction::ExtendForLoading { should_log } => {
             if should_log {
                 alog(&format!(
-                    "Loading stall for {idle_ms}ms on '{}' (0 live play-pane buttons) — extending watchdog to {}s",
+                    "Loading stall for {idle_ms}ms on '{}' (0 actionable play-pane buttons; {} chrome) — extending watchdog to {}s",
                     pend.advice.headline,
+                    live_btns.len(),
                     STUCK_LOADING_PAUSE_MS / 1000
                 ));
                 set_status("Waiting on loading stall...");
@@ -986,7 +1022,7 @@ pub fn pump() {
         StuckWatchdogAction::RecoveredFromLoading => {
             LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
             alog(&format!(
-                "Loading stall cleared ({} live play-pane buttons restored after {idle_ms}ms on '{}') — resuming watchdog",
+                "Loading stall cleared ({actionable_btn_count} actionable / {} total play-pane buttons restored after {idle_ms}ms on '{}') — resuming watchdog",
                 live_btns.len(),
                 pend.advice.headline
             ));
@@ -999,6 +1035,7 @@ pub fn pump() {
                     .map(|tf| bridge::object_path(tf))
                     .unwrap_or_default();
                 let train_en = bridge::first_of_class("Gallop.SingleModeMainViewTrainingFooter")
+                    .filter(|&f| crate::ui_input::is_unity_alive(f))
                     .and_then(|f| {
                         let fk = il2cpp::object_class(f as il2cpp::Object);
                         il2cpp::field_offset(fk, "_onClickEnable")
@@ -1007,7 +1044,7 @@ pub fn pump() {
                 format!("is_show_dialog={show_dlg} vflash={vflash} forefront='{ff}' train_onClickEnable={train_en:?}")
             };
             alog(&format!(
-                "Stuck for {idle_ms}ms (limit {}s) on '{}' — pausing cleanly ({} live play-pane buttons; {diag})",
+                "Stuck for {idle_ms}ms (limit {}s) on '{}' — pausing cleanly ({actionable_btn_count} actionable / {} live play-pane buttons; {diag})",
                 timeout_ms / 1000,
                 pend.advice.headline,
                 live_btns.len()
@@ -1392,6 +1429,9 @@ unsafe fn step_loop_task(task: &mut LoopTask, btns: &[LiveBtn]) -> bool {
                             "Terminal skill buy complete ({} skill(s)) — proceeding to finish career",
                             *applied_count
                         ));
+                        if let Ok(mut g) = driver().lock() {
+                            g.clear_button_caches();
+                        }
                         *phase = FinishPhase::ClickFinishScreens;
                         *wait_ticks = 0;
                     }
@@ -1783,6 +1823,11 @@ unsafe fn step_skill_buy_subflow(
             }
             if has_open_play_dialog(btns) {
                 let _ = click_single_info_dialog(btns);
+                *wait_ticks += 1;
+                if *wait_ticks >= 25 {
+                    alog("Timed out dismissing dialog while leaving Skills screen — continuing");
+                    return true;
+                }
                 return false;
             }
             // Brief 2-tick grace right after ConfirmPopup so the server response + "Skills Learned!"
@@ -2077,6 +2122,7 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
         return false;
     }
     if bridge::has_venus_flash_playing() {
+        LAST_PROGRESS_MS.store(now, Ordering::Relaxed);
         LAST_DIALOG_SEEN_MS.store(now, Ordering::Relaxed);
         LAST_WISDOM_FLASH_MS.store(now, Ordering::Relaxed);
         return false;
@@ -2181,10 +2227,25 @@ unsafe fn execute_one_step(pend: &PendingAdvice, btns: &[LiveBtn]) -> bool {
         return true;
     }
 
-    // Fallback: after a training skip, `TrainingParamChangeUI(Clone)/CheckScreenTap` can remain
+    // Fallback 1: after a training skip, `TrainingParamChangeUI(Clone)/CheckScreenTap` can remain
     // on `SystemCanvas` waiting for a screen tap before the next event/turn view opens.
     if click_training_param_change_tap(btns) {
         return true;
+    }
+    // Fallback 2: if Home advice arrived while a preceding `StoryView(Clone)/TouchSprite` is still
+    // covering the screen (and SingleModeMainView is not mounted yet), tap TouchSprite to dismiss it
+    // instead of stalling 16s on the Home action.
+    let home_mounted = btns.iter().any(|b| {
+        b.path.contains("SingleModeMainViewStablesPanel")
+            || b.path.contains("SingleModeMainViewTrainingFooter")
+    });
+    if !home_mounted && !has_open_play_dialog(btns) {
+        if let Some(b) = find_btn(btns, |b| b.path.contains("StoryView") && b.name == "TouchSprite") {
+            if full_click_live(b, "Dismiss Story Overlay [TouchSprite]") {
+                set_status("Advancing event");
+                return true;
+            }
+        }
     }
     false
 }
@@ -2199,11 +2260,17 @@ unsafe fn step_training(facility_idx: usize, btns: &[LiveBtn]) -> bool {
     if !items.is_empty() {
         items.sort_by_key(|&obj| bridge::sibling_index(obj).unwrap_or(i32::MAX));
         if let Some(&item) = items.get(facility_idx) {
+            if !crate::ui_input::is_unity_alive(item) {
+                return false;
+            }
             let k = il2cpp::object_class(item as il2cpp::Object);
             let is_sel = unbox_i64(invoke0(item, k, "get_IsSelect")).unwrap_or(0) != 0;
             let btn = invoke0(item, k, "get_Button");
             // Respect ButtonCommon.IsLock() so we never double-fire while an animation or RPC is in flight.
             if !btn.is_null() {
+                if !crate::ui_input::is_unity_alive(btn) {
+                    return false;
+                }
                 let bk = il2cpp::object_class(btn as il2cpp::Object);
                 if unbox_i64(invoke0(btn, bk, "IsLock")).unwrap_or(0) != 0 {
                     return false;
@@ -2227,6 +2294,9 @@ unsafe fn step_training(facility_idx: usize, btns: &[LiveBtn]) -> bool {
                 // active menu entry) and `_onClickEnable == true`. Sync `_preSelectedMenu` to
                 // `_selectedMenu` (already rooted in the footer) before firing `onClick.Invoke()`.
                 if let Some(footer) = bridge::first_of_class("Gallop.SingleModeMainViewTrainingFooter") {
+                    if !crate::ui_input::is_unity_alive(footer) {
+                        return false;
+                    }
                     let fk = il2cpp::object_class(footer as il2cpp::Object);
                     let en = il2cpp::field_offset(fk, "_onClickEnable")
                         .map(|o| *((footer as usize + o) as *const u8) != 0)
@@ -2241,7 +2311,11 @@ unsafe fn step_training(facility_idx: usize, btns: &[LiveBtn]) -> bool {
                         let sel_ptr = *((footer as usize + off_sel) as *const *mut c_void);
                         let pre_ptr = *((footer as usize + off_pre) as *const *mut c_void);
                         if !sel_ptr.is_null() && pre_ptr != sel_ptr && !get_config().autoplay_dry_run {
-                            *((footer as usize + off_pre) as *mut *mut c_void) = sel_ptr;
+                            il2cpp::wbarrier_set(
+                                footer,
+                                (footer as usize + off_pre) as *mut c_void,
+                                sel_ptr,
+                            );
                             alog(&format!(
                                 "synced _preSelectedMenu -> _selectedMenu for {fname} (0x{:x})",
                                 sel_ptr as usize
@@ -2316,6 +2390,21 @@ unsafe fn step_training(facility_idx: usize, btns: &[LiveBtn]) -> bool {
     false
 }
 
+/// Safely dismiss non-dangerous 1-button Home popups or `uma_portrait`-redirected Choice Reward
+/// modals so Rest / Infirmary / Outing / Wisdom never stall for 16s behind an info dialog.
+unsafe fn dismiss_safe_home_popup(btns: &[LiveBtn]) -> bool {
+    if has_dangerous_modal_open() {
+        return false;
+    }
+    if let Some(ci) = find_choice_reward_close_btn(btns) {
+        if click_live(&btns[ci], "Close Choice Reward Preview") {
+            set_status("Closing Choice Reward Preview");
+            return true;
+        }
+    }
+    click_single_info_dialog(btns)
+}
+
 unsafe fn step_rest(is_summer: bool, btns: &[LiveBtn]) -> bool {
     if leave_training_if_open(btns) {
         return true;
@@ -2335,7 +2424,7 @@ unsafe fn step_rest(is_summer: bool, btns: &[LiveBtn]) -> bool {
         }
     }
     if has_open_play_dialog(btns) {
-        return false;
+        return dismiss_safe_home_popup(btns);
     }
     // Home Rest button: HolidayButton (or OutingSummerButton / OutingButton during Summer Camp)
     if is_summer {
@@ -2380,7 +2469,7 @@ unsafe fn step_infirmary(btns: &[LiveBtn]) -> bool {
         }
     }
     if has_open_play_dialog(btns) {
-        return false;
+        return dismiss_safe_home_popup(btns);
     }
     if let Some(b) = find_btn(btns, |b| {
         b.path.contains("SingleModeMainViewStablesPanel") && b.path.ends_with("/HospitalButton")
@@ -2568,7 +2657,7 @@ unsafe fn step_outing(is_pal: bool, select_id: i64, is_summer: bool, btns: &[Liv
         }
     }
     if has_open_play_dialog(btns) {
-        return false;
+        return dismiss_safe_home_popup(btns);
     }
 
     // 3) Career Home -> OutingButton (or OutingSummerButton during Summer Camp)
@@ -2714,7 +2803,7 @@ unsafe fn trigger_story_choice_labeled(
                 }
             }
             if let Some(b) = choice_btn {
-                if press_ui_button_or_dry(b.ptr as *mut c_void, &format!("{label} [{}]", b.name)) {
+                if press_or_click_live(b, &format!("{label} [{}]", b.name)) {
                     set_status(label.to_string());
                     return true;
                 }
@@ -2722,7 +2811,7 @@ unsafe fn trigger_story_choice_labeled(
         }
         1 => {
             if let Some(b) = choice_btn {
-                if press_ui_button_or_dry(b.ptr as *mut c_void, &format!("{label} [{}]", b.name)) {
+                if press_or_click_live(b, &format!("{label} [{}]", b.name)) {
                     set_status(label.to_string());
                     return true;
                 }
@@ -2879,7 +2968,7 @@ unsafe fn step_wisdom(btns: &[LiveBtn]) -> bool {
         return true;
     }
     if has_open_play_dialog(btns) {
-        return false;
+        return dismiss_safe_home_popup(btns);
     }
     // Spirit dialogs are handled at top of `execute_one_step`.
     // On Home: click `PartsSingleModeScenarioVenusMainStablesPanelButton(Clone)` or `SpiritTreeButton`!
@@ -2930,8 +3019,13 @@ unsafe fn step_race(
         if need_style {
             if let Some(b) = find_btn(btns, |b| {
                 let nl = b.name.to_ascii_lowercase();
-                b.path.to_ascii_lowercase().contains("paddock")
-                    && (nl.contains("runningstyle") || nl.contains("runstyle") || nl.contains("strategy"))
+                let pl = b.path.to_ascii_lowercase();
+                pl.contains("paddock")
+                    && (pl.contains("runstylesetting")
+                        || pl.contains("runningstyle")
+                        || nl.contains("runningstyle")
+                        || nl.contains("runstyle")
+                        || nl.contains("strategy"))
             }) {
                 if click_live(b, &format!("Open Running Style -> #{running_style}")) {
                     if let Ok(mut g) = driver().lock() {
@@ -3267,10 +3361,20 @@ unsafe fn step_change_running_style(
     if on_paddock(btns) && (1..=5).contains(&running_style) && running_style != pend.running_style {
         if let Some(b) = find_btn(btns, |b| {
             let nl = b.name.to_ascii_lowercase();
-            b.path.to_ascii_lowercase().contains("paddock")
-                && (nl.contains("runningstyle") || nl.contains("runstyle") || nl.contains("strategy"))
+            let pl = b.path.to_ascii_lowercase();
+            pl.contains("paddock")
+                && (pl.contains("runstylesetting")
+                    || pl.contains("runningstyle")
+                    || nl.contains("runningstyle")
+                    || nl.contains("runstyle")
+                    || nl.contains("strategy"))
         }) {
             if click_live(b, &format!("Open Running Style -> #{running_style}")) {
+                set_status(format!("Opening Strategy -> #{running_style}"));
+                return true;
+            }
+        } else if let Some(paddock) = find_any_paddock() {
+            if invoke0_or_dry(paddock, "OnClickRunningStyle", "Open Running Style") {
                 set_status(format!("Opening Strategy -> #{running_style}"));
                 return true;
             }
@@ -4012,7 +4116,7 @@ mod bridge {
             if tf == ancestor_tf {
                 return true;
             }
-            if !plausible(tf) {
+            if !plausible(tf) || !crate::ui_input::is_unity_alive(tf) {
                 return false;
             }
             tf = invoke0(tf, il2cpp::object_class(tf as il2cpp::Object), "get_parent");
@@ -4029,7 +4133,7 @@ mod bridge {
     pub unsafe fn dialog_common_root(comp: *mut c_void) -> Option<*mut c_void> {
         let mut tf = component_transform(comp)?;
         for _ in 0..14 {
-            if !plausible(tf) {
+            if !plausible(tf) || !crate::ui_input::is_unity_alive(tf) {
                 return None;
             }
             let k = il2cpp::object_class(tf as il2cpp::Object);
@@ -4133,10 +4237,16 @@ mod bridge {
     pub unsafe fn sibling_index_up(component: *mut c_void, levels: usize) -> Option<i32> {
         let mut tf = component_transform(component)?;
         for _ in 0..levels {
-            tf = invoke0(tf, il2cpp::object_class(tf as il2cpp::Object), "get_parent");
-            if !plausible(tf) {
+            if !plausible(tf) || !crate::ui_input::is_unity_alive(tf) {
                 return None;
             }
+            tf = invoke0(tf, il2cpp::object_class(tf as il2cpp::Object), "get_parent");
+            if !plausible(tf) || !crate::ui_input::is_unity_alive(tf) {
+                return None;
+            }
+        }
+        if !plausible(tf) || !crate::ui_input::is_unity_alive(tf) {
+            return None;
         }
         let k = il2cpp::object_class(tf as il2cpp::Object);
         let m = il2cpp::method(k, "GetSiblingIndex", 0);
@@ -4156,7 +4266,7 @@ mod bridge {
         };
         let mut parts = Vec::new();
         for _ in 0..12 {
-            if !plausible(tf) {
+            if !plausible(tf) || !crate::ui_input::is_unity_alive(tf) {
                 break;
             }
             let k = il2cpp::object_class(tf as il2cpp::Object);
@@ -4737,8 +4847,12 @@ mod tests {
         // Distinct forward steps (e.g. Open Races -> Select Race -> Enter Race -> Confirm) refresh
         assert!(should_refresh_progress_on_step(2, "Opening Races", "Selected JBC Classic"));
         assert!(should_refresh_progress_on_step(3, "Selected JBC Classic", "Entering JBC Classic"));
-        // Repeated identical clicks (stuck click loop!) must NOT refresh progress
-        assert!(!should_refresh_progress_on_step(2, "Advancing event", "Advancing event"));
+        // Long story tap-through ("Advancing event") refreshes up to 40 steps (e.g. T0->T1 intro),
+        // then stops refreshing so a broken story loop still trips the watchdog.
+        assert!(should_refresh_progress_on_step(2, "Advancing event", "Advancing event"));
+        assert!(should_refresh_progress_on_step(40, "Advancing event", "Advancing event"));
+        assert!(!should_refresh_progress_on_step(41, "Advancing event", "Advancing event"));
+        // Repeated identical non-story clicks (stuck click loop!) must NOT refresh progress
         assert!(!should_refresh_progress_on_step(5, "Confirming race entry", "Confirming race entry"));
         // Hard upper bound stops A->B->A oscillation from refreshing forever
         assert!(!should_refresh_progress_on_step(
@@ -4746,6 +4860,29 @@ mod tests {
             "State A",
             "State B"
         ));
+    }
+
+    #[test]
+    fn actionable_play_btn_count_excludes_persistent_career_chrome() {
+        let mk = |name: &str, path: &str| LiveBtn {
+            ptr: 0x1000,
+            name: name.into(),
+            path: path.into(),
+            last_ms: 0,
+        };
+        let chrome_only = vec![
+            mk("MenuButton", "MainCanvas/PartsSingleModeCommonFooter(Clone)/BottomRight/MenuButton"),
+            mk("LogButton", "MainCanvas/PartsSingleModeCommonFooter(Clone)/BottomRight/LogButton"),
+            mk("InfoButton", "MainCanvas/PartsSingleModeCommonHeader_ScenarioVenus(Clone)/InfoButton"),
+        ];
+        assert_eq!(count_actionable_play_btns(&chrome_only), 0);
+
+        let mut with_home = chrome_only;
+        with_home.push(mk(
+            "TrainingButton",
+            "MainCanvas/SingleModeMainView(Clone)/SingleModeMainViewStablesPanel/TrainingButton",
+        ));
+        assert_eq!(count_actionable_play_btns(&with_home), 1);
     }
 
     #[test]
