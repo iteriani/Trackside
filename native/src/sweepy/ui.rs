@@ -2216,6 +2216,30 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
             let deck_events = cat.collect_deck_events(snap.telemetry.card_id, &snap.telemetry.support_card_ids);
 
             ui.text_colored(GOLD, "Target Skills (priority order):");
+            ui.same_line();
+            if ui.small_button("+ Front Runner Velocity##ts_add_fr_vel") {
+                update_config(
+                    |c| {
+                        for &sid in crate::sweepy::FRONT_RUNNER_VELOCITY_TARGET_SKILLS {
+                            if !c.parent_config.target_skills.contains(&sid) {
+                                c.parent_config.target_skills.push(sid);
+                            }
+                        }
+                    },
+                    true,
+                    false,
+                );
+            }
+            if sweepy_toggle_row(
+                ui,
+                "##sw_buy_targets",
+                "Auto-buy Target Skills immediately when hinted",
+                cfg.parent_config.auto_buy_target_skills,
+                w,
+            ) {
+                let nxt = !cfg.parent_config.auto_buy_target_skills;
+                update_config(|c| c.parent_config.auto_buy_target_skills = nxt, false, false);
+            }
             if !cfg.parent_config.target_skills.is_empty() {
                 for (idx, &sid) in cfg.parent_config.target_skills.iter().enumerate() {
                     ui.text_colored(GOOD, &format!("{}. {}", idx + 1, cat.skill_name(sid)));

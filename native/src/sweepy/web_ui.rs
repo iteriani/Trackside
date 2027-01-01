@@ -763,6 +763,10 @@ pub(crate) fn build_scrubbed_config_json(cfg: &SweepyConfig, env_gemini_key: boo
             "auto_buy_pre_long_recovery".into(),
             json!(clean.parent_config.auto_buy_pre_long_recovery),
         );
+        obj.insert(
+            "auto_buy_target_skills".into(),
+            json!(clean.parent_config.auto_buy_target_skills),
+        );
         if let Some(sc) = obj.get_mut("strategy_coach").and_then(|v| v.as_object_mut()) {
             sc.insert("api_key".into(), J::String(String::new()));
             sc.insert("has_api_key".into(), json!(has_coach_key));
@@ -1512,6 +1516,17 @@ pub(crate) fn apply_config_patch(cfg: &mut SweepyConfig, patch: &JsonMap<String,
         .and_then(|v| v.as_bool())
     {
         cfg.parent_config.auto_buy_pre_long_recovery = v;
+    }
+    if let Some(v) = patch
+        .get("auto_buy_target_skills")
+        .or_else(|| {
+            patch
+                .get("parent_config")
+                .and_then(|p| p.get("auto_buy_target_skills"))
+        })
+        .and_then(|v| v.as_bool())
+    {
+        cfg.parent_config.auto_buy_target_skills = v;
     }
     if let Some(v) = patch.get("terminal_skill_mode").and_then(|v| v.as_str()) {
         if matches!(v, "skip" | "optimal" | "parent_targets") {

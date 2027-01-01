@@ -1335,16 +1335,16 @@ unsafe fn step_loop_task(task: &mut LoopTask, btns: &[LiveBtn]) -> bool {
                 let n = *applied_count;
                 let lbl = label.clone();
                 alog(&format!(
-                    "Pre-Long skill buy complete ({lbl}: {n} tier(s)) — entering race"
+                    "Target skill buy complete ({lbl}: {n} tier(s)) — resuming"
                 ));
                 crate::sweepy::push_log(format!(
-                    "Pre-Long auto-buy finished ({lbl}: {n} tier(s)) — entering race"
+                    "Auto-buy finished ({lbl}: {n} tier(s))"
                 ));
                 *task = LoopTask::None;
                 if let Ok(mut g) = driver().lock() {
                     g.clear_button_caches();
                 }
-                set_status(format!("{lbl} bought — entering race"));
+                set_status(format!("{lbl} bought"));
             }
             true
         }

@@ -43,6 +43,28 @@ pub const PARENT_MAX_TARGET_SKILLS: usize = 64;
 pub const PARENT_MAX_EVENT_LOCKS: usize = 256;
 pub const PARENT_MAX_CUSTOM_PRESETS: usize = 32;
 
+/// Curated Front Runner-only velocity skills + approved universal mid-race velocity skills
+/// (Ramp Up / It's On!, Slipstream, Playtime's Over!, Tail Held High) for one-click Target Skills setup.
+pub const FRONT_RUNNER_VELOCITY_TARGET_SKILLS: &[i64] = &[
+    200541, // Escape Artist (FR gold velocity)
+    200542, // Fast-Paced (FR white velocity)
+    201251, // Front Runner Corners ◎
+    201252, // Front Runner Corners ○
+    201241, // Front Runner Straightaways ◎
+    201242, // Front Runner Straightaways ○
+    201271, // Top Runner (FR gold velocity)
+    201272, // Leader's Pride (FR white velocity)
+    202391, // Givin' It 1000% (FR gold velocity)
+    202392, // Mad Dash (FR white velocity)
+    202461, // Can't Even Catch My Shadow (FR gold velocity)
+    202462, // Firm Resolve (FR white velocity)
+    200461, // It's On! (Ramp Up gold)
+    200462, // Ramp Up
+    201651, // Slipstream
+    201661, // Playtime's Over!
+    201611, // Tail Held High
+];
+
 const LEGACY_EVENT_ID: i64 = 205023;
 const LEGACY_STORY_ID: i64 = 400005105;
 
@@ -103,6 +125,9 @@ pub struct ParentConfig {
     /// (200352) — from the Skills screen right before entering a Long race (>= 2500m, e.g. Kikuka Sho,
     /// Tenno Sho Spring, Arima Kinen).
     pub auto_buy_pre_long_recovery: bool,
+    /// In Parent Farmer mode, immediately open the Skills screen and auto-buy any skill in
+    /// `target_skills` as soon as it is hinted and affordable (including prerequisites).
+    pub auto_buy_target_skills: bool,
 }
 
 impl Default for ParentConfig {
@@ -116,6 +141,7 @@ impl Default for ParentConfig {
             event_locks: BTreeMap::new(),
             custom_presets: BTreeMap::new(),
             auto_buy_pre_long_recovery: true,
+            auto_buy_target_skills: true,
         }
     }
 }
@@ -386,6 +412,7 @@ pub fn normalize_parent_config(raw: &ParentConfig) -> ParentConfig {
         event_locks,
         custom_presets,
         auto_buy_pre_long_recovery: raw.auto_buy_pre_long_recovery,
+        auto_buy_target_skills: raw.auto_buy_target_skills,
     }
 }
 
@@ -3493,6 +3520,7 @@ fn run_decide_worker(
             maybe_trigger_pre_long_recovery_buy(&state_snapshot, turn, *pid, op, &cfg_now);
         }
     }
+    maybe_trigger_parent_target_skills_buy(&state_snapshot, turn, &cfg_now);
     let meta = if let Some(ref ld) = local_decision {
         let src = if was_override {
             "Strategy Coach Override".to_string()
@@ -3693,6 +3721,197 @@ fn maybe_trigger_pre_long_recovery_buy(
             ));
         }
     }
+}
+
+/// Pure planner: in Parent Farmer mode, immediately pick any hinted, unowned, affordable skills
+/// from `target_skills` (in priority order), automatically including prerequisite tiers (e.g.
+/// Fast-Paced -> Escape Artist, Front Runner Corners ○ -> ◎) and respecting `reserve_sp`.
+pub(crate) fn plan_parent_target_skills(
+    state: &J,
+    target_skills: &[i64],
+    reserve_sp: i32,
+) -> Option<(Vec<i32>, String)> {
+    if target_skills.is_empty() {
+        return None;
+    }
+    let ci = state.get("chara_info")?;
+    let total_sp = j_i64(ci.get("skill_point")) as i32;
+    let mut avail_sp = total_sp - reserve_sp.max(0);
+    if avail_sp <= 0 {
+        return None;
+    }
+    let cat = catalog();
+    let mut owned_ids = std::collections::HashSet::<i32>::new();
+    let mut owned_max_tier = std::collections::HashMap::<i32, i32>::new();
+    if let Some(arr) = ci.get("skill_array").and_then(|v| v.as_array()) {
+        for s in arr {
+            let sid = j_i64(s.get("skill_id")) as i32;
+            if sid > 0 {
+                owned_ids.insert(sid);
+                if let Some(e) = cat.skill_entry(sid) {
+                    owned_max_tier
+                        .entry(e.group_id)
+                        .and_modify(|m| *m = (*m).max(e.tier))
+                        .or_insert(e.tier);
+                }
+            }
+        }
+    }
+    let fast_learner = ci
+        .get("chara_effect_id_array")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().any(|x| j_i64(Some(x)) == FAST_LEARNER_EFFECT_ID))
+        .unwrap_or(false);
+
+    // Best hint level per `(group_id, rarity)` currently offered in `skill_tips_array`.
+    let mut tips_map = std::collections::HashMap::<(i32, i32), i32>::new();
+    if let Some(tips) = ci.get("skill_tips_array").and_then(|v| v.as_array()) {
+        for t in tips {
+            let gid = j_i64(t.get("group_id")) as i32;
+            let rarity = j_i64(t.get("rarity")) as i32;
+            let lv = j_i64(t.get("level")) as i32;
+            if gid > 0 && rarity > 0 {
+                tips_map
+                    .entry((gid, rarity))
+                    .and_modify(|m| *m = (*m).max(lv))
+                    .or_insert(lv);
+            }
+        }
+    }
+    if tips_map.is_empty() {
+        return None;
+    }
+
+    let mut picks: Vec<i32> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    let mut seen_picks = std::collections::HashSet::<i32>::new();
+
+    for &raw_sid in target_skills {
+        let sid = raw_sid as i32;
+        if sid <= 0 || owned_ids.contains(&sid) || seen_picks.contains(&sid) {
+            continue;
+        }
+        let Some(entry) = cat.skill_entry(sid) else {
+            continue;
+        };
+        if entry.tier <= 0 || entry.base_cost <= 0 {
+            continue;
+        }
+        let cur_tier = owned_max_tier.get(&entry.group_id).copied().unwrap_or(0);
+        if cur_tier >= entry.tier {
+            continue;
+        }
+        // Only buy skills explicitly hinted in this run so locked awakening innates never stall.
+        if !tips_map.contains_key(&(entry.group_id, entry.rarity)) {
+            continue;
+        }
+        // Collect prerequisite tiers from `cur_tier + 1` up to `entry.tier` within the group.
+        let chain: Vec<catalog::SkillCatalogEntry> = cat
+            .skill_group_tiers(entry.group_id)
+            .iter()
+            .copied()
+            .filter(|e| e.tier > cur_tier && e.tier <= entry.tier && e.base_cost > 0)
+            .collect();
+        if chain.is_empty() || !chain.iter().any(|e| e.skill_id == sid) {
+            continue;
+        }
+        let step_costs: Vec<i32> = chain
+            .iter()
+            .map(|e| {
+                let lv = tips_map.get(&(e.group_id, e.rarity)).copied().unwrap_or(0);
+                pre_long_effective_cost(e.base_cost, lv, fast_learner)
+            })
+            .collect();
+        let full_cost: i32 = step_costs.iter().sum();
+
+        if avail_sp >= full_cost {
+            avail_sp -= full_cost;
+            for e in &chain {
+                if seen_picks.insert(e.skill_id) {
+                    picks.push(e.skill_id);
+                }
+            }
+            owned_max_tier.insert(entry.group_id, entry.tier);
+            labels.push(cat.skill_name(sid as i64));
+        } else if chain.len() > 1 && avail_sp >= step_costs[0] {
+            // Buy the prerequisite white/○ tier now if affordable while waiting for gold/◎ SP.
+            let first = chain[0];
+            if !owned_ids.contains(&first.skill_id) && seen_picks.insert(first.skill_id) {
+                avail_sp -= step_costs[0];
+                picks.push(first.skill_id);
+                owned_max_tier.insert(entry.group_id, first.tier);
+                labels.push(cat.skill_name(first.skill_id as i64));
+            }
+        }
+    }
+
+    if picks.is_empty() {
+        return None;
+    }
+    let summary = if labels.len() <= 2 {
+        labels.join(" + ")
+    } else {
+        format!("{} + {} (+{} more)", labels[0], labels[1], labels.len() - 2)
+    };
+    Some((picks, summary))
+}
+
+static LAST_TARGET_SKILL_BUY: OnceLock<Mutex<(i64, i64, Vec<i32>)>> = OnceLock::new();
+
+fn maybe_trigger_parent_target_skills_buy(state: &J, turn: i64, cfg: &SweepyConfig) {
+    if cfg.mode != "parent_farmer"
+        || !cfg.parent_config.auto_buy_target_skills
+        || cfg.parent_config.target_skills.is_empty()
+        || !autoplay::is_enabled()
+        || autoplay::has_active_loop_task()
+    {
+        return;
+    }
+    let Some(ci) = state.get("chara_info") else {
+        return;
+    };
+    if j_i64(ci.get("playing_state")) != 1 {
+        return;
+    }
+    // Keep a small SP buffer right before Kikuka Sho (T44) / Tenno Sho Spring (T56) if
+    // Pre-Long Recovery is enabled and we haven't bought Corner Recovery / Maestro yet.
+    let has_recovery = ci
+        .get("skill_array")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter().any(|s| {
+                matches!(
+                    j_i64(s.get("skill_id")) as i32,
+                    SWINGING_MAESTRO_SKILL_ID | CORNER_RECOVERY_SKILL_ID
+                )
+            })
+        })
+        .unwrap_or(false);
+    let reserve_sp = if cfg.parent_config.auto_buy_pre_long_recovery
+        && !has_recovery
+        && (36..=56).contains(&turn)
+    {
+        220
+    } else {
+        0
+    };
+    let Some((picks, label)) =
+        plan_parent_target_skills(state, &cfg.parent_config.target_skills, reserve_sp)
+    else {
+        return;
+    };
+    let sm_cid = j_i64(ci.get("single_mode_chara_id"));
+    let key = (sm_cid, turn, picks.clone());
+    let mut g = LAST_TARGET_SKILL_BUY
+        .get_or_init(|| Mutex::new((0, 0, Vec::new())))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if *g == key {
+        return;
+    }
+    *g = key;
+    autoplay::start_targeted_skill_buy(picks, label.clone());
+    push_log(format!("T{turn}: Target Skills — auto-buying {label}"));
 }
 
 /// Check whether a scheduled race in `parent_config.race_schedule` should actually run on `turn`,
@@ -5157,5 +5376,51 @@ mod tests {
 
         // Optional / scheduled non-mandatory races never offer an Alarm Clock.
         assert_eq!(effective_clock_limit(false, false, 44, 1), 18);
+    }
+
+    #[test]
+    fn plan_parent_target_skills_buys_hinted_targets_chains_and_respects_reserve() {
+        let targets = vec![200541, 201251, 201611, 201651]; // Escape Artist, FR Corners ◎, Tail Held High, Slipstream
+        // 1) Hinted Escape Artist (gold g=20054 r=2 lv1 = 162, Fast-Paced base=180 -> 342) + Tail Held High (g=20161 r=1 lv2 = 80)
+        //    with 450 SP -> buys [200542, 200541, 201611]
+        let st = json!({
+            "chara_info": {
+                "skill_point": 450,
+                "skill_array": [],
+                "skill_tips_array": [
+                    {"group_id": 20054, "rarity": 2, "level": 1},
+                    {"group_id": 20161, "rarity": 1, "level": 2}
+                ]
+            }
+        });
+        let (picks, lbl) = plan_parent_target_skills(&st, &targets, 0).expect("should plan targets");
+        assert_eq!(picks, vec![200542, 200541, 201611]);
+        assert!(lbl.contains("Escape Artist"));
+
+        // 2) Same state with 220 SP Maestro reserve (avail = 230 SP):
+        //    cannot afford full Escape Artist (342), buys prereq Fast-Paced (180), 50 SP left < 80 for Tail Held High.
+        let (picks_res, _) = plan_parent_target_skills(&st, &targets, 220).expect("should buy prereq");
+        assert_eq!(picks_res, vec![200542]);
+
+        // 3) Front Runner Corners ◎ (201251, g=20125, r=1) when ○ (201252) is already owned -> upgrades to [201251]
+        let st_dbl = json!({
+            "chara_info": {
+                "skill_point": 200,
+                "skill_array": [{"skill_id": 201252}],
+                "skill_tips_array": [{"group_id": 20125, "rarity": 1, "level": 2}]
+            }
+        });
+        let (picks_dbl, _) = plan_parent_target_skills(&st_dbl, &targets, 0).expect("upgrade ◎");
+        assert_eq!(picks_dbl, vec![201251]);
+
+        // 4) Unhinted target skills must NOT trigger shop opens.
+        let st_unhinted = json!({
+            "chara_info": {
+                "skill_point": 999,
+                "skill_array": [],
+                "skill_tips_array": []
+            }
+        });
+        assert!(plan_parent_target_skills(&st_unhinted, &targets, 0).is_none());
     }
 }

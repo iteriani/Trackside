@@ -305,6 +305,33 @@ fn score_event_choice(state: &J, turn: i64, scen_id: i64, cfg: &SweepyConfig) ->
     // Align event/goddess blueprint targets with active mode (never let stale Parent-Farm
     // targets `[1100, 650, ...]` or `[5, 3, 3]` poison Scoremaxxer Ace event & shard choices!)
     let mode_parent = cfg.mode == "parent_farmer";
+    // Honor explicit user-pinned Event Locks in Parent Farmer mode (`event_locks` stores 0-based
+    // choice indices; `/single_mode/check_event` expects 1-based `choice_number`).
+    if mode_parent && !cfg.parent_config.event_locks.is_empty() && sid > 0 {
+        let locked_idx = (card_id > 0)
+            .then(|| cfg.parent_config.event_locks.get(&format!("{sid}:{card_id}")).copied())
+            .flatten()
+            .or_else(|| {
+                sup_ids.iter().find_map(|&sup| {
+                    cfg.parent_config
+                        .event_locks
+                        .get(&format!("{sid}:{sup}"))
+                        .copied()
+                })
+            })
+            .or_else(|| cfg.parent_config.event_locks.get(&sid.to_string()).copied());
+        if let Some(idx) = locked_idx {
+            if idx >= 0 && (idx as usize) < choice_count {
+                return Some(json!({
+                    "op": "rpc_step",
+                    "params": {
+                        "endpoint": "/single_mode/check_event",
+                        "payload": { "event_id": eid, "choice_number": (idx + 1) as i64 }
+                    }
+                }));
+            }
+        }
+    }
     let profile_key = crate::sweepy::nn_ev::resolve_profile_key(
         &cfg.nn_model_profile,
         card_id,
@@ -2260,6 +2287,41 @@ mod tests {
             d_extra_y1.decision["params"]["payload"]["choice_number"],
             json!(1),
             "Early Y1 Extra Training at 70/104 HP with unbonded supports must pick #1 (Stat +5)"
+        );
+    }
+
+    #[test]
+    fn parent_event_locks_override_local_event_scorer() {
+        let mut cfg = SweepyConfig::default();
+        cfg.mode = "parent_farmer".into();
+        // Ines Fujin "One Too Many Toughness Bars!" (501031524): lock 0-based index 2 -> Option #3 (Dodging Danger)
+        cfg.parent_config.event_locks.insert("501031524".into(), 2);
+        let st = json!({
+            "chara_info": {
+                "card_id": 103102,
+                "turn": 20,
+                "vital": 40,
+                "max_vital": 100,
+                "motivation": 4,
+                "speed": 300, "stamina": 250, "power": 250, "guts": 200, "wiz": 200,
+                "max_speed": 1400, "max_stamina": 1200, "max_power": 1200, "max_guts": 1200, "max_wiz": 1200,
+                "support_card_array": [],
+                "evaluation_info_array": [],
+                "chara_effect_id_array": []
+            },
+            "unchecked_event_array": [{
+                "event_id": 20524,
+                "story_id": 501031524,
+                "event_contents_info": {
+                    "choice_array": [{"select_index": 1}, {"select_index": 2}, {"select_index": 3}]
+                }
+            }]
+        });
+        let dec = decide(&st, 5, 20, &cfg);
+        assert_eq!(
+            dec.decision["params"]["payload"]["choice_number"],
+            json!(3),
+            "Pinned event_lock 501031524 -> idx 2 must pick Option #3 (Dodging Danger)"
         );
     }
 }

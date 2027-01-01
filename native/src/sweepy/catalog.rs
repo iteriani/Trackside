@@ -118,11 +118,22 @@ pub struct DeckEventRecord {
     pub choices: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SkillCatalogEntry {
+    pub skill_id: i32,
+    pub rarity: i32,
+    pub group_id: i32,
+    pub tier: i32,
+    pub base_cost: i32,
+}
+
 pub struct SweepyCatalog {
     pub chara_names: HashMap<i64, String>,
     pub races: HashMap<i64, RaceInfo>,
     pub squares: HashMap<i64, SquareInfo>,
     pub skill_names: HashMap<i64, String>,
+    pub skill_entries: HashMap<i32, SkillCatalogEntry>,
+    pub skill_groups: HashMap<i32, Vec<SkillCatalogEntry>>,
 
     pub filter_rows: Vec<FilterRow>,
     pub schedule_presets: Vec<SchedulePreset>,
@@ -234,12 +245,43 @@ pub fn catalog() -> &'static SweepyCatalog {
         }
 
         let mut skill_names = HashMap::new();
+        let mut skill_entries: HashMap<i32, SkillCatalogEntry> = HashMap::new();
+        let mut skill_groups: HashMap<i32, Vec<SkillCatalogEntry>> = HashMap::new();
         if let Ok(J::Object(root)) = serde_json::from_str::<J>(SKILL_CATALOG_JSON) {
             if let Some(J::Object(names)) = root.get("names") {
                 for (k, v) in names {
                     if let (Ok(sid), Some(nm)) = (k.parse::<i64>(), v.as_str()) {
                         skill_names.insert(sid, nm.to_string());
                     }
+                }
+            }
+            if let Some(J::Array(rows)) = root.get("skills") {
+                for row in rows {
+                    let Some(arr) = row.as_array() else { continue };
+                    if arr.len() < 6 {
+                        continue;
+                    }
+                    let sid = arr[0].as_i64().unwrap_or(0) as i32;
+                    let rarity = arr[1].as_i64().unwrap_or(0) as i32;
+                    let group_id = arr[2].as_i64().unwrap_or(0) as i32;
+                    let tier = arr[3].as_i64().unwrap_or(0) as i32;
+                    let base_cost = arr[5].as_i64().unwrap_or(0) as i32;
+                    if sid > 0 && group_id > 0 {
+                        let entry = SkillCatalogEntry {
+                            skill_id: sid,
+                            rarity,
+                            group_id,
+                            tier,
+                            base_cost,
+                        };
+                        skill_entries.insert(sid, entry);
+                        if tier > 0 {
+                            skill_groups.entry(group_id).or_default().push(entry);
+                        }
+                    }
+                }
+                for tiers in skill_groups.values_mut() {
+                    tiers.sort_by_key(|e| (e.tier, e.rarity, e.skill_id));
                 }
             }
         }
@@ -709,6 +751,8 @@ pub fn catalog() -> &'static SweepyCatalog {
             races,
             squares,
             skill_names,
+            skill_entries,
+            skill_groups,
             filter_rows,
             schedule_presets,
             schedule_turns,
@@ -757,6 +801,17 @@ impl SweepyCatalog {
             return nm.clone();
         }
         format!("Skill #{skill_id}")
+    }
+
+    pub fn skill_entry(&self, skill_id: i32) -> Option<&SkillCatalogEntry> {
+        self.skill_entries.get(&skill_id)
+    }
+
+    pub fn skill_group_tiers(&self, group_id: i32) -> &[SkillCatalogEntry] {
+        self.skill_groups
+            .get(&group_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Map support card ID to stat facility specialty index (`0=SPD, 1=STA, 2=POW, 3=GUT, 4=WIT`).
