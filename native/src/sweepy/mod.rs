@@ -2627,7 +2627,6 @@ impl EngineState {
             if let Some(horses) = rsi_full.and_then(|r| r.get("race_horse_data")).and_then(|a| a.as_array()) {
                 if let Some(rank) = decode_player_rank(scen_b64, horses, sm_cid) {
                     self.in_race_rank = rank;
-                    let cfg = get_config();
                     let (mut mandatory, mut target_rank) = self
                         .last_advised_race
                         .as_ref()
@@ -2639,7 +2638,13 @@ impl EngineState {
                         mandatory = true;
                         target_rank = 1;
                     }
-                    let clock_limit = if cfg.burn_clocks { 1 } else { target_rank };
+                    // Umamusume only offers an Alarm Clock when a race actually fails its real
+                    // placement requirement (or finishes P2+ on a GM Goddess / Finale race).
+                    // Never clamp Top-3 / Top-5 mandatory goals down to P1 via `burn_clocks`,
+                    // otherwise clearing a Top-5 goal at P2 falsely pauses Autoplay when no clock
+                    // dialog even exists.
+                    let clock_limit =
+                        effective_clock_limit(mandatory, is_venus_race, cur_turn, target_rank);
                     let adv = if mandatory && rank > clock_limit {
                         let race_tag = if is_venus_race {
                             "GM Race requires 1st"
@@ -4034,7 +4039,31 @@ fn format_skill_list(raw_arr: Option<&J>, title_prefix: &str) -> AdviceSnap {
     }
 }
 
-fn format_race_macro(op: &str, params: &JsonMap<String, J>, state: &J, burn_clocks: bool) -> AdviceSnap {
+/// Effective Alarm Clock threshold for a race:
+/// - Grand Masters Goddess races (`is_venus_race`) and Finale turns (`turn >= 73`) always require P1.
+/// - Mandatory career goals use their actual route `target_rank` (`1`, `3`, `5`, or `18` for Participate);
+///   the game never offers an Alarm Clock when `rank <= target_rank` even if `burn_clocks` is enabled.
+/// - Optional / scheduled non-mandatory races never offer an Alarm Clock (`18`).
+pub(crate) fn effective_clock_limit(
+    mandatory: bool,
+    is_venus_race: bool,
+    turn: i64,
+    target_rank: i32,
+) -> i32 {
+    if is_venus_race || (mandatory && turn >= 73) {
+        1
+    } else if mandatory {
+        if target_rank > 0 {
+            target_rank.clamp(1, 18)
+        } else {
+            18
+        }
+    } else {
+        18
+    }
+}
+
+fn format_race_macro(op: &str, params: &JsonMap<String, J>, state: &J, _burn_clocks: bool) -> AdviceSnap {
     let pid = j_i64(params.get("program_id"))
         .max(j_i64(state.get("race_start_info").and_then(|r| r.get("program_id"))))
         .max(j_i64(state.get("chara_info").and_then(|c| c.get("race_program_id"))));
@@ -4073,7 +4102,7 @@ fn format_race_macro(op: &str, params: &JsonMap<String, J>, state: &J, burn_cloc
     let style_str = running_style_label(style_id);
     let target_rank = j_i64(params.get("target_rank"));
     let target_rank = if target_rank > 0 { target_rank } else { 18 };
-    let clock_limit = if burn_clocks { 1 } else { target_rank };
+    let clock_limit = effective_clock_limit(mandatory, false, turn_now, target_rank as i32) as i64;
 
     let mut meta_bits = Vec::new();
     if !info.grade.is_empty() { meta_bits.push(info.grade.clone()); }
@@ -4212,7 +4241,7 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                     race_name: String::new(),
                     running_style: 0,
                     mandatory: true,
-                    clock_limit: if burn_clocks { 1 } else { 18 },
+                    clock_limit: 18,
                 }
             } else {
                 AdviceAction::ManualPause {
@@ -5107,5 +5136,26 @@ mod tests {
             }
         });
         assert!(plan_pre_long_recovery_skills(&st_white_owned).is_none());
+    }
+
+    #[test]
+    fn effective_clock_limit_respects_real_goal_rank_and_gm_races() {
+        // Ines Fujin T23 Asahi Hai F.S. is a Top-5 mandatory goal: finishing P2 must NOT trigger Alarm Clock.
+        let ines_st = json!({ "chara_info": { "card_id": 103102 } });
+        let (_, _, req_rank) =
+            gemini::mandatory_goal_race_on_turn(&ines_st, 23).expect("Ines Fujin T23 goal");
+        assert!(req_rank >= 5, "expected Top-5 goal on T23, got {req_rank}");
+        let lim = effective_clock_limit(true, false, 23, req_rank as i32);
+        assert_eq!(lim, req_rank as i32);
+        assert!(2 <= lim, "P2 clears Top-5 goal and cannot spend an Alarm Clock");
+        assert!(6 > lim, "P6 fails Top-5 goal and triggers Alarm Clock pause");
+
+        // Mandatory 1st-place goal & GM Goddess races / Finals (T73+) require P1.
+        assert_eq!(effective_clock_limit(true, false, 60, 1), 1);
+        assert_eq!(effective_clock_limit(false, true, 48, 18), 1);
+        assert_eq!(effective_clock_limit(true, false, 78, 18), 1);
+
+        // Optional / scheduled non-mandatory races never offer an Alarm Clock.
+        assert_eq!(effective_clock_limit(false, false, 44, 1), 18);
     }
 }
