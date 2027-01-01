@@ -191,6 +191,7 @@ unsafe extern "C" fn on_button_update(this: *mut c_void, m: *mut c_void) {
         crate::sweepy::autoplay::on_button_update(this);
         // Race summary: reveal the pending post-race window once the result panel is on screen.
         crate::race_summary::on_button_update(this);
+        crate::plugin_api::dispatch_button_update(this);
     }
 }
 unsafe extern "C" fn on_pointer_click(this: *mut c_void, evt: *mut c_void, m: *mut c_void) {

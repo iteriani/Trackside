@@ -32,8 +32,8 @@ const fn c(r: f32, g: f32, b: f32) -> [f32; 4] {
 /// The curated roster. Index 0 is the house teal (the default look); the rest are
 /// silk-based. Order here is the cycle order in the picker.
 pub static THEMES: &[Theme] = &[
-    // House colour — clean teal on graphite.
-    Theme { name: "Trackside", primary: c(0.26, 0.76, 0.70), secondary: c(0.44, 0.88, 0.82) },
+    // House colour — Umamusume Turf Green on dark paddock slate.
+    Theme { name: "Tokei", primary: c(0.36, 0.72, 0.09), secondary: c(0.47, 0.83, 0.19) },
     // Green, white sash, red single hoops (Symboli Bokujo).
     Theme { name: "Symboli Rudolf", primary: c(0.18, 0.58, 0.36), secondary: c(0.87, 0.31, 0.31) },
     // Black body, royal-blue sleeves, yellow sawtooth + cap (Kaneko Makoto).
@@ -121,9 +121,15 @@ pub fn secondary_a(a: f32) -> [f32; 4] {
     let s = theme().secondary;
     [s[0], s[1], s[2], a]
 }
-/// Dark ink that reads on top of a bright accent plate (selected nav glyph, primary btn text).
+/// High-contrast ink on top of an accent fill (auto-picked by luminance).
 pub fn on_accent() -> [f32; 4] {
-    [0.05, 0.09, 0.09, 1.0]
+    let p = theme().primary;
+    let lum = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+    if lum > 0.52 {
+        [0.05, 0.08, 0.04, 1.0]
+    } else {
+        [0.96, 0.97, 0.98, 1.0]
+    }
 }
 /// Slider fill gradient: primary → secondary (a silk two-tone).
 pub fn grad_l() -> [f32; 4] {

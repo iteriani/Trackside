@@ -209,7 +209,7 @@ pub fn model() -> Vec<Tab> {
         Section {
             title: "Superskip",
             icon: '\u{E768}',
-            blurb: "Skip events, training cut-ins and race results.",
+            blurb: "",
             controls: vec![
                 Ctrl::Toggle { id: "ev", label: "Events", get: crate::skip::is_event_enabled, set: crate::skip::set_event_enabled },
                 Ctrl::Toggle { id: "tr", label: "Training", get: crate::skip::is_train_enabled, set: crate::skip::set_train_enabled },
@@ -220,7 +220,7 @@ pub fn model() -> Vec<Tab> {
         Section {
             title: "Game speed",
             icon: '\u{E916}',
-            blurb: "Speed up UI animations and story / event text.",
+            blurb: "",
             controls: vec![Ctrl::SliderF32 {
                 id: "speed", label: "Speed", min: 1.0, max: 10.0,
                 get: crate::ui_tempo::tempo, set: crate::ui_tempo::set_tempo, unit: "x",
@@ -236,26 +236,19 @@ pub fn model() -> Vec<Tab> {
     gameplay.push(Section {
         title: "Skill advisor",
         icon: '\u{E734}',
-        blurb: "Maximize career rating on the end-of-career skill screen. Open that screen first, then Recommend.",
+        blurb: "",
         controls: vec![Ctrl::Custom(Custom::SkillAdvisor)],
-    });
-    gameplay.push(Section {
-        title: "Tools",
-        icon: '\u{E713}',
-        blurb: "Auto-remove followers (open Friends -> Followers, then toggle on). Human-paced.",
-        controls: vec![Ctrl::Toggle { id: "unf", label: "Auto-unfollow followers", get: crate::followers::is_enabled, set: crate::followers::set_enabled }],
     });
     gameplay.push(Section {
         title: "Career log",
         icon: '\u{E81C}',
-        blurb: "Saves each training career (turn by turn) to trackside-careers for later analysis. No account details are written, so these files are safe to share.",
+        blurb: "",
         controls: vec![Ctrl::Custom(Custom::CareerLog)],
     });
     gameplay.push(Section {
-        title: "Reset run",
+        title: "",
         icon: '\u{E5D5}',
-        blurb: "Give up the career you are in and go straight into the next one. Asks once before \
-                it does it - this cannot be undone.",
+        blurb: "",
         controls: vec![Ctrl::Custom(Custom::ResetRun)],
     });
     tabs.push(Tab { name: "Gameplay", icon: '\u{E768}', sections: gameplay });
@@ -270,25 +263,25 @@ pub fn model() -> Vec<Tab> {
             Section {
                 title: "Deck profiles",
                 icon: '\u{E74E}',
-                blurb: "Save your team and swap the whole 15 with one click.",
+                blurb: "",
                 controls: vec![Ctrl::Custom(Custom::TtPadder)],
             },
             Section {
                 title: "Opponent hunter",
                 icon: '\u{E721}',
-                blurb: "Auto-refresh the opponent list until a trainer you name shows up.",
+                blurb: "",
                 controls: vec![Ctrl::Custom(Custom::TtHunter)],
             },
             Section {
                 title: "Auto player",
                 icon: '\u{E768}',
-                blurb: "Run Team Trials races back to back until your race points run out.",
+                blurb: "",
                 controls: vec![Ctrl::Custom(Custom::TtPlayer)],
             },
             Section {
                 title: "TT Capture",
                 icon: '\u{E74E}',
-                blurb: "Saves every Team Trials result to your local Trackside data folder for later analysis.",
+                blurb: "",
                 controls: vec![Ctrl::Custom(Custom::TeamTrials)],
             },
         ],
@@ -305,20 +298,23 @@ pub fn model() -> Vec<Tab> {
             Section {
                 title: "Room finder",
                 icon: '\u{E774}',
-                blurb: "Auto-refresh the Room Match list until a room matches your filters.",
+                blurb: "",
                 controls: vec![Ctrl::Custom(Custom::RoomFinder)],
             },
             Section {
                 title: "Room watcher",
                 icon: '\u{E8B2}',
-                blurb: "Run every signed-up Room Match race that's ready, one after another.",
+                blurb: "",
                 controls: vec![Ctrl::Custom(Custom::RoomWatcher)],
             },
             Section {
                 title: "Follower pruner",
                 icon: '\u{E8FA}',
-                blurb: "Trim the oldest-inactive followers when you're near the 1000 cap.",
-                controls: vec![Ctrl::Custom(Custom::Followers)],
+                blurb: "",
+                controls: vec![
+                    Ctrl::Toggle { id: "unf", label: "Auto-unfollow followers", get: crate::followers::is_enabled, set: crate::followers::set_enabled },
+                    Ctrl::Custom(Custom::Followers),
+                ],
             },
         ],
     });
@@ -334,21 +330,21 @@ pub fn model() -> Vec<Tab> {
             Section {
                 title: "Freecam",
                 icon: '\u{E722}',
-                blurb: "3rd-person race camera with per-circuit presets.",
+                blurb: "",
                 controls: vec![Ctrl::Custom(Custom::Freecam)],
             },
             // 2) Key bindings — rebind every freecam control.
             Section {
                 title: "Key bindings",
                 icon: '\u{E765}',
-                blurb: "Rebind the freecam controls to any key.",
+                blurb: "",
                 controls: vec![Ctrl::Custom(Custom::KeyBinds)],
             },
             // 3) Telemetry — the whole broadcast HUD (independent of freecam), with its panels.
             Section {
                 title: "Race summary",
                 icon: '\u{E9D9}',
-                blurb: "After every race: finish order, each runner's stats, and the skills that fired.",
+                blurb: "",
                 controls: vec![
                     Ctrl::Toggle { id: "rsum", label: "Show after each race", get: crate::settings::race_summary, set: crate::settings::set_race_summary },
                     Ctrl::Help("Built from the game's own race simulation the moment the result panel appears - watched or skipped. Click a runner to see when and where each skill fired; debuffs show who they hit. Close it with the X; it comes back after the next race."),
@@ -358,7 +354,7 @@ pub fn model() -> Vec<Tab> {
             Section {
                 title: "Telemetry",
                 icon: '\u{E9D9}',
-                blurb: "Live broadcast HUD — shows all the data during any race, freecam or not.",
+                blurb: "",
                 controls: vec![
                     Ctrl::Toggle { id: "tel", label: "Telemetry HUD", get: crate::settings::telemetry, set: crate::settings::set_telemetry },
                     Ctrl::Toggle { id: "tmn", label: "Main panel (followed Uma)", get: crate::settings::tele_main, set: crate::settings::set_tele_main },
@@ -379,7 +375,7 @@ pub fn model() -> Vec<Tab> {
         ],
     });
 
-    // ── 3) VISUALS ───────────────────────────────────────────────────────────
+    // ── 3) VISUALS (graphics + frame rate / performance) ─────────────────────
     tabs.push(Tab {
         name: "Visuals",
         icon: '\u{E790}',
@@ -387,44 +383,22 @@ pub fn model() -> Vec<Tab> {
             Section {
                 title: "Graphics",
                 icon: '\u{E790}',
-                blurb: "Force full 3D model quality, beyond the in-game cap.",
+                blurb: "",
                 controls: vec![
                     Ctrl::Toggle { id: "gq", label: "Max 3D quality", get: crate::settings::gfx_quality, set: crate::settings::set_gfx_quality },
                     Ctrl::Toggle { id: "ge", label: "Enhanced textures & shadows", get: crate::settings::gfx_extras, set: crate::settings::set_gfx_extras },
+                    Ctrl::Toggle { id: "cyspring", label: "Uncap cloth physics", get: crate::settings::cyspring_uncap, set: crate::settings::set_cyspring_uncap },
+                    Ctrl::Toggle { id: "lowspec", label: "Low resources mode", get: crate::settings::low_spec, set: crate::settings::set_low_spec },
                     Ctrl::Cycle { id: "aa", label: "Anti-aliasing", label_of: aa_label, next: cycle_aa },
-                    Ctrl::Note("Anti-aliasing smooths jagged edges (in-engine MSAA). Applies on the next scene / character load."),
                 ],
             },
             Section {
                 title: "Colour theme",
                 icon: '\u{E790}',
-                blurb: "Accent colours from the racing silks of keiba legends.",
+                blurb: "",
                 controls: vec![
                     Ctrl::Cycle { id: "silk", label: "Silk", label_of: theme_label, next: cycle_theme },
                     Ctrl::Toggle { id: "silkrnd", label: "Random silk on open", get: crate::settings::theme_random, set: crate::settings::set_theme_random },
-                ],
-            },
-            Section {
-                title: "Cloth physics",
-                icon: '\u{EA86}',
-                blurb: "Uncap hair / cloth physics so they stay smooth at high FPS.",
-                controls: vec![Ctrl::Toggle { id: "cyspring", label: "Uncap cloth physics", get: crate::settings::cyspring_uncap, set: crate::settings::set_cyspring_uncap }],
-            },
-        ],
-    });
-
-    // ── 4) PERFORMANCE ───────────────────────────────────────────────────────
-    tabs.push(Tab {
-        name: "Performance",
-        icon: '\u{E9D9}',
-        sections: vec![
-            Section {
-                title: "Low resources mode",
-                icon: '\u{E950}',
-                blurb: "Potato mode: lowest quality, no shadows/AA, lighter physics.",
-                controls: vec![
-                    Ctrl::Toggle { id: "lowspec", label: "Low resources mode", get: crate::settings::low_spec, set: crate::settings::set_low_spec },
-                    Ctrl::Note("Overrides Visuals. Applies on next scene load."),
                 ],
             },
             Section {
@@ -434,7 +408,6 @@ pub fn model() -> Vec<Tab> {
                 controls: vec![
                     Ctrl::Custom(Custom::Fps),
                     Ctrl::Cycle { id: "vsync", label: "V-Sync", label_of: vsync_label, next: cycle_vsync },
-                    Ctrl::Note("On removes screen tearing (syncs to your monitor). Overrides the FPS cap."),
                 ],
             },
         ],
@@ -461,8 +434,7 @@ pub fn model() -> Vec<Tab> {
     interface.push(Section {
         title: "Streamer mode",
         icon: '\u{E04B}',
-        blurb: "Hide every on-screen sign of Trackside. Your menu key still opens this menu so you \
-                can switch it back off - nothing else draws.",
+        blurb: "",
         controls: vec![Ctrl::Toggle {
             id: "streamer",
             label: "Hide all overlays",
@@ -473,13 +445,13 @@ pub fn model() -> Vec<Tab> {
     interface.push(Section {
         title: "Affinity numbers",
         icon: '\u{E8C9}',
-        blurb: "Show the exact succession affinity on the Legacy Select screen.",
+        blurb: "",
         controls: vec![Ctrl::Custom(Custom::Affinity)],
     });
     interface.push(Section {
         title: "Energy counter",
         icon: '\u{E945}',
-        blurb: "Show JP-style current / max energy numbers anchored over the career energy bar.",
+        blurb: "",
         controls: vec![Ctrl::Custom(Custom::EnergyCounter)],
     });
     #[cfg(feature = "banner")]
@@ -502,7 +474,7 @@ pub fn model() -> Vec<Tab> {
             Section {
                 title: "Companion plugins",
                 icon: '\u{E7C3}',
-                blurb: "horseACT runs here as a plugin, straight from its own releases. The built-in exporters stay as a fallback and stand down while it is active.",
+                blurb: "",
                 controls: vec![
                     Ctrl::Custom(Custom::HorseAct),
                     Ctrl::Toggle { id: "rex", label: "Legacy race export (built-in)", get: crate::settings::race_export, set: crate::settings::set_race_export },
@@ -520,7 +492,7 @@ pub fn model() -> Vec<Tab> {
             Section {
                 title: "Local plugins",
                 icon: '\u{E713}',
-                blurb: "Settings for standalone plugins in trackside_plugins\\. Drop a <name>.menu.cfg schema next to a plugin DLL to expose its settings here.",
+                blurb: "",
                 controls: vec![Ctrl::Custom(Custom::LocalPlugins)],
             },
         ],
@@ -548,12 +520,10 @@ pub fn model() -> Vec<Tab> {
     about.push(Section {
         title: "Diagnostics",
         icon: '\u{E90F}',
-        blurb: "Generate a report to debug problems (yours or another player's).",
+        blurb: "",
         controls: vec![
             Ctrl::Toggle { id: "diag", label: "Verbose logging", get: crate::diag::enabled, set: crate::diag::set_enabled },
-            Ctrl::Note("ON adds detailed per-event traces to trackside-logs/trackside-native.log. Turn on, reproduce the problem, then send that log."),
             Ctrl::Button { id: "diagdump", label: "Save diagnostic report", action: crate::diag::dump_action },
-            Ctrl::Note("Writes a one-shot trackside-logs/trackside-diag.txt (version, hooks, settings) — send that file."),
             // Screen probe - names whatever screen is live, which is what every UI-driving feature
             // needs first. Draws nothing unless verbose logging is on: it is a dev tool, and its
             // output only goes to the log it enables.
@@ -564,8 +534,6 @@ pub fn model() -> Vec<Tab> {
             // a recording on disk overrides the room watcher's built-in flow in dev builds.
             #[cfg(feature = "devtools")]
             Ctrl::Toggle { id: "clickrec", label: "Record my clicks (dev)", get: crate::roomwatch::recording, set: crate::roomwatch::set_recording },
-            #[cfg(feature = "devtools")]
-            Ctrl::Note("Writes every button press (by object path) to trackside-logs/click-recording.txt. A recording on disk replaces the room watcher's built-in flow until deleted."),
             // Icon ripper — reachable from ANY screen (rank emblems show on career profile,
             // veteran list, home…), not just the optimizer's skill-screen footer.
             #[cfg(feature = "banner")]

@@ -22,48 +22,65 @@ use crate::ipc;
 // ── Accent family — resolved through the active silk theme (see theme.rs) ──
 // These are functions (not consts) so switching a theme recolours the whole UI at once.
 // The neutral graphite base below stays fixed for readability across all themes.
-// Fixed neutral hairlines (quiet borders on dark graphite surfaces).
-const HAIRLINE: [f32; 4] = [1.0, 1.0, 1.0, 0.08];
-const HAIRLINE_HI: [f32; 4] = [1.0, 1.0, 1.0, 0.16];
+// Night Paddock palette — crisp dark slate surfaces, 1px quiet hairlines, single silk accent.
+const HAIRLINE: [f32; 4] = [1.0, 1.0, 1.0, 0.09];
+const HAIRLINE_HI: [f32; 4] = [1.0, 1.0, 1.0, 0.18];
 
 pub(crate) fn accent() -> [f32; 4] { crate::theme::accent() }
 pub(crate) fn accent_hi() -> [f32; 4] { crate::theme::accent_hi() }
-fn border() -> [f32; 4] { [1.0, 1.0, 1.0, 0.10] }
+fn border() -> [f32; 4] { HAIRLINE }
 fn amber_soft() -> [f32; 4] { crate::theme::accent_a(0.18) } // accent soft (name kept for reuse)
-fn amber_med() -> [f32; 4] { crate::theme::accent_a(0.34) }
+fn amber_med() -> [f32; 4] { crate::theme::accent_a(0.32) }
+#[allow(dead_code)]
 fn card_border() -> [f32; 4] { HAIRLINE } // quiet neutral card outline
-fn badge_bg() -> [f32; 4] { [1.0, 1.0, 1.0, 0.06] } // rounded square behind a section icon
-fn sel_bg() -> [f32; 4] { [1.0, 1.0, 1.0, 0.07] } // selected sidebar row
 #[allow(dead_code)]
-fn grad_l() -> [f32; 4] { crate::theme::grad_l() } // kept for compatibility
+fn badge_bg() -> [f32; 4] { [1.0, 1.0, 1.0, 0.05] }
 #[allow(dead_code)]
-fn grad_r() -> [f32; 4] { crate::theme::grad_r() } // kept for compatibility
+fn sel_bg() -> [f32; 4] { [1.0, 1.0, 1.0, 0.06] }
+#[allow(dead_code)]
+fn grad_l() -> [f32; 4] { crate::theme::grad_l() }
+#[allow(dead_code)]
+fn grad_r() -> [f32; 4] { crate::theme::grad_r() }
 
 // Fixed content palette — pub(crate) so feature panels moved out of overlay can theme with it.
 pub(crate) const PINK: [f32; 4] = [0.86, 0.52, 0.70, 1.0]; // muted rose — race FIGHT/SPURT tags only
-pub(crate) const TEXT: [f32; 4] = [0.90, 0.93, 0.93, 1.0];
-pub(crate) const DIM: [f32; 4] = [0.55, 0.60, 0.60, 1.0]; // cool neutral gray
-pub(crate) const GOLD: [f32; 4] = [0.80, 0.70, 0.52, 1.0]; // race HUD only (leader / highlights)
-pub(crate) const GOOD: [f32; 4] = [0.55, 0.82, 0.66, 1.0];
-pub(crate) const WARN: [f32; 4] = [0.95, 0.74, 0.48, 1.0];
-pub(crate) const BAD: [f32; 4] = [0.92, 0.50, 0.60, 1.0];
-pub(crate) const BLUE: [f32; 4] = [0.58, 0.72, 1.0, 1.0];
+pub(crate) const TEXT: [f32; 4] = [0.902, 0.918, 0.933, 1.0]; // #e6eaee
+pub(crate) const DIM: [f32; 4] = [0.545, 0.580, 0.620, 1.0];  // #8b949e
+pub(crate) const GOLD: [f32; 4] = [0.80, 0.70, 0.52, 1.0];    // race HUD only (leader / highlights)
+pub(crate) const GOOD: [f32; 4] = [0.40, 0.79, 0.52, 1.0];    // #65c985
+pub(crate) const WARN: [f32; 4] = [0.95, 0.74, 0.44, 1.0];
+pub(crate) const BAD: [f32; 4] = [0.92, 0.46, 0.52, 1.0];
+pub(crate) const BLUE: [f32; 4] = [0.45, 0.68, 0.96, 1.0];
 
-const PANEL_BG: [f32; 4] = [0.066, 0.076, 0.078, 0.985]; // page behind the cards (graphite)
-const TITLE_BG: [f32; 4] = [0.090, 0.104, 0.106, 1.0];
-const TITLE_BG_ON: [f32; 4] = [0.120, 0.150, 0.150, 1.0];
-const FRAME_BG: [f32; 4] = [0.140, 0.160, 0.162, 1.0];
-const FRAME_HI: [f32; 4] = [0.185, 0.212, 0.214, 1.0];
-pub(crate) const BTN_BG: [f32; 4] = [0.150, 0.178, 0.180, 1.0];
-pub(crate) const BTN_HI: [f32; 4] = [0.200, 0.238, 0.240, 1.0];
+const PANEL_BG: [f32; 4] = [0.078, 0.086, 0.094, 0.985]; // #141618
+const TITLE_BG: [f32; 4] = [0.063, 0.071, 0.078, 1.0];   // #101214
+const TITLE_BG_ON: [f32; 4] = [0.106, 0.118, 0.133, 1.0];
+const FRAME_BG: [f32; 4] = [0.063, 0.071, 0.078, 1.0];   // #101214
+const FRAME_HI: [f32; 4] = [0.137, 0.157, 0.180, 1.0];   // #23282e
+pub(crate) const BTN_BG: [f32; 4] = [0.137, 0.157, 0.180, 1.0]; // #23282e
+pub(crate) const BTN_HI: [f32; 4] = [0.176, 0.200, 0.227, 1.0]; // #2d333a
 
 // Menu chrome.
-const SIDEBAR_BG: [f32; 4] = [0.044, 0.052, 0.053, 1.0]; // sidebar column (near-neutral dark)
-const CARD_BG: [f32; 4] = [0.115, 0.132, 0.134, 0.97]; // section card (lighter, floats on page)
-const TRACK_BG: [f32; 4] = [0.180, 0.208, 0.210, 1.0]; // slider track
+const SIDEBAR_BG: [f32; 4] = [0.063, 0.071, 0.078, 1.0]; // #101214 (recessed tab bar / footer)
+#[allow(dead_code)]
+const CARD_BG: [f32; 4] = [0.106, 0.118, 0.133, 0.98];   // #1b1e22
+const TRACK_BG: [f32; 4] = [0.063, 0.071, 0.078, 1.0];   // #101214
+#[allow(dead_code)]
 const SIDEBAR_W: f32 = 176.0;
-const MENU_W: f32 = 720.0;
-const MENU_H: f32 = 720.0;
+const MENU_W: f32 = 400.0;
+const MENU_H: f32 = 560.0;
+const MENU_MIN_W: f32 = 340.0;
+const MENU_MIN_H: f32 = 340.0;
+
+fn short_tab_label(name: &str) -> &str {
+    match name {
+        "Team Trials" => "Trials",
+        "Automation" => "Auto",
+        "Race Director" => "Race",
+        "Interface" => "UI",
+        other => other,
+    }
+}
 
 /// Global display-scale factor for every overlay window: 1.0 at 1080p, ~2.0 at 4K, clamped. Shared
 /// so ALL windows (menu, Race Director HUD, panels, dialogs) open at a sane size on high-DPI/4K —
@@ -481,14 +498,13 @@ pub struct HeavenOverlay {
     toggle_was_down: bool, // edge-detect the menu key so holding it doesn't toggle repeatedly
     last_all_hidden: bool, // tracks hide-all transitions so toggling hide ON closes an open menu
     tab: usize, // selected sidebar category
-    prev_tab: usize, // last frame's tab — detects switches to trigger the content fade-in
     preview_tab: Option<String>, // preview host only: tab to select on the first frame (by name)
     rail_right: bool,
     relayout: bool,
     last_menu_portrait: bool,
     fps_on: bool,
     fps_val: i32,
-    ui_tempo_val: f32,
+    unfocused_fps_val: i32,
     energy_pos: [f32; 2],
     energy_dirty: bool,
     last_frame: Option<Instant>,
@@ -611,14 +627,16 @@ impl HeavenOverlay {
             toggle_was_down: false,
             last_all_hidden: is_all_ingame_ui_hidden(),
             tab: 0,
-            prev_tab: 0,
             preview_tab: preview_open,
             rail_right: crate::settings::rail_right(),
             relayout: true, // snap to the rail on first frame
             last_menu_portrait: false,
             fps_on: cur > 0,
             fps_val: if cur > 0 { cur } else { 60 },
-            ui_tempo_val: crate::ui_tempo::tempo(),
+            unfocused_fps_val: {
+                let uf = crate::performance::fps::unfocused_cap();
+                if uf > 0 { uf } else { 15 }
+            },
             energy_pos: [ex, ey],
             energy_dirty: false,
             last_frame: None,
@@ -917,6 +935,8 @@ impl HeavenOverlay {
         // (The update prompt is the shared rich dialog drawn by selfupdate::draw_dialog below.)
         // Keep DOTween's timeScale pinned to our UI tempo (survives any game reset).
         crate::ui_tempo::enforce();
+        // Poll foreground window focus for unfocused FPS limiting.
+        crate::performance::fps::poll_focus();
 
         // Real frame rate. imgui's `io.framerate` is unreliable under hudhook (it gets a
         // fixed delta, so it always reads ~60). hudhook calls render() once per presented
@@ -1179,6 +1199,8 @@ impl HeavenOverlay {
             if !is_all_ingame_ui_hidden() && crate::race_summary::window_open() {
                 draw_race_summary_window(ui);
             }
+            // Declarative HUD windows pushed by standalone plugins via plugin_api.
+            draw_plugin_huds(ui);
             // Native Sweepy Advisor floating HUD — stays visible outside the Insert menu.
             if crate::sweepy::is_hud_open() {
                 crate::sweepy::ui::draw_hud_window(ui);
@@ -1229,18 +1251,18 @@ impl HeavenOverlay {
         let _c19 = ui.push_style_color(StyleColor::HeaderActive, amber_med());
         let _c20 = ui.push_style_color(StyleColor::Separator, border());
         let _c21 = ui.push_style_color(StyleColor::PlotHistogram, accent());
-        let _c22 = ui.push_style_color(StyleColor::ResizeGrip, [0.4, 0.4, 0.45, 0.25]);
-        let _c23 = ui.push_style_color(StyleColor::ResizeGripHovered, amber_med());
-        let _c24 = ui.push_style_color(StyleColor::ResizeGripActive, accent());
+        let _c22 = ui.push_style_color(StyleColor::ResizeGrip, [0.0, 0.0, 0.0, 0.0]);
+        let _c23 = ui.push_style_color(StyleColor::ResizeGripHovered, [0.0, 0.0, 0.0, 0.0]);
+        let _c24 = ui.push_style_color(StyleColor::ResizeGripActive, [0.0, 0.0, 0.0, 0.0]);
 
-        let _v0 = ui.push_style_var(StyleVar::WindowRounding(12.0));
-        let _v1 = ui.push_style_var(StyleVar::ChildRounding(8.0));
-        let _v2 = ui.push_style_var(StyleVar::FrameRounding(6.0));
-        let _v3 = ui.push_style_var(StyleVar::GrabRounding(6.0));
+        let _v0 = ui.push_style_var(StyleVar::WindowRounding(6.0));
+        let _v1 = ui.push_style_var(StyleVar::ChildRounding(6.0));
+        let _v2 = ui.push_style_var(StyleVar::FrameRounding(4.0));
+        let _v3 = ui.push_style_var(StyleVar::GrabRounding(4.0));
         let _v4 = ui.push_style_var(StyleVar::WindowBorderSize(1.0));
-        let _v5 = ui.push_style_var(StyleVar::WindowPadding([12.0, 12.0]));
+        let _v5 = ui.push_style_var(StyleVar::WindowPadding([0.0, 0.0]));
         let _v6 = ui.push_style_var(StyleVar::FramePadding([8.0, 4.0]));
-        let _v7 = ui.push_style_var(StyleVar::ItemSpacing([8.0, 8.0]));
+        let _v7 = ui.push_style_var(StyleVar::ItemSpacing([8.0, 6.0]));
         let _v8 = ui.push_style_var(StyleVar::ScrollbarRounding(4.0));
         let _v9 = ui.push_style_var(StyleVar::WindowTitleAlign([0.0, 0.5]));
 
@@ -1280,23 +1302,27 @@ impl HeavenOverlay {
         let menu_key = if portrait_menu { "menu_portrait" } else { "menu" };
         // Restore the user's saved menu size/position if they've moved/resized it before.
         let saved = crate::settings::win_rect(menu_key);
-        let (w, h) = if portrait_menu {
+        let d = dpi(ui);
+        let (min_w, min_h, max_w, max_h, w, h) = if portrait_menu {
             let max_w = (dw - 16.0).max(260.0).min((dw - 8.0).max(160.0));
             let max_h = (dh - 28.0).max(220.0);
-            match saved {
-                Some(r) => (r[2].clamp(260.0_f32.min(max_w), max_w), r[3].clamp(240.0_f32.min(max_h), max_h)),
+            let min_w = 260.0_f32.min(max_w);
+            let min_h = 240.0_f32.min(max_h);
+            let (w, h) = match saved {
+                Some(r) => (r[2].clamp(min_w, max_w), r[3].clamp(min_h, max_h)),
                 None => (max_w, (dh * 0.72).clamp(320.0_f32.min(max_h), max_h)),
-            }
+            };
+            (min_w, min_h, max_w, max_h, w, h)
         } else {
-            match saved {
-                Some(r) => (r[2].clamp(280.0, (dw - 28.0).max(280.0)), r[3].clamp(200.0, (dh - 28.0).max(200.0))),
-                None => {
-                    // First-open size scales to the display so the menu isn't tiny on 4K/high-DPI.
-                    // The uniform-zoom `s` (= width / MENU_W) then scales text+layout to match.
-                    let dpi = (dh / 1080.0).clamp(1.0, 3.0);
-                    ((MENU_W * dpi).min(dw - 28.0), (MENU_H * dpi).min(dh - 28.0))
-                }
-            }
+            let min_w = (MENU_MIN_W * d).min((dw - 16.0).max(320.0));
+            let min_h = (MENU_MIN_H * d).min((dh - 16.0).max(240.0));
+            let max_w = (dw - 16.0).max(min_w);
+            let max_h = (dh - 16.0).max(min_h);
+            let (w, h) = match saved {
+                Some(r) => (r[2].clamp(min_w, max_w), r[3].clamp(min_h, max_h)),
+                None => ((MENU_W * d).clamp(min_w, max_w), (MENU_H * d).clamp(min_h, max_h)),
+            };
+            (min_w, min_h, max_w, max_h, w, h)
         };
         // Default position from the centered/rail layout (used on first open or a relayout toggle).
         let default_pos = if portrait_menu {
@@ -1332,7 +1358,6 @@ impl HeavenOverlay {
         if let Some(name) = self.preview_tab.take() {
             if let Some(i) = tabs.iter().position(|t| t.eq_ignore_ascii_case(&name)) {
                 self.tab = i;
-                self.prev_tab = i;
             }
         }
         if self.tab >= tabs.len() {
@@ -1347,18 +1372,16 @@ impl HeavenOverlay {
         if cur_fps > 0 {
             self.fps_val = cur_fps;
         }
-        self.ui_tempo_val = crate::ui_tempo::tempo();
+        let cur_uf = crate::performance::fps::unfocused_cap();
+        if cur_uf > 0 {
+            self.unfocused_fps_val = cur_uf;
+        }
 
         let relayout = &mut self.relayout;
         let rail_right = &mut self.rail_right;
         let fps_on = &mut self.fps_on;
         let fps_val = &mut self.fps_val;
-        let ui_tempo_val = &mut self.ui_tempo_val;
-        // A tab switch (from last frame) resets the content fade-in to 0.
-        if self.tab != self.prev_tab {
-            anim_set("tab_fade", 0.0);
-            self.prev_tab = self.tab;
-        }
+        let unfocused_fps_val = &mut self.unfocused_fps_val;
         let tab = &mut self.tab;
         // (FRAME_DT is published at the top of render — see the wall-clock block — so windows
         // that draw with the menu CLOSED animate in real time too.)
@@ -1376,8 +1399,9 @@ impl HeavenOverlay {
         #[cfg(feature = "banner")]
         let intro_force = &mut self.intro_force;
 
-        ui.window("Trackside")
+        ui.window("Tokei")
             .size([w, h], size_cond) // initial size; user can drag-resize
+            .size_constraints([min_w, min_h], [max_w, max_h])
             .position(pos, cond)
             .title_bar(false)
             .collapsible(false)
@@ -1385,331 +1409,202 @@ impl HeavenOverlay {
             .build(|| {
                 let p0 = ui.window_pos();
                 let wsz = ui.window_size();
-                // UNIFORM zoom: one scale factor from the window width (base = default menu width)
-                // drives EVERYTHING together — text, the sidebar, the nav rows and widget spacing —
-                // so dragging the menu bigger grows the whole thing proportionally, not just text.
-                let s = (wsz[0] / MENU_W).clamp(0.85, 2.5);
+                let s = dpi(ui);
                 ui.set_window_font_scale(s);
-                let sbw = SIDEBAR_W * s; // scaled sidebar width (all sidebar layout keys off this)
-                let _sp_is = ui.push_style_var(StyleVar::ItemSpacing([8.0 * s, 8.0 * s]));
-                let _sp_fp = ui.push_style_var(StyleVar::FramePadding([8.0 * s, 4.0 * s]));
-                let pmax = [p0[0] + wsz[0], p0[1] + wsz[1]];
-                let _ = pmax;
-                // Background image removed for now — plain PANEL_BG window. The tileable
-                // constellation texture (BG_TEX / assets/background.rgba) is still loaded, so
-                // restoring it is just re-adding the add_image + scrim draw here.
-                // Darker sidebar strip on the left (rounded only on the left to match the window).
-                ui.get_window_draw_list()
-                    .add_rect(p0, [p0[0] + sbw, p0[1] + wsz[1]], SIDEBAR_BG)
-                    .filled(true)
-                    .rounding(12.0)
-                    .round_top_right(false)
-                    .round_bot_right(false)
-                    .build();
-                ui.columns(2, "##menu", false);
-                ui.set_column_width(0, sbw);
+                let _sp_is = ui.push_style_var(StyleVar::ItemSpacing([12.0 * s, 8.0 * s]));
+                let _sp_fp = ui.push_style_var(StyleVar::FramePadding([10.0 * s, 4.0 * s]));
+                let _ = (icon_font, crest_tex, logo_tex, sil_tex, banner_tex);
 
-                // ── sidebar: clean "Trackside" wordmark (replaces the crest + logo art) ──
-                // The crest/orb/logo/silhouette textures are still loaded but intentionally no
-                // longer drawn (flat rebrand); we render a simple theme-font wordmark instead.
-                #[cfg(feature = "banner")]
-                let _ = (crest_tex, logo_tex, sil_tex);
+                let hdr_h = 28.0 * s;
+                let pad_x = 16.0 * s;
+                let plugins_idx: Option<usize> = tabs.iter().position(|&t| t == "Plugins");
+                let about_idx: Option<usize> = tabs.iter().position(|&t| t == "About");
+
+                // ── 1. Solid silk-accent top title bar (Tokei + Plugins + About) ──
                 {
-                    let top = 18.0 * s;
-                    // Scale the 18px title font up for a logo-sized wordmark (on top of the
-                    // menu-wide display scale `s`, which we must restore afterwards).
-                    // "Trackside" is longer than the old wordmark, so a smaller scale keeps
-                    // it inside the sidebar width.
-                    let scale = 1.45;
-                    let line_h = 18.0 * scale * s;
-                    let _t = TITLE_FONT.with(|c| c.get()).map(|f| ui.push_font(f));
-                    ui.set_window_font_scale(scale * s);
-                    let label = "Trackside";
-                    let tw = ui.calc_text_size(label)[0];
-                    ui.set_cursor_pos([((sbw - tw) * 0.5).max(10.0), top]);
-                    ui.text_colored(TEXT, label);
-                    ui.set_window_font_scale(s);
-                    // Thin accent underline, matched to the wordmark width — a clean divider.
-                    let uw = tw.min(sbw - 24.0 * s);
-                    let ux = p0[0] + (sbw - uw) * 0.5;
-                    let uy = p0[1] + top + line_h + 5.0 * s;
-                    ui.get_window_draw_list()
-                        .add_line([ux, uy], [ux + uw, uy], crate::theme::accent_a(0.55))
-                        .thickness(1.5)
+                    let on_acc = crate::theme::on_accent();
+                    let on_acc_dim = [on_acc[0], on_acc[1], on_acc[2], 0.72];
+                    let dl = ui.get_window_draw_list();
+                    dl.add_rect(p0, [p0[0] + wsz[0], p0[1] + hdr_h], accent())
+                        .filled(true)
+                        .rounding(6.0)
+                        .round_bot_left(false)
+                        .round_bot_right(false)
                         .build();
-                    ui.set_cursor_pos([10.0 * s, top + line_h + 16.0 * s]);
+                    drop(dl);
+
+                    let hy = p0[1] + (hdr_h - ui.text_line_height()) * 0.5;
+                    let hx = p0[0] + pad_x;
+                    let hw = if let Some(f) = TITLE_FONT.with(|c| c.get()) {
+                        let _t = ui.push_font(f);
+                        ui.get_window_draw_list().add_text([hx, hy], on_acc, "Tokei");
+                        ui.calc_text_size("Tokei")[0]
+                    } else {
+                        ui.get_window_draw_list().add_text([hx, hy], on_acc, "Tokei");
+                        ui.calc_text_size("Tokei")[0]
+                    };
+                    let ver_s = concat!("v", env!("CARGO_PKG_VERSION"));
+                    ui.get_window_draw_list().add_text([hx + hw + 7.0 * s, hy], on_acc_dim, ver_s);
+
+                    // Right-aligned "Plugins" and "About" triggers in the top bar
+                    let mut rx = p0[0] + wsz[0] - pad_x;
+                    let top_btns: [(Option<usize>, &str, &str); 2] = [
+                        (about_idx, "About", "about"),
+                        (plugins_idx, "Plugins", "plugins"),
+                    ];
+                    for (opt_i, lbl, key) in top_btns {
+                        if let Some(ti) = opt_i {
+                            let ts = ui.calc_text_size(lbl);
+                            let bpad_x = 8.0 * s;
+                            let bh = 20.0 * s;
+                            let bw = ts[0] + bpad_x * 2.0;
+                            let bp = [rx - bw, p0[1] + (hdr_h - bh) * 0.5];
+                            ui.set_cursor_screen_pos(bp);
+                            if ui.invisible_button(format!("##top_{key}"), [bw, bh]) {
+                                *tab = ti;
+                            }
+                            let sel = *tab == ti;
+                            let hov = ui.is_item_hovered();
+                            let hv = anim_step(&format!("tophov_{key}"), if hov { 1.0 } else { 0.0 }, 20.0);
+                            let dl = ui.get_window_draw_list();
+                            if sel {
+                                dl.add_rect(bp, [bp[0] + bw, bp[1] + bh], [0.0, 0.0, 0.0, 0.22])
+                                    .filled(true)
+                                    .rounding(4.0 * s)
+                                    .build();
+                            } else if hv > 0.01 {
+                                dl.add_rect(bp, [bp[0] + bw, bp[1] + bh], [0.0, 0.0, 0.0, 0.10 * hv])
+                                    .filled(true)
+                                    .rounding(4.0 * s)
+                                    .build();
+                            }
+                            let tcol = if sel { on_acc } else { lerp_col(on_acc_dim, on_acc, hv) };
+                            let tx = bp[0] + (bw - ts[0]) * 0.5;
+                            let ty = bp[1] + (bh - ts[1]) * 0.5;
+                            if let Some(f) = NAV_FONT.with(|c| c.get()) {
+                                let _t = ui.push_font(f);
+                                dl.add_text([tx, ty], tcol, lbl);
+                            } else {
+                                dl.add_text([tx, ty], tcol, lbl);
+                            }
+                            rx = bp[0] - 6.0 * s;
+                        }
+                    }
+                }
+
+                // ── 2. Single-row horizontal tab bar (6 tabs; Plugins & About live in top bar) ──
+                let tab_bar_y0 = p0[1] + hdr_h;
+                let tab_row_h = 28.0 * s;
+                let tab_pad_x = 7.0 * s;
+                let tab_bar_y1 = tab_bar_y0 + tab_row_h;
+                let mut tab_positions: Vec<(usize, [f32; 2], f32, f32, &str)> = Vec::with_capacity(tabs.len());
+                {
+                    let mut cx = p0[0] + 6.0 * s;
+                    for (i, name) in tabs.iter().enumerate() {
+                        if Some(i) == about_idx || Some(i) == plugins_idx {
+                            continue;
+                        }
+                        let lbl = short_tab_label(name);
+                        let tw = ui.calc_text_size(lbl)[0] + tab_pad_x * 2.0;
+                        tab_positions.push((i, [cx, tab_bar_y0], tw, tab_row_h, lbl));
+                        cx += tw;
+                    }
                 }
                 {
-                    // The selected/hover backgrounds are drawn by hand (animated), so the
-                    // selectable itself stays transparent.
-                    let _hs = ui.push_style_color(StyleColor::Header, [0.0, 0.0, 0.0, 0.0]);
-                    let _hh = ui.push_style_color(StyleColor::HeaderHovered, [0.0, 0.0, 0.0, 0.0]);
-                    let _ha = ui.push_style_color(StyleColor::HeaderActive, [0.0, 0.0, 0.0, 0.0]);
-                    let _fr = ui.push_style_var(StyleVar::FrameRounding(8.0 * s));
-                    let nav_y0 = ui.cursor_pos()[1];
-                    // Distribute the items evenly down the available space (above the silhouette)
-                    // so the column looks ordered, with larger icons and clear separation —
-                    // instead of small icons bunched at the top with empty bar below.
-                    let n_items = tabs.len() as f32;
-                    let bottom_limit = wsz[1] - 34.0 * s; // reserve only the footer line
-                    let nav_avail = (bottom_limit - nav_y0).max(n_items * 46.0 * s);
-                    let nav_pitch = (nav_avail / n_items).clamp(46.0 * s, 56.0 * s);
-                    let nav_half = nav_pitch * 0.5;
-                    // Every sidebar length is a multiple of `s` (the zoom the text uses), so the
-                    // icon plate, tab and label keep their proportions at any menu size. The plate
-                    // is capped to the tab's height minus a 2*s margin: on a short menu the pitch
-                    // bottoms out and the full 46*s plate stuck out of a 40*s tab.
-                    let tab_h = nav_pitch - 6.0 * s;
-                    let bh = (21.0 * s + 2.0 * s).min((tab_h - 4.0 * s) * 0.5); // plate half-size
-                    let icon_k = bh / (23.0 * s); // glyph shrinks with the plate
-                    // Animated active background + solid 3px accent bar that slide toward the
-                    // selected row (~160 ms). Drawn BEFORE the rows so content sits on top.
-                    let active_y = anim_step("nav_bar_y", nav_y0 + (*tab as f32) * nav_pitch, 12.0);
-                    {
-                        let dl = ui.get_window_draw_list();
-                        dl.add_rect(
-                            [p0[0] + 8.0 * s, p0[1] + active_y + 4.0 * s],
-                            [p0[0] + sbw - 8.0 * s, p0[1] + active_y + nav_pitch - 4.0 * s],
-                            sel_bg(),
-                        )
+                    let dl = ui.get_window_draw_list();
+                    dl.add_rect([p0[0], tab_bar_y0], [p0[0] + wsz[0], tab_bar_y1], SIDEBAR_BG)
                         .filled(true)
-                        .rounding(8.0 * s)
                         .build();
-                        dl.add_rect(
-                            [p0[0] + 8.0 * s, p0[1] + active_y + 4.0 * s],
-                            [p0[0] + sbw - 8.0 * s, p0[1] + active_y + nav_pitch - 4.0 * s],
-                            HAIRLINE,
-                        )
-                        .rounding(8.0 * s)
+                    dl.add_line([p0[0], tab_bar_y1], [p0[0] + wsz[0], tab_bar_y1], HAIRLINE)
                         .thickness(1.0)
                         .build();
+                }
+
+                // Animated sliding underline target for the active tab (hidden when About is selected)
+                let (mut tgt_x, mut tgt_y, mut tgt_w) = (p0[0] + 6.0 * s, tab_bar_y1 - 2.0 * s, 40.0 * s);
+                let mut has_tab_sel = false;
+                for &(i, tp, tw, th, lbl) in tab_positions.iter() {
+                    if tp[0] >= p0[0] + wsz[0] {
+                        continue;
+                    }
+                    let vis_w = tw.min((p0[0] + wsz[0] - tp[0]).max(0.0));
+                    let sel = *tab == i;
+                    ui.set_cursor_screen_pos(tp);
+                    if ui.invisible_button(format!("##toptab{i}"), [vis_w, th]) {
+                        *tab = i;
+                    }
+                    let hov = ui.is_item_hovered();
+                    let hv = anim_step(&format!("thov{i}"), if hov { 1.0 } else { 0.0 }, 20.0);
+                    let dl = ui.get_window_draw_list();
+                    dl.with_clip_rect([p0[0], tab_bar_y0], [p0[0] + wsz[0], tab_bar_y1], || {
+                        if hv > 0.01 && !sel {
+                            dl.add_rect(tp, [tp[0] + tw, tp[1] + th], [1.0, 1.0, 1.0, 0.04 * hv])
+                                .filled(true)
+                                .build();
+                        }
+                        let tcol = if sel { TEXT } else { lerp_col(DIM, TEXT, hv) };
+                        let ts = ui.calc_text_size(lbl);
+                        let tx = tp[0] + (tw - ts[0]) * 0.5;
+                        let ty = tp[1] + (th - ts[1]) * 0.5 - 1.0 * s;
+                        if let Some(f) = NAV_FONT.with(|c| c.get()) {
+                            let _t = ui.push_font(f);
+                            dl.add_text([tx, ty], tcol, lbl);
+                        } else {
+                            dl.add_text([tx, ty], tcol, lbl);
+                        }
+                    });
+                    if sel {
+                        tgt_x = tp[0];
+                        tgt_y = tp[1] + th - 2.0 * s;
+                        tgt_w = tw;
+                        has_tab_sel = true;
+                    }
+                }
+                if has_tab_sel {
+                    let ix = anim_step("tab_ind_x", tgt_x - p0[0], 18.0);
+                    let iw = anim_step("tab_ind_w", tgt_w, 18.0);
+                    let iy = anim_step("tab_ind_y", tgt_y - p0[1], 18.0);
+                    let dl = ui.get_window_draw_list();
+                    dl.with_clip_rect([p0[0], tab_bar_y0], [p0[0] + wsz[0], tab_bar_y1], || {
                         dl.add_rect(
-                            [p0[0] + 4.0 * s, p0[1] + active_y + nav_half - 12.0 * s],
-                            [p0[0] + 7.0 * s, p0[1] + active_y + nav_half + 12.0 * s],
+                            [p0[0] + ix, p0[1] + iy],
+                            [p0[0] + ix + iw, p0[1] + iy + 2.0 * s],
                             accent(),
                         )
                         .filled(true)
-                        .rounding(1.5 * s)
                         .build();
-                    }
-                    for (i, name) in tabs.iter().enumerate() {
-                        let cy = ui.cursor_pos()[1];
-                        let sel = *tab == i;
-                        // Empty selectable = the clickable pill background (taller row so the
-                        // larger crystal icons breathe).
-                        ui.set_cursor_pos([10.0 * s, cy]);
-                        if ui
-                            .selectable_config(format!("##nav{i}"))
-                            .selected(sel)
-                            .size([sbw - 20.0 * s, tab_h])
-                            .build()
-                        {
-                            *tab = i;
-                        }
-                        let hov = ui.is_item_hovered();
-                        // Eased hover amount (~100 ms ease-out) drives the wash + icon glow.
-                        let hv = anim_step(&format!("nav_h{i}"), if hov { 1.0 } else { 0.0 }, 22.0);
-                        if hv > 0.001 && !sel {
-                            ui.get_window_draw_list()
-                                .add_rect(
-                                    [p0[0] + 8.0 * s, p0[1] + cy + 4.0 * s],
-                                    [p0[0] + sbw - 8.0 * s, p0[1] + cy + nav_pitch - 4.0 * s],
-                                    [1.0, 1.0, 1.0, 0.04 * hv],
-                                )
-                                .filled(true)
-                                .rounding(8.0 * s)
-                                .build();
-                        }
-                        // States: normal, hover, active. Quiet neutral shift; accent stays on active mark.
-                        let nav_dim = [0.66, 0.70, 0.70, 1.0];
-                        let col = if sel { TEXT } else { lerp_col(nav_dim, TEXT, hv) };
-                        let icc = [p0[0] + 35.0 * s, p0[1] + cy + nav_half]; // icon centre
-                        {
-                            let dl = ui.get_window_draw_list();
-                            let badge = if sel {
-                                accent()
-                            } else {
-                                [1.0, 1.0, 1.0, 0.05 + 0.04 * hv]
-                            };
-                            dl.add_rect([icc[0] - bh, icc[1] - bh], [icc[0] + bh, icc[1] + bh], badge)
-                                .filled(true)
-                                .rounding(8.0 * s)
-                                .build();
-                        }
-                        if let Some(f) = icon_font {
-                            let _t = ui.push_font(f);
-                            // Scale the 16px MDL2 glyph up to fill the badge, then centre it
-                            // (on top of the menu-wide display scale `s`, restored after).
-                            ui.set_window_font_scale(1.6 * s * icon_k);
-                            let glyph = cat_icon(name);
-                            let gs = ui.calc_text_size(glyph);
-                            let gcol = if sel {
-                                crate::theme::on_accent() // dark, reads on the bright accent plate
-                            } else {
-                                lerp_col(DIM, TEXT, hv)
-                            };
-                            ui.get_window_draw_list()
-                                .add_text([icc[0] - gs[0] * 0.5, icc[1] - gs[1] * 0.5], gcol, glyph);
-                            ui.set_window_font_scale(s);
-                        }
-                        ui.set_cursor_pos([66.0 * s, cy + nav_half - 9.0 * s]);
-                        if let Some(f) = NAV_FONT.with(|c| c.get()) {
-                            let _t = ui.push_font(f);
-                            ui.text_colored(col, name);
-                        } else {
-                            ui.text_colored(col, name);
-                        }
-                        ui.set_cursor_pos([10.0 * s, cy + nav_pitch]);
-                    }
+                    });
                 }
 
-                // Discreet footer pinned to the very bottom of the sidebar.
-                {
-                    let ft = concat!("v", env!("CARGO_PKG_VERSION"), "   \u{00b7}   TheCing");
-                    let [fw, fh] = ui.calc_text_size(ft);
-                    ui.get_window_draw_list().add_text(
-                        [p0[0] + (sbw - fw) * 0.5, p0[1] + wsz[1] - fh - 4.0 * s],
-                        DIM,
-                        ft,
-                    );
-                }
+                // ── 3. Content area (instant swap, no window fade/rise) ──
+                let content_w = wsz[0] - pad_x - 4.0 * s;
+                let page_h = (wsz[1] - (tab_bar_y1 - p0[1]) - 1.0).max(80.0);
 
-                // Thin flat divider between the sidebar and the content column.
-                {
-                    let lx = p0[0] + sbw;
-                    let dl = ui.get_window_draw_list();
-                    dl.add_line([lx, p0[1] + 16.0 * s], [lx, p0[1] + wsz[1] - 16.0 * s], HAIRLINE)
-                        .thickness(1.0)
-                        .build();
-                }
-
-                ui.next_column();
-
-                // ── content column ──
-                let content_w = wsz[0] - sbw - 24.0 * s;
-
-                // Header: flat graphite strip with quiet neutral hairline and live metric chips.
-                {
-                    let sp = ui.cursor_screen_pos();
-                    let bh = 36.0 * s;
-                    let mx = [sp[0] + content_w, sp[1] + bh];
-                    {
-                        let dl = ui.get_window_draw_list();
-                        dl.add_rect(sp, mx, [0.100, 0.114, 0.116, 0.96]).filled(true).rounding(8.0 * s).build();
-                        dl.add_rect(sp, mx, HAIRLINE).rounding(8.0 * s).thickness(1.0).build();
-                        dl.add_circle([sp[0] + 16.0 * s, sp[1] + bh * 0.5], 4.0 * s, GOOD).filled(true).build();
-                    }
-                    let tf = TITLE_FONT.with(|c| c.get());
-                    let hx = sp[0] + 28.0 * s;
-                    let hy = sp[1] + bh * 0.5 - 9.0 * s;
-                    let hw = if let Some(f) = tf {
-                        let _t = ui.push_font(f);
-                        ui.get_window_draw_list().add_text([hx, hy], TEXT, "Trackside");
-                        ui.calc_text_size("Trackside")[0]
-                    } else {
-                        ui.get_window_draw_list().add_text([hx, hy], TEXT, "Trackside");
-                        ui.calc_text_size("Trackside")[0]
-                    };
-                    ui.get_window_draw_list().add_text(
-                        [hx + hw + 8.0 * s, sp[1] + bh * 0.5 - 7.0 * s],
-                        DIM,
-                        concat!("v", env!("CARGO_PKG_VERSION")),
-                    );
-                    // Right edge of the wordmark+version — chips that would cross it are dropped
-                    // (narrow window / large UI scale) so they never overlap the title.
-                    let ver_w = ui.calc_text_size(concat!("v", env!("CARGO_PKG_VERSION")))[0];
-                    let word_right = hx + hw + 8.0 * s + ver_w + 12.0 * s;
-                    let skip_on = crate::skip::is_event_enabled()
-                        || crate::skip::is_train_enabled()
-                        || crate::skip::is_race_result_enabled();
-                    let vf = VALUE_FONT.with(|c| c.get());
-                    // (label, value, active)
-                    let chips: [(&str, String, bool); 3] = [
-                        ("FPS", format!("{fps_now}"), false),
-                        ("Speed", format!("{:.1}x", *ui_tempo_val), (*ui_tempo_val - 1.0).abs() >= 0.05),
-                        ("Skip", (if skip_on { "On" } else { "Off" }).to_string(), skip_on),
-                    ];
-                    let (cpad, lbl_gap, gap, chip_h) = (8.0 * s, 6.0 * s, 8.0 * s, 24.0 * s);
-                    let chip_y = sp[1] + (bh - chip_h) * 0.5;
-                    let val_w = |s: &str| -> f32 {
-                        if let Some(f) = vf {
-                            let _t = ui.push_font(f);
-                            return ui.calc_text_size(s)[0];
-                        }
-                        ui.calc_text_size(s)[0]
-                    };
-                    let dl = ui.get_window_draw_list();
-                    let mut rx = mx[0] - 8.0 * s;
-                    for (lbl, vv, act) in chips.iter().rev() {
-                        let lw = ui.calc_text_size(lbl)[0];
-                        let vw = val_w(vv);
-                        let cwid = cpad * 2.0 + lw + lbl_gap + vw;
-                        let cx0 = rx - cwid;
-                        let cx1 = rx;
-                        // Would cross into the wordmark → drop this and the remaining (further-left) chips.
-                        if cx0 < word_right {
-                            break;
-                        }
-                        dl.add_rect([cx0, chip_y], [cx1, chip_y + chip_h], [0.135, 0.150, 0.152, 0.90])
-                            .filled(true)
-                            .rounding(6.0 * s)
-                            .build();
-                        dl.add_rect(
-                            [cx0, chip_y],
-                            [cx1, chip_y + chip_h],
-                            [1.0, 1.0, 1.0, if *act { 0.16 } else { 0.08 }],
-                        )
-                        .rounding(6.0 * s)
-                        .thickness(1.0)
-                        .build();
-                        let ly = chip_y + chip_h * 0.5 - 7.0 * s;
-                        dl.add_text([cx0 + cpad, ly], DIM, lbl);
-                        let vcol = if *act { GOOD } else { TEXT };
-                        if let Some(f) = vf {
-                            let _t = ui.push_font(f);
-                            dl.add_text([cx0 + cpad + lw + lbl_gap, ly], vcol, vv);
-                        } else {
-                            dl.add_text([cx0 + cpad + lw + lbl_gap, ly], vcol, vv);
-                        }
-                        rx = cx0 - gap;
-                    }
-                    drop(dl);
-                    ui.set_cursor_screen_pos([sp[0], sp[1] + bh + 10.0 * s]);
-                }
-
-                // Header banner image removed — start the page with a small top spacer so the
-                // first card doesn't butt against the panel edge. (banner_tex is still loaded but
-                // intentionally not drawn.)
-                #[cfg(feature = "banner")]
-                let _ = banner_tex;
-                ui.dummy([0.0, 6.0 * s]);
-
+                ui.set_cursor_screen_pos([p0[0] + pad_x, tab_bar_y1 + 1.0]);
                 let _cardbg = ui.push_style_color(StyleColor::ChildBg, [0.0, 0.0, 0.0, 0.0]);
-                let _cardpad = ui.push_style_var(StyleVar::WindowPadding([2.0, 6.0]));
-                let page_top = ui.cursor_screen_pos();
+                let _cardpad = ui.push_style_var(StyleVar::WindowPadding([0.0, 16.0 * s]));
                 ui.child_window("##page")
-                    .size([content_w, 0.0])
+                    .size([content_w, page_h])
                     .build(|| {
-                    // Card width = the child's usable width (already excludes any scrollbar).
-                    let cw = ui.content_region_avail()[0] - 2.0;
-                    // Unified menu: BOTH styles render from crate::menu_model::model() — one
-                    // source of truth, so premium and classic can't drift. Premium visuals
-                    // (cards, pills, fonts, glass icons) are unchanged; only the control LIST is
-                    // shared. Bespoke blocks are Ctrl::Custom, drawn by the hand-written arms.
+                    ui.dummy([0.0, 12.0 * s]);
+                    let cw = (ui.content_region_avail()[0] - 12.0 * s).max(120.0);
                     let sel_name = tabs[*tab];
                     for mt in menu.iter().filter(|t| t.name == sel_name) {
                         let n_sec = mt.sections.len();
                         for (si, sec) in mt.sections.iter().enumerate() {
                             let first = si == 0;
                             let last = si + 1 == n_sec;
-                            let title_up = sec.title.to_uppercase();
                             let glyph = sec.icon.to_string();
-                            card(ui, cw, sec.title, first, last, |cw| {
+                            let card_key = if sec.title.is_empty() { "__headerless" } else { sec.title };
+                            card(ui, cw, card_key, first, last, |cw| {
                                 use crate::menu_model::{Ctrl, Custom};
-                                // Wrap ALL text in this card at the INNER right edge (not the
-                                // window edge) so prose keeps the same margin as the widgets.
                                 let _wrap = ui.push_text_wrap_pos_with_pos(ui.cursor_pos()[0] + cw);
-                                section(ui, icon_font, &glyph, &title_up, cw);
+                                if !sec.title.is_empty() {
+                                    section(ui, None, &glyph, sec.title, cw);
+                                } else {
+                                    rule(ui, cw);
+                                    ui.dummy([0.0, 8.0 * zk(ui)]);
+                                }
                                 if !sec.blurb.is_empty() {
                                     ui.text_colored(DIM, sec.blurb);
                                 }
@@ -1729,7 +1624,6 @@ impl HeavenOverlay {
                                                 Some(Ctrl::Help(t)) => Some(*t),
                                                 _ => None,
                                             };
-                                            ui.dummy([0.0, 6.0 * zk(ui)]);
                                             if toggle_row_help(ui, id, label, g(), cw, help) {
                                                 s(!g());
                                                 crate::settings::save_current();
@@ -1738,22 +1632,20 @@ impl HeavenOverlay {
                                         Ctrl::SliderF32 { id, min, max, get, set, unit, .. } => {
                                             let g = *get;
                                             let s = *set;
-                                            ui.dummy([0.0, 8.0 * zk(ui)]);
                                             let mut v = g();
-                                            if pink_slider_f32(ui, id, *min, *max, &mut v, cw - 32.0 * zk(ui)) {
-                                                s(v);
-                                                crate::settings::save_current();
-                                            }
-                                            ui.dummy([0.0, 4.0 * zk(ui)]);
                                             ui.text_colored(DIM, "Current:");
                                             ui.same_line();
                                             let cc = if (v - 1.0).abs() < 0.05 { DIM } else { GOOD };
                                             val(ui, cc, &format!("{:.1}{}", v, unit));
+                                            if pink_slider_f32(ui, id, *min, *max, &mut v, cw - 12.0 * zk(ui)) {
+                                                s(v);
+                                                crate::settings::save_current();
+                                            }
                                         }
                                         Ctrl::Cycle { id, label, label_of, next } => {
                                             let lo = *label_of;
                                             let nx = *next;
-                                            ui.dummy([0.0, 8.0 * zk(ui)]);
+                                            ui.dummy([0.0, 2.0 * zk(ui)]);
                                             label_beside(ui, DIM, *label, 32.0);
                                             if btn(ui, id, lo()) {
                                                 nx();
@@ -1767,14 +1659,14 @@ impl HeavenOverlay {
                                             if matches!(prev, Some(Ctrl::Button { .. })) {
                                                 ui.same_line_with_spacing(0.0, 8.0 * zk(ui));
                                             } else {
-                                                ui.dummy([0.0, 6.0 * zk(ui)]);
+                                                ui.dummy([0.0, 3.0 * zk(ui)]);
                                             }
                                             if btn(ui, id, label) {
                                                 a();
                                             }
                                         }
                                         Ctrl::Note(t) => {
-                                            ui.dummy([0.0, 4.0 * zk(ui)]);
+                                            ui.dummy([0.0, 2.0 * zk(ui)]);
                                             ui.text_colored(DIM, *t);
                                         }
                                         Ctrl::Help(t) => {
@@ -1788,7 +1680,6 @@ impl HeavenOverlay {
                                             let cur = crate::performance::fps::current();
                                             let capped = cur > 0;
                                             let unlimited = cur < 0;
-                                            ui.dummy([0.0, 6.0 * zk(ui)]);
                                             // Cap and Unlimited are mutually exclusive and reflect the real
                                             // mode; toggling the active one returns to Off (no more "both on").
                                             if toggle_row(ui, "##cap", "Cap FPS", capped, cw) {
@@ -1796,21 +1687,12 @@ impl HeavenOverlay {
                                                 crate::performance::fps::set_cap(if capped { 0 } else { *fps_val });
                                                 crate::settings::save_current();
                                             }
-                                            ui.dummy([0.0, 6.0 * zk(ui)]);
                                             if toggle_row(ui, "##unl", "Unlimited", unlimited, cw) {
                                                 *fps_on = false;
                                                 crate::performance::fps::set_cap(if unlimited { 0 } else { -1 });
                                                 crate::settings::save_current();
                                             }
-                                            ui.dummy([0.0, 8.0 * zk(ui)]);
-                                            ui.text_colored(DIM, "FPS limit");
-                                            if pink_slider_i32(ui, "##fpscap", 1, 300, fps_val, cw - 32.0 * zk(ui)) {
-                                                *fps_on = true;
-                                                crate::performance::fps::set_cap(*fps_val);
-                                                crate::settings::save_current();
-                                            }
-                                            ui.dummy([0.0, 4.0 * zk(ui)]);
-                                            ui.text_colored(DIM, "Current cap:");
+                                            ui.text_colored(DIM, "FPS limit:");
                                             ui.same_line();
                                             let (cap_txt, cap_col) = if cur < 0 {
                                                 ("Unlimited".to_string(), GOOD)
@@ -1820,10 +1702,35 @@ impl HeavenOverlay {
                                                 (format!("{cur} FPS"), GOOD)
                                             };
                                             val(ui, cap_col, &cap_txt);
-                                            ui.dummy([0.0, 2.0 * zk(ui)]);
-                                            ui.text_colored(DIM, "Real FPS:");
+                                            ui.same_line_with_spacing(0.0, 12.0 * zk(ui));
+                                            ui.text_colored(DIM, "Real:");
                                             ui.same_line();
                                             val(ui, GOOD, &format!("{fps_now}"));
+                                            if pink_slider_i32(ui, "##fpscap", 1, 300, fps_val, cw - 12.0 * zk(ui)) {
+                                                *fps_on = true;
+                                                crate::performance::fps::set_cap(*fps_val);
+                                                crate::settings::save_current();
+                                            }
+                                            let uf_cur = crate::performance::fps::unfocused_cap();
+                                            let uf_on = uf_cur > 0;
+                                            ui.dummy([0.0, 4.0 * zk(ui)]);
+                                            if toggle_row(ui, "##unfoc_on", "Limit FPS when unfocused", uf_on, cw) {
+                                                let next = if uf_on { 0 } else { *unfocused_fps_val };
+                                                crate::performance::fps::set_unfocused_cap(next);
+                                                crate::settings::save_current();
+                                            }
+                                            ui.text_colored(DIM, "Unfocused limit:");
+                                            ui.same_line();
+                                            let (uf_txt, uf_col) = if uf_on {
+                                                (format!("{uf_cur} FPS"), GOOD)
+                                            } else {
+                                                ("off".to_string(), DIM)
+                                            };
+                                            val(ui, uf_col, &uf_txt);
+                                            if pink_slider_i32(ui, "##unfocfps", 5, 60, unfocused_fps_val, cw - 12.0 * zk(ui)) {
+                                                crate::performance::fps::set_unfocused_cap(*unfocused_fps_val);
+                                                crate::settings::save_current();
+                                            }
                                         }
                                         #[cfg(feature = "freecam")]
                                         Ctrl::Custom(Custom::Freecam) => {
@@ -1882,7 +1789,7 @@ impl HeavenOverlay {
                                         }
                                         Ctrl::Custom(Custom::Updates) => {
                                             ui.text_colored(DIM, "Current version");
-                                            ui.text_colored(accent(), concat!("Trackside  v", env!("CARGO_PKG_VERSION")));
+                                            ui.text_colored(accent(), concat!("Tokei  v", env!("CARGO_PKG_VERSION")));
                                             let ust = crate::selfupdate::status();
                                             ui.dummy([0.0, 4.0 * zk(ui)]);
                                             ui.text_colored(DIM, "Status:");
@@ -1952,7 +1859,7 @@ impl HeavenOverlay {
                                         Ctrl::Custom(Custom::Credits) => {
                                             ui.dummy([0.0, 6.0 * zk(ui)]);
                                             if btn(ui, "##gh", "GitHub") {
-                                                open_url("https://github.com/TheCing/Trackside");
+                                                open_url("https://github.com/b4216/Tokei");
                                             }
                                             ui.same_line();
                                             if btn(ui, "##chl", "Changelog") {
@@ -1963,8 +1870,8 @@ impl HeavenOverlay {
                                             ui.dummy([0.0, 6.0 * zk(ui)]);
                                             reset_button(ui);
                                             ui.dummy([0.0, 8.0 * zk(ui)]);
-                                            ui.text_colored(accent(), concat!("Trackside  v", env!("CARGO_PKG_VERSION")));
-                                            ui.text_colored(DIM, "by TheCing \u{00b7} a fork of Heaven by Night DC");
+                                            ui.text_colored(accent(), concat!("Tokei  v", env!("CARGO_PKG_VERSION")));
+                                            ui.text_colored(DIM, "forked from Trackside by TheCing (Heaven by Night DC)");
                                         }
                                         Ctrl::Custom(Custom::TeamTrials) => {
                                             ui.dummy([0.0, 6.0 * zk(ui)]);
@@ -2044,24 +1951,8 @@ impl HeavenOverlay {
                             });
                         }
                     }
+                    ui.dummy([0.0, 16.0 * s]);
                 });
-                // Content fade-in on tab switch: a backdrop-coloured scrim over the page that
-                // fades from opaque → clear (~140 ms). Works over the hand-drawn cards too
-                // (a global imgui alpha wouldn't touch the draw-list content).
-                {
-                    let fade = anim_step("tab_fade", 1.0, 16.0);
-                    if fade < 0.999 {
-                        ui.get_window_draw_list()
-                            .add_rect(
-                                page_top,
-                                [p0[0] + wsz[0] - 8.0, p0[1] + wsz[1] - 8.0],
-                                [PANEL_BG[0], PANEL_BG[1], PANEL_BG[2], (1.0 - fade) * 0.9],
-                            )
-                            .filled(true)
-                            .build();
-                    }
-                }
-                ui.columns(1, "##end", false);
                 persist_window(ui, menu_key); // remember a user-resized menu size forever
             });
     }
@@ -2112,7 +2003,7 @@ impl HeavenOverlay {
         #[cfg(feature = "banner")]
         let intro_force = &mut self.intro_force;
 
-        ui.window("Trackside \u{00b7} Controls")
+        ui.window("Tokei \u{00b7} Controls")
             .size(win_size, Condition::FirstUseEver)
             .position(win_pos, cond)
             .title_bar(false)
@@ -2414,7 +2305,7 @@ impl HeavenOverlay {
 
                 ui.separator();
                 ui.text_colored(DIM, ipc::status());
-                ui.text_colored(accent(), concat!("Trackside v", env!("CARGO_PKG_VERSION")));
+                ui.text_colored(accent(), concat!("Tokei v", env!("CARGO_PKG_VERSION")));
                 ui.text_colored(DIM, "by TheCing \u{00b7} a fork of Heaven by Night DC");
                 persist_window(ui, "controls"); // remember the classic menu's moved/resized geometry
             });
@@ -2468,7 +2359,7 @@ fn cat_icon(name: &str) -> &'static str {
 
 fn draw_first_launch_hint(ui: &Ui) {
     let key = MENU_KEYS[menu_key_idx()].0;
-    let label = format!("Press  {key}  to open Trackside");
+    let label = format!("Press  {key}  to open Tokei");
     let [dw, _dh] = ui.io().display_size;
     let tw = ui.calc_text_size(&label)[0];
     let (padx, pady) = (16.0_f32, 8.0_f32);
@@ -2571,49 +2462,20 @@ thread_local! {
 /// as a single streamlined card. `first`/`last` mark the ends of the current tab's list.
 /// Section frame. The body is indented `CARD_PAD` on the left and receives the INNER width so it
 /// can leave the same margin on the right - it used to get the full width and ran to the edge.
-const CARD_PAD: f32 = 20.0;
-fn card<F: FnOnce(f32)>(ui: &Ui, w: f32, key: &'static str, first: bool, last: bool, body: F) {
+const CARD_PAD: f32 = 0.0;
+fn card<F: FnOnce(f32)>(ui: &Ui, w: f32, key: &'static str, first: bool, _last: bool, body: F) {
     let k = zk(ui);
     let start = ui.cursor_screen_pos();
     let cached = CARD_H.with(|m| m.borrow().get(key).copied()).unwrap_or(60.0);
-    let end = [start[0] + w, start[1] + cached];
-    {
-        let dl = ui.get_window_draw_list();
-        // Single continuous surface: adjacent sections share a flat edge; only the outer
-        // top/bottom corners are rounded so it looks like one card, not a stack of boxes.
-        // GOTCHA: clearing ALL four corner flags yields flags==0, which imgui reads as
-        // "default = round everything" — so middle sections must skip rounding entirely.
-        if first || last {
-            dl.add_rect(start, end, CARD_BG)
-                .filled(true)
-                .rounding(12.0 * k)
-                .round_top_left(first)
-                .round_top_right(first)
-                .round_bot_left(last)
-                .round_bot_right(last)
-                .build();
-        } else {
-            dl.add_rect(start, end, CARD_BG).filled(true).build();
-        }
-        // Basic divider between sections (drawn at the top edge, skipped above the first).
-        if !first {
-            dl.add_line(
-                [start[0] + 16.0 * k, start[1]],
-                [end[0] - 16.0 * k, start[1]],
-                HAIRLINE,
-            )
-            .thickness(1.0)
-            .build();
-        }
-    } // release the draw list before the body draws its own widgets
-    ui.set_cursor_screen_pos([start[0] + CARD_PAD * k, start[1] + 16.0 * k]);
+    let _end = [start[0] + w, start[1] + cached];
+    let top_pad = if first { 0.0 } else { 20.0 * k };
+    ui.set_cursor_screen_pos([start[0] + CARD_PAD * k, start[1] + top_pad]);
     let inner = w - CARD_PAD * k * 2.0;
     ui.group(|| body(inner));
-    let measured = (ui.item_rect_max()[1] - start[1]) + 16.0 * k;
+    let measured = (ui.item_rect_max()[1] - start[1]) + 4.0 * k;
     CARD_H.with(|m| {
         m.borrow_mut().insert(key, measured);
     });
-    // Flush stacking — no gap between sections — for the seamless single-panel look.
     ui.set_cursor_screen_pos([start[0], start[1] + cached.max(measured)]);
 }
 
@@ -2628,71 +2490,61 @@ pub(crate) fn zk(ui: &Ui) -> f32 {
     if base > 0.0 { ui.current_font_size() / base } else { 1.0 }
 }
 
-/// A section header: muted icon badge + title + quiet neutral hairline.
-fn section(ui: &Ui, icon_font: Option<imgui::FontId>, glyph: &str, title: &str, w: f32) {
+/// Section header: clean sentence-case title + 1px hairline divider.
+fn section(ui: &Ui, _icon_font: Option<imgui::FontId>, _glyph: &str, title: &str, w: f32) {
     let k = zk(ui);
-    if let Some(f) = icon_font {
-        let p = ui.cursor_screen_pos();
-        let b = 24.0 * k;
-        ui.get_window_draw_list()
-            .add_rect([p[0], p[1] - 2.0 * k], [p[0] + b, p[1] - 2.0 * k + b], badge_bg())
-            .filled(true)
-            .rounding(6.0 * k)
-            .build();
-        ui.set_cursor_screen_pos([p[0] + 4.0 * k, p[1] + 2.0 * k]);
-        {
-            let _t = ui.push_font(f);
-            ui.text_colored(DIM, glyph);
-        }
-        ui.set_cursor_screen_pos([p[0] + b + 8.0 * k, p[1] + 2.0 * k]);
-    }
     if let Some(tf) = TITLE_FONT.with(|c| c.get()) {
         let _t = ui.push_font(tf);
         ui.text_colored(TEXT, title);
     } else {
         ui.text_colored(TEXT, title);
     }
-    ui.new_line();
     let aw = w.min(ui.content_region_avail()[0]);
     let p = ui.cursor_screen_pos();
     ui.get_window_draw_list()
-        .add_line([p[0], p[1] + 2.0 * k], [p[0] + aw, p[1] + 2.0 * k], HAIRLINE)
+        .add_line([p[0], p[1] + 4.0 * k], [p[0] + aw, p[1] + 4.0 * k], HAIRLINE)
         .thickness(1.0)
         .build();
     ui.dummy([0.0, 8.0 * k]);
 }
 
-/// Flat pill toggle: dark graphite track (OFF) cross-fading to accent (ON), clean white knob.
+/// Crisp Night Paddock checkbox (18x18, 4px radius, drawn checkmark).
 pub(crate) fn pill_toggle(ui: &Ui, id: &str, on: bool) -> bool {
     let k = zk(ui);
-    let (w, h, rad) = (44.0 * k, 24.0 * k, 12.0 * k);
+    let sz = 18.0 * k;
     let p = ui.cursor_screen_pos();
-    let clicked = ui.invisible_button(id, [w, h]);
+    let clicked = ui.invisible_button(id, [sz, sz]);
     let hov = ui.is_item_hovered();
-    let t = anim_step(&format!("tg{id}"), if on { 1.0 } else { 0.0 }, 19.0);
-    let hv = anim_step(&format!("tgh{id}"), if hov { 1.0 } else { 0.0 }, 16.0);
+    let t = anim_step(&format!("tg{id}"), if on { 1.0 } else { 0.0 }, 20.0);
     let dl = ui.get_window_draw_list();
-    let cy = p[1] + h * 0.5;
 
-    let body = lerp_col([0.16, 0.18, 0.185, 1.0], accent(), t);
-    dl.add_rect(p, [p[0] + w, p[1] + h], body).filled(true).rounding(rad).build();
-
-    let border = lerp_col(
-        lerp_col(HAIRLINE, HAIRLINE_HI, hv),
+    let fill = lerp_col(FRAME_BG, accent(), t);
+    let brd = lerp_col(
+        if hov { HAIRLINE_HI } else { [1.0, 1.0, 1.0, 0.22] },
         accent(),
         t,
     );
-    dl.add_rect(p, [p[0] + w, p[1] + h], border).rounding(rad).thickness(1.0).build();
-
-    let r = 9.0 * k;
-    let travel = w - 2.0 * (r + 3.0 * k);
-    let kx = p[0] + (r + 3.0 * k) + t * travel;
-    dl.add_circle([kx, cy + 1.0 * k], r, [0.0, 0.0, 0.0, 0.22]).filled(true).build();
-    dl.add_circle([kx, cy], r, [0.96, 0.97, 0.97, 1.0]).filled(true).build();
+    dl.add_rect(p, [p[0] + sz, p[1] + sz], fill)
+        .filled(true)
+        .rounding(4.0 * k)
+        .build();
+    dl.add_rect(p, [p[0] + sz, p[1] + sz], brd)
+        .rounding(4.0 * k)
+        .thickness(1.0)
+        .build();
+    if t > 0.15 {
+        let mut ink = crate::theme::on_accent();
+        ink[3] = t;
+        let a = [p[0] + sz * 0.24, p[1] + sz * 0.54];
+        let b = [p[0] + sz * 0.44, p[1] + sz * 0.74];
+        let c = [p[0] + sz * 0.78, p[1] + sz * 0.28];
+        dl.add_line(a, b, ink).thickness(2.0 * k).build();
+        dl.add_line(b, c, ink).thickness(2.0 * k).build();
+    }
     clicked
 }
 
-/// A label row with a pill toggle right-aligned at `row_w`. Returns true if clicked.
+/// A label row with a checkbox right-aligned at `row_w`. Returns true if clicked.
 pub(crate) fn toggle_row(ui: &Ui, id: &str, label: &str, on: bool, row_w: f32) -> bool {
     toggle_row_help(ui, id, label, on, row_w, None)
 }
@@ -2705,23 +2557,27 @@ pub(crate) fn toggle_row_help(ui: &Ui, id: &str, label: &str, on: bool, row_w: f
         ui.same_line_with_spacing(0.0, 6.0 * k);
         help_icon(ui, t);
     }
-    ui.same_line_with_pos(row_w - 44.0 * k);
+    ui.same_line_with_pos(row_w - 18.0 * k);
     let cp = ui.cursor_screen_pos();
-    ui.set_cursor_screen_pos([cp[0], cp[1] - 2.0 * k]);
+    ui.set_cursor_screen_pos([cp[0], cp[1]]);
     pill_toggle(ui, id, on)
 }
 
-/// Flat accent slider drawn at the cursor. Mutates `val` while dragged; returns true on change.
+/// Slim flat slider (4px track, square-rounded thumb with accent border).
 pub(crate) fn pink_slider_f32(ui: &Ui, id: &str, min: f32, max: f32, val: &mut f32, w: f32) -> bool {
     let k = zk(ui);
-    let h = 20.0 * k;
+    let h = 18.0 * k;
+    let pad = 8.0 * k;
     let p = ui.cursor_screen_pos();
+    let x0 = p[0] + pad;
+    let x1 = (p[0] + w - pad).max(x0 + 1.0);
+    let span = x1 - x0;
     ui.invisible_button(id, [w, h]);
     let active = ui.is_item_active();
     let mut changed = false;
     if active {
         let mx = ui.io().mouse_pos[0];
-        let t = ((mx - p[0]) / w).clamp(0.0, 1.0);
+        let t = ((mx - x0) / span).clamp(0.0, 1.0);
         let nv = min + t * (max - min);
         if (nv - *val).abs() > f32::EPSILON {
             *val = nv;
@@ -2732,21 +2588,27 @@ pub(crate) fn pink_slider_f32(ui: &Ui, id: &str, min: f32, max: f32, val: &mut f
     let t_real = ((*val - min) / (max - min)).clamp(0.0, 1.0);
     let t = anim_step(&format!("sl{id}"), t_real, 24.0);
     let cy = p[1] + h * 0.5;
-    let fx = p[0] + w * t;
+    let fx = x0 + span * t;
     let dl = ui.get_window_draw_list();
-    dl.add_rect([p[0], cy - 3.0 * k], [p[0] + w, cy + 3.0 * k], TRACK_BG)
+    dl.add_rect([x0, cy - 2.0 * k], [x1, cy + 2.0 * k], TRACK_BG)
+        .filled(true)
+        .rounding(2.0 * k)
+        .build();
+    if fx > x0 + 1.0 {
+        dl.add_rect([x0, cy - 2.0 * k], [fx, cy + 2.0 * k], accent())
+            .filled(true)
+            .rounding(2.0 * k)
+            .build();
+    }
+    let half = (6.0 + 0.5 * hv) * k;
+    dl.add_rect([fx - half, cy - half], [fx + half, cy + half], TEXT)
         .filled(true)
         .rounding(3.0 * k)
         .build();
-    if fx > p[0] + 1.0 {
-        dl.add_rect([p[0], cy - 3.0 * k], [fx, cy + 3.0 * k], accent())
-            .filled(true)
-            .rounding(3.0 * k)
-            .build();
-    }
-    let kr = (7.0 + 1.0 * hv) * k;
-    dl.add_circle([fx, cy], kr, [0.96, 0.97, 0.97, 1.0]).filled(true).build();
-    dl.add_circle([fx, cy], kr, [0.0, 0.0, 0.0, 0.35]).thickness(1.0).build();
+    dl.add_rect([fx - half, cy - half], [fx + half, cy + half], accent())
+        .rounding(3.0 * k)
+        .thickness(1.5 * k)
+        .build();
     changed
 }
 
@@ -2793,7 +2655,7 @@ fn hint_beside(ui: &Ui, col: [f32; 4], text: &str, h: f32) {
 
 pub(crate) fn btn(ui: &Ui, id: &str, label: &str) -> bool {
     let k = zk(ui);
-    let (pad, h) = (16.0 * k, 32.0 * k);
+    let (pad, h) = (12.0 * k, 28.0 * k);
     let ts = ui.calc_text_size(label);
     let w = ts[0] + pad * 2.0;
     let p = ui.cursor_screen_pos();
@@ -2802,10 +2664,10 @@ pub(crate) fn btn(ui: &Ui, id: &str, label: &str) -> bool {
     let dl = ui.get_window_draw_list();
     dl.add_rect(p, [p[0] + w, p[1] + h], if hov { BTN_HI } else { BTN_BG })
         .filled(true)
-        .rounding(8.0 * k)
+        .rounding(4.0 * k)
         .build();
-    dl.add_rect(p, [p[0] + w, p[1] + h], if hov { HAIRLINE_HI } else { [1.0, 1.0, 1.0, 0.10] })
-        .rounding(8.0 * k)
+    dl.add_rect(p, [p[0] + w, p[1] + h], if hov { HAIRLINE_HI } else { HAIRLINE })
+        .rounding(4.0 * k)
         .thickness(1.0)
         .build();
     dl.add_text([p[0] + pad, p[1] + (h - ts[1]) * 0.5], TEXT, label);
@@ -2814,14 +2676,14 @@ pub(crate) fn btn(ui: &Ui, id: &str, label: &str) -> bool {
 
 /// Primary (filled accent) button, auto-sized. For a highlighted primary action.
 pub(crate) fn btn_primary(ui: &Ui, id: &str, label: &str) -> bool {
-    btn_primary_sized(ui, id, label, 32.0 * zk(ui))
+    btn_primary_sized(ui, id, label, 28.0 * zk(ui))
 }
 
 /// [`btn_primary`] at an explicit height — pass `ui.frame_height()` to sit flush beside
 /// combos/inputs on the same row.
 pub(crate) fn btn_primary_sized(ui: &Ui, id: &str, label: &str, h: f32) -> bool {
     let k = zk(ui);
-    let pad = if h < 30.0 * k { 12.0 * k } else { 16.0 * k };
+    let pad = 12.0 * k;
     let ts = ui.calc_text_size(label);
     let w = ts[0] + pad * 2.0;
     let p = ui.cursor_screen_pos();
@@ -2829,7 +2691,7 @@ pub(crate) fn btn_primary_sized(ui: &Ui, id: &str, label: &str, h: f32) -> bool 
     let hov = ui.is_item_hovered();
     let fill = if hov { accent_hi() } else { accent() };
     let dl = ui.get_window_draw_list();
-    dl.add_rect(p, [p[0] + w, p[1] + h], fill).filled(true).rounding((h * 0.25).min(8.0 * k)).build();
+    dl.add_rect(p, [p[0] + w, p[1] + h], fill).filled(true).rounding(4.0 * k).build();
     dl.add_text([p[0] + pad, p[1] + (h - ts[1]) * 0.5], crate::theme::on_accent(), label);
     clicked
 }
@@ -2840,15 +2702,15 @@ pub(crate) fn btn_primary_enabled(ui: &Ui, id: &str, label: &str, enabled: bool)
         return btn_primary(ui, id, label);
     }
     let k = zk(ui);
-    let (pad, h) = (16.0 * k, 32.0 * k);
+    let (pad, h) = (12.0 * k, 28.0 * k);
     let ts = ui.calc_text_size(label);
     let w = ts[0] + pad * 2.0;
     let p = ui.cursor_screen_pos();
     ui.invisible_button(id, [w, h]);
     let dl = ui.get_window_draw_list();
-    dl.add_rect(p, [p[0] + w, p[1] + h], [1.0, 1.0, 1.0, 0.06])
+    dl.add_rect(p, [p[0] + w, p[1] + h], [1.0, 1.0, 1.0, 0.05])
         .filled(true)
-        .rounding(8.0 * k)
+        .rounding(4.0 * k)
         .build();
     dl.add_text([p[0] + pad, p[1] + (h - ts[1]) * 0.5], DIM, label);
     false
@@ -2871,11 +2733,11 @@ fn pink_slider_i32(ui: &Ui, id: &str, min: i32, max: i32, val: &mut i32, w: f32)
 /// Push the glass-window style used by the info panels. Tokens must outlive the window.
 pub(crate) fn panel_style(ui: &Ui) -> impl Sized + '_ {
     (
-        ui.push_style_color(StyleColor::WindowBg, [0.055, 0.064, 0.066, 0.97]),
-        ui.push_style_color(StyleColor::Border, [1.0, 1.0, 1.0, 0.10]),
-        ui.push_style_var(StyleVar::WindowRounding(12.0)),
+        ui.push_style_color(StyleColor::WindowBg, PANEL_BG),
+        ui.push_style_color(StyleColor::Border, HAIRLINE),
+        ui.push_style_var(StyleVar::WindowRounding(6.0)),
         ui.push_style_var(StyleVar::WindowBorderSize(1.0)),
-        ui.push_style_var(StyleVar::WindowPadding([16.0, 12.0])),
+        ui.push_style_var(StyleVar::WindowPadding([12.0, 12.0])),
     )
 }
 
@@ -3762,7 +3624,7 @@ fn draw_room_finder(ui: &Ui, w: f32) {
             changed = true;
         }
         ui.same_line();
-        help_icon(ui, "When a matching room is found and Auto-open is on, Trackside jumps to the runner-entry screen and loads this saved My Runners team automatically. Pair with Auto-confirm to send the entry the instant the room opens. Requires you to have saved the team in-game.");
+        help_icon(ui, "When a matching room is found and Auto-open is on, Tokei jumps to the runner-entry screen and loads this saved My Runners team automatically. Pair with Auto-confirm to send the entry the instant the room opens. Requires you to have saved the team in-game.");
         if f.preset_slot > 0 && f.auto_join {
             let ac = f.auto_confirm;
             if toggle_row(ui, "##rfautoconfirm", "Auto-confirm entry (join instantly)", ac, w) {
@@ -4237,7 +4099,11 @@ fn draw_local_plugins(ui: &Ui, w: f32) {
 
     let schemas = lp::schemas();
     if schemas.is_empty() {
-        ui.text_colored(DIM, "No *.menu.cfg schemas found in trackside_plugins\\.");
+        text_wrapped_colored(
+            ui,
+            DIM,
+            "No *.menu.cfg schemas found in trackside_plugins\\. Drop a <name>.menu.cfg schema next to a plugin DLL to expose its settings here.",
+        );
         return;
     }
 
@@ -4247,7 +4113,7 @@ fn draw_local_plugins(ui: &Ui, w: f32) {
         }
         {
             let _t = opt_semibold(ui, false);
-            ui.text_colored(DIM, schema.title.to_ascii_uppercase());
+            ui.text_colored(TEXT, &schema.title);
         }
         ui.same_line_with_spacing(0.0, 8.0);
         ui.text_colored(DIM, format!("written to {}", schema.config));
@@ -4338,12 +4204,463 @@ fn draw_local_plugins(ui: &Ui, w: f32) {
                         changed = true;
                     }
                 }
+                ControlSpec::Text {
+                    key,
+                    label,
+                    default,
+                    placeholder,
+                    secret,
+                    help,
+                } => {
+                    let fh = ui.frame_height();
+                    label_beside(ui, TEXT, label, fh);
+                    if let Some(h) = help.as_deref() {
+                        ui.same_line();
+                        help_icon(ui, h);
+                    }
+                    let buf_key = format!("{}:{}", schema.id, key);
+                    let cur_val = lp::kv_get(&entries, key)
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| default.clone());
+                    let mut buf = LP_TEXT_BUFS.with(|m| {
+                        let mut m = m.borrow_mut();
+                        m.entry(buf_key.clone()).or_insert_with(|| cur_val.clone()).clone()
+                    });
+                    let save_w = 56.0 * zk(ui);
+                    let input_w = (w - save_w - 8.0 * zk(ui)).max(100.0);
+                    let input_id = format!("##lp_{}_{}_txt", schema.id, key);
+                    let save_id = format!("##lp_{}_{}_save", schema.id, key);
+                    ui.set_next_item_width(input_w);
+                    let mut edited_commit = false;
+                    {
+                        let mut builder = ui.input_text(&input_id, &mut buf).enter_returns_true(true);
+                        if *secret {
+                            builder = builder.password(true);
+                        }
+                        if let Some(ph) = placeholder.as_deref() {
+                            builder = builder.hint(ph);
+                        }
+                        if builder.build() {
+                            edited_commit = true;
+                        }
+                    }
+                    let active = ui.is_item_active();
+                    if ui.is_item_deactivated_after_edit() {
+                        edited_commit = true;
+                    }
+                    LP_TEXT_BUFS.with(|m| {
+                        let mut m = m.borrow_mut();
+                        if active || edited_commit {
+                            m.insert(buf_key.clone(), buf.clone());
+                        } else {
+                            m.insert(buf_key.clone(), cur_val.clone());
+                        }
+                    });
+                    ui.same_line_with_spacing(0.0, 8.0 * zk(ui));
+                    if btn(ui, &save_id, "Save") || edited_commit {
+                        lp::kv_set(&mut entries, key, buf.trim());
+                        changed = true;
+                    }
+                }
+                ControlSpec::Action {
+                    label,
+                    action,
+                    help,
+                } => {
+                    let id = format!("##lp_{}_act_{}", schema.id, c_idx);
+                    if btn(ui, &id, label) {
+                        crate::plugin_api::dispatch_action(&schema.id, action);
+                    }
+                    if let Some(h) = help.as_deref() {
+                        ui.same_line();
+                        help_icon(ui, h);
+                    }
+                }
             }
         }
 
         if changed {
             lp::save_cfg(&schema.config, &schema.title, entries);
         }
+    }
+}
+
+thread_local! {
+    static LP_TEXT_BUFS: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn hud_tone_color(tone: &str) -> [f32; 4] {
+    match tone.trim().to_ascii_lowercase().as_str() {
+        "accent" => accent(),
+        "good" => GOOD,
+        "warn" => WARN,
+        "bad" => BAD,
+        "gold" => GOLD,
+        "pink" => PINK,
+        "blue" => BLUE,
+        "dim" => DIM,
+        _ => TEXT,
+    }
+}
+
+/// Render declarative floating HUD windows pushed by standalone plugins via `plugin_api`.
+thread_local! {
+    static PHUD_H: std::cell::RefCell<std::collections::HashMap<String, f32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn draw_plugin_huds(ui: &Ui) {
+    use crate::plugin_api::{self, HudBlock};
+    let huds = plugin_api::active_huds();
+    if huds.is_empty() {
+        return;
+    }
+    let d = dpi(ui);
+    let [dw, dh] = ui.io().display_size;
+    let _style = panel_style(ui);
+    let _widgets = opt_widget_style(ui);
+    let _wp = ui.push_style_var(StyleVar::WindowPadding([0.0, 0.0]));
+    for (idx, (id, hud)) in huds.into_iter().enumerate() {
+        let base_w = if hud.width > 0.0 {
+            hud.width.clamp(280.0, 720.0)
+        } else {
+            360.0
+        };
+        let target_w = base_w * d;
+        let min_w = (300.0 * d).min((dw - 32.0).max(240.0));
+        let max_w = (dw - 32.0).max(min_w);
+        let win_key = format!("phud_{id}");
+        let saved = crate::settings::win_rect(&win_key);
+        let init_w = saved.map(|r| r[2].clamp(min_w, max_w)).unwrap_or(target_w.clamp(min_w, max_w));
+        let cached_h = PHUD_H.with(|m| m.borrow().get(&id).copied()).unwrap_or(112.0 * d);
+        let want_h = cached_h.clamp(80.0 * d, (dh * 0.85).max(240.0));
+        let default_x = (dw - init_w - 24.0).max(16.0);
+        let default_y = (80.0 + (idx as f32) * 32.0).min((dh - 160.0).max(16.0));
+        let (px, py) = saved.map(|r| (r[0], r[1])).unwrap_or((default_x, default_y));
+        let win_label = format!("{}##phud_{id}", hud.title);
+        ui.window(&win_label)
+            .position([px, py], Condition::FirstUseEver)
+            .size([init_w, want_h], Condition::FirstUseEver)
+            .size_constraints([min_w, want_h], [max_w, want_h])
+            .resizable(true)
+            .title_bar(false)
+            .scroll_bar(false)
+            .build(|| {
+                // Keep font scale tied strictly to display DPI (not window_size()[0])
+                // so resizing never triggers a runaway zoom loop.
+                let s = d;
+                ui.set_window_font_scale(s);
+                let wp = ui.window_pos();
+                let ww = ui.window_size()[0];
+                let hdr_h = 24.0 * s;
+                let pad = 12.0 * s;
+
+                // ── Solid silk-accent top title bar ──
+                {
+                    let on_acc = crate::theme::on_accent();
+                    let dl = ui.get_window_draw_list();
+                    dl.add_rect(wp, [wp[0] + ww, wp[1] + hdr_h], accent())
+                        .filled(true)
+                        .rounding(6.0)
+                        .round_bot_left(false)
+                        .round_bot_right(false)
+                        .build();
+                    let ty = wp[1] + (hdr_h - ui.text_line_height()) * 0.5;
+                    if let Some(f) = NAV_FONT.with(|c| c.get()) {
+                        let _t = ui.push_font(f);
+                        dl.add_text([wp[0] + 10.0 * s, ty], on_acc, &hud.title);
+                    } else {
+                        dl.add_text([wp[0] + 10.0 * s, ty], on_acc, &hud.title);
+                    }
+                }
+
+                let mut cy = wp[1] + hdr_h + pad;
+                let cw = (ww - pad * 2.0).max(160.0 * s);
+                ui.set_cursor_screen_pos([wp[0] + pad, cy]);
+
+                for (bi, block) in hud.blocks.iter().enumerate() {
+                    if bi > 0 {
+                        cy += 10.0 * s;
+                        ui.set_cursor_screen_pos([wp[0] + pad, cy]);
+                    }
+                    match block {
+                        HudBlock::HeroGrid { headline, detail, tone, buttons } => {
+                            let gap = 5.0 * s;
+                            let btn_h = 24.0 * s;
+                            let grid_w = if buttons.is_empty() {
+                                0.0
+                            } else {
+                                (164.0 * s).min((cw * 0.52).max(124.0 * s))
+                            };
+                            let rows = (buttons.len() + 1) / 2;
+                            let grid_h = if rows == 0 {
+                                0.0
+                            } else {
+                                rows as f32 * btn_h + (rows.saturating_sub(1) as f32) * gap
+                            };
+
+                            let left_w = if buttons.is_empty() {
+                                cw
+                            } else {
+                                (cw - grid_w - 12.0 * s).max(80.0 * s)
+                            };
+
+                            // Measure left column height (bold scaled headline + optional detail)
+                            let hl_scale = s * 1.32;
+                            let hl_h = {
+                                ui.set_window_font_scale(hl_scale);
+                                let h = if let Some(tf) = TITLE_FONT.with(|c| c.get()) {
+                                    let _t = ui.push_font(tf);
+                                    ui.calc_text_size_with_opts(headline, false, left_w)[1]
+                                } else {
+                                    ui.calc_text_size_with_opts(headline, false, left_w)[1]
+                                };
+                                ui.set_window_font_scale(s);
+                                h
+                            };
+                            let det_h = if detail.is_empty() {
+                                0.0
+                            } else {
+                                4.0 * s + ui.calc_text_size_with_opts(detail, false, left_w)[1]
+                            };
+                            let left_h = hl_h + det_h;
+                            let row_h = left_h.max(grid_h);
+
+                            // Draw left column vertically centered against row_h
+                            let ly = cy + (row_h - left_h) * 0.5;
+                            let hl_col = if tone.is_empty() { GOOD } else { hud_tone_color(tone) };
+                            ui.set_cursor_screen_pos([wp[0] + pad, ly]);
+                            ui.set_window_font_scale(hl_scale);
+                            {
+                                let _wrap = ui.push_text_wrap_pos_with_pos(ui.cursor_pos()[0] + left_w);
+                                if let Some(tf) = TITLE_FONT.with(|c| c.get()) {
+                                    let _t = ui.push_font(tf);
+                                    ui.text_colored(hl_col, headline);
+                                } else {
+                                    ui.text_colored(hl_col, headline);
+                                }
+                            }
+                            ui.set_window_font_scale(s);
+                            if !detail.is_empty() {
+                                ui.set_cursor_screen_pos([wp[0] + pad, ly + hl_h + 4.0 * s]);
+                                let _wrap = ui.push_text_wrap_pos_with_pos(ui.cursor_pos()[0] + left_w);
+                                ui.text_colored(DIM, detail);
+                            }
+
+                            // Draw right 2-column button grid vertically centered against row_h
+                            if !buttons.is_empty() {
+                                let gx0 = wp[0] + pad + cw - grid_w;
+                                let gy0 = cy + (row_h - grid_h) * 0.5;
+                                let col_w = (grid_w - gap) * 0.5;
+                                let odd_last = buttons.len() % 2 == 1;
+                                for (bi2, b) in buttons.iter().enumerate() {
+                                    let r = bi2 / 2;
+                                    let c = bi2 % 2;
+                                    let is_span = odd_last && bi2 + 1 == buttons.len();
+                                    let bx = if is_span { gx0 } else { gx0 + c as f32 * (col_w + gap) };
+                                    let by = gy0 + r as f32 * (btn_h + gap);
+                                    let bw = if is_span { grid_w } else { col_w };
+                                    ui.set_cursor_screen_pos([bx, by]);
+                                    let bid = format!("##phudg_{id}_{bi}_{bi2}");
+                                    let clicked = ui.invisible_button(&bid, [bw, btn_h]);
+                                    let hov = ui.is_item_hovered();
+                                    let dl = ui.get_window_draw_list();
+                                    let (fill, brd, ink) = if b.primary {
+                                        (if hov { accent_hi() } else { accent() }, None, crate::theme::on_accent())
+                                    } else {
+                                        (
+                                            if hov { BTN_HI } else { BTN_BG },
+                                            Some(if hov { HAIRLINE_HI } else { HAIRLINE }),
+                                            TEXT,
+                                        )
+                                    };
+                                    dl.add_rect([bx, by], [bx + bw, by + btn_h], fill)
+                                        .filled(true)
+                                        .rounding(4.0 * s)
+                                        .build();
+                                    if let Some(bc) = brd {
+                                        dl.add_rect([bx, by], [bx + bw, by + btn_h], bc)
+                                            .rounding(4.0 * s)
+                                            .thickness(1.0)
+                                            .build();
+                                    }
+                                    let ts = ui.calc_text_size(&b.label);
+                                    let tx = bx + (bw - ts[0]) * 0.5;
+                                    let ty = by + (btn_h - ts[1]) * 0.5;
+                                    dl.with_clip_rect([bx + 2.0 * s, by], [bx + bw - 2.0 * s, by + btn_h], || {
+                                        dl.add_text([tx, ty], ink, &b.label);
+                                    });
+                                    if clicked {
+                                        plugin_api::dispatch_action(&id, &b.action);
+                                    }
+                                }
+                            }
+
+                            cy += row_h;
+                        }
+                        HudBlock::Panel { title, title_tone, lines } => {
+                            let px_in = 10.0 * s;
+                            let py_in = 8.0 * s;
+                            let inner_w = (cw - px_in * 2.0).max(80.0 * s);
+                            let mut box_h = py_in * 2.0;
+                            if !title.is_empty() {
+                                box_h += ui.calc_text_size_with_opts(title, false, inner_w)[1];
+                                if !lines.is_empty() {
+                                    box_h += 4.0 * s;
+                                }
+                            }
+                            for (li, line) in lines.iter().enumerate() {
+                                if li > 0 {
+                                    box_h += 2.0 * s;
+                                }
+                                box_h += ui.calc_text_size_with_opts(&line.text, false, inner_w)[1];
+                            }
+                            let bp0 = [wp[0] + pad, cy];
+                            let bp1 = [wp[0] + pad + cw, cy + box_h];
+                            let dl = ui.get_window_draw_list();
+                            dl.add_rect(bp0, bp1, FRAME_BG)
+                                .filled(true)
+                                .rounding(4.0 * s)
+                                .build();
+                            dl.add_rect(bp0, bp1, HAIRLINE)
+                                .rounding(4.0 * s)
+                                .thickness(1.0)
+                                .build();
+                            let mut ly = cy + py_in;
+                            if !title.is_empty() {
+                                let tcol = if title_tone.is_empty() {
+                                    accent_hi()
+                                } else {
+                                    hud_tone_color(title_tone)
+                                };
+                                ui.set_cursor_screen_pos([bp0[0] + px_in, ly]);
+                                let _wrap = ui.push_text_wrap_pos_with_pos(ui.cursor_pos()[0] + inner_w);
+                                ui.text_colored(tcol, title);
+                                ly = ui.item_rect_max()[1] + 4.0 * s;
+                            }
+                            for line in lines {
+                                let lcol = if line.tone.is_empty() {
+                                    TEXT
+                                } else {
+                                    hud_tone_color(&line.tone)
+                                };
+                                ui.set_cursor_screen_pos([bp0[0] + px_in, ly]);
+                                let _wrap = ui.push_text_wrap_pos_with_pos(ui.cursor_pos()[0] + inner_w);
+                                ui.text_colored(lcol, &line.text);
+                                ly = ui.item_rect_max()[1] + 2.0 * s;
+                            }
+                            cy += box_h;
+                        }
+                        HudBlock::Header { text, tone } => {
+                            let col = if tone.is_empty() { TEXT } else { hud_tone_color(tone) };
+                            ui.set_cursor_screen_pos([wp[0] + pad, cy]);
+                            let _wrap = ui.push_text_wrap_pos_with_pos(ui.cursor_pos()[0] + cw);
+                            ui.text_colored(col, text);
+                            cy = ui.item_rect_max()[1];
+                        }
+                        HudBlock::Text { text, tone } => {
+                            let col = if tone.is_empty() { TEXT } else { hud_tone_color(tone) };
+                            ui.set_cursor_screen_pos([wp[0] + pad, cy]);
+                            let _wrap = ui.push_text_wrap_pos_with_pos(ui.cursor_pos()[0] + cw);
+                            ui.text_colored(col, text);
+                            cy = ui.item_rect_max()[1];
+                        }
+                        HudBlock::Kv { label, value, tone } => {
+                            ui.set_cursor_screen_pos([wp[0] + pad, cy]);
+                            ui.text_colored(DIM, label);
+                            ui.same_line_with_spacing(0.0, 8.0 * s);
+                            let col = if tone.is_empty() { TEXT } else { hud_tone_color(tone) };
+                            ui.text_colored(col, value);
+                            cy = ui.item_rect_max()[1];
+                        }
+                        HudBlock::Chips { items } => {
+                            ui.set_cursor_screen_pos([wp[0] + pad, cy]);
+                            let start_x = ui.cursor_screen_pos()[0];
+                            let right_x = start_x + cw;
+                            let mut cur_x = start_x;
+                            for (ci, chip) in items.iter().enumerate() {
+                                let est_w = ui.calc_text_size(&chip.text)[0] + 16.0 * s;
+                                if ci > 0 && cur_x + est_w <= right_x {
+                                    ui.same_line_with_spacing(0.0, 6.0 * s);
+                                }
+                                let (plate, ink, brd) = if chip.highlight {
+                                    (crate::theme::accent_a(0.18), accent_hi(), Some(accent()))
+                                } else {
+                                    let ink = if chip.tone.is_empty() { TEXT } else { hud_tone_color(&chip.tone) };
+                                    ([0.135, 0.150, 0.152, 0.90], ink, None)
+                                };
+                                opt_chip(ui, &chip.text, plate, ink, brd);
+                                cur_x = ui.item_rect_max()[0] + 6.0 * s;
+                                cy = cy.max(ui.item_rect_max()[1]);
+                            }
+                        }
+                        HudBlock::Separator => {
+                            ui.set_cursor_screen_pos([wp[0] + pad, cy]);
+                            rule(ui, cw);
+                            cy += 1.0;
+                        }
+                        HudBlock::Buttons { items } => {
+                            ui.set_cursor_screen_pos([wp[0] + pad, cy]);
+                            let start_x = ui.cursor_screen_pos()[0];
+                            let right_x = start_x + cw;
+                            let mut cur_x = start_x;
+                            let (bpad, bh) = (10.0 * s, 26.0 * s);
+                            for (bi2, b) in items.iter().enumerate() {
+                                let ts = ui.calc_text_size(&b.label);
+                                let bw = ts[0] + bpad * 2.0;
+                                if bi2 > 0 && cur_x + bw <= right_x {
+                                    ui.same_line_with_spacing(0.0, 6.0 * s);
+                                }
+                                let bid = format!("##phud_{id}_{bi}_{bi2}");
+                                let bp = ui.cursor_screen_pos();
+                                let clicked = ui.invisible_button(&bid, [bw, bh]);
+                                let hov = ui.is_item_hovered();
+                                let dl = ui.get_window_draw_list();
+                                if b.primary {
+                                    let fill = if hov { accent_hi() } else { accent() };
+                                    dl.add_rect(bp, [bp[0] + bw, bp[1] + bh], fill)
+                                        .filled(true)
+                                        .rounding(4.0 * s)
+                                        .build();
+                                    dl.add_text(
+                                        [bp[0] + bpad, bp[1] + (bh - ts[1]) * 0.5],
+                                        crate::theme::on_accent(),
+                                        &b.label,
+                                    );
+                                } else {
+                                    let fill = if hov { BTN_HI } else { BTN_BG };
+                                    let brd = if hov { HAIRLINE_HI } else { HAIRLINE };
+                                    dl.add_rect(bp, [bp[0] + bw, bp[1] + bh], fill)
+                                        .filled(true)
+                                        .rounding(4.0 * s)
+                                        .build();
+                                    dl.add_rect(bp, [bp[0] + bw, bp[1] + bh], brd)
+                                        .rounding(4.0 * s)
+                                        .thickness(1.0)
+                                        .build();
+                                    dl.add_text(
+                                        [bp[0] + bpad, bp[1] + (bh - ts[1]) * 0.5],
+                                        TEXT,
+                                        &b.label,
+                                    );
+                                }
+                                if clicked {
+                                    plugin_api::dispatch_action(&id, &b.action);
+                                }
+                                cur_x = bp[0] + bw + 6.0 * s;
+                                cy = cy.max(bp[1] + bh);
+                            }
+                        }
+                    }
+                }
+
+                let measured_h = (cy - wp[1]) + pad;
+                PHUD_H.with(|m| {
+                    m.borrow_mut().insert(id, measured_h);
+                });
+                persist_window(ui, &win_key);
+            });
     }
 }
 
@@ -4389,7 +4706,7 @@ fn draw_horseact(ui: &Ui, w: f32) {
         ui.same_line();
         help_icon(
             ui,
-            "horseACT by ayaliz, run as a plugin through Trackside's built-in host. It is downloaded \
+            "horseACT by ayaliz, run as a plugin through Tokei's built-in host. It is downloaded \
              from its own GitHub releases, never bundled, so what you run is always the current \
              upstream format that Hakuraku expects. Races, Team Trials results and veterans.json \
              land in trackside-races\\Saved races. While it is active the built-in exporters below \
@@ -4554,16 +4871,14 @@ fn draw_uma_extract(ui: &Ui) {
     } else if btn_primary(ui, "##umaextract", "Export veterans (data.json)") {
         crate::umas::export_data_json();
     }
+    ui.same_line_with_spacing(0.0, 8.0 * zk(ui));
+    if btn(ui, "##umaopen", "Open folder") {
+        crate::umas::open_folder();
+    }
     let st = crate::umas::extract_status();
     if !st.is_empty() {
         text_wrapped_colored(ui, GOOD, &st);
     }
-    text_wrapped_colored(
-        ui,
-        DIM,
-        "UmaExtractor-format dump: open the game's Veteran List once (the roster is captured \
-         automatically), then press — writes trackside_umas\\data.json.",
-    );
 }
 
 /// Post-race summary window. Finish order down the left, stats across, skill triggers under any
@@ -4586,7 +4901,7 @@ fn draw_race_summary_window(ui: &Ui) {
     let _style = panel_style(ui);
     let _widgets = opt_widget_style(ui);
     let _rounding = ui.push_style_var(StyleVar::WindowRounding(12.0));
-    ui.window("Trackside \u{00b7} Race summary")
+    ui.window("Tokei \u{00b7} Race summary")
         .position([px, py], Condition::FirstUseEver)
         .size([sw, sh], Condition::FirstUseEver)
         .title_bar(false)
@@ -4943,7 +5258,7 @@ fn draw_skill_optimizer(ui: &Ui) {
     let _style = panel_style(ui);
     let _widgets = opt_widget_style(ui);
     let _rounding = ui.push_style_var(StyleVar::WindowRounding(12.0));
-    ui.window("Trackside \u{00b7} Skill Optimizer")
+    ui.window("Tokei \u{00b7} Skill Optimizer")
         .position([px, py], Condition::FirstUseEver)
         .size([sw, sh], Condition::FirstUseEver)
         .title_bar(false)
@@ -4980,7 +5295,7 @@ fn draw_skill_optimizer(ui: &Ui) {
                 {
                     let dl = ui.get_window_draw_list();
                     ui.set_window_font_scale(s * 0.78);
-                    dl.add_text([tx, p[1]], DIM, "Trackside");
+                    dl.add_text([tx, p[1]], DIM, "Tokei");
                     ui.set_window_font_scale(s);
                 }
                 {
@@ -5502,7 +5817,7 @@ fn draw_battle_callout(ui: &Ui) {
     let fr = sta(f.hp, f.max_hp);
     let rr = sta(rival.hp, rival.max_hp);
     let _style = panel_style(ui);
-    ui.window("Trackside \u{00b7} Battle")
+    ui.window("Tokei \u{00b7} Battle")
         .position([px, py], Condition::FirstUseEver)
         .size([sw, sh], Condition::FirstUseEver)
         .title_bar(false)
@@ -5583,7 +5898,7 @@ fn draw_timing_tower(ui: &Ui, x: f32, y: f32) {
         .map(|r| (r[2], r[3]))
         .unwrap_or((base_w * tele * dpi(ui), base_h * tele * dpi(ui)));
     let _style = panel_style(ui);
-    ui.window("Trackside \u{00b7} Timing Tower")
+    ui.window("Tokei \u{00b7} Timing Tower")
         .position([px, py], Condition::FirstUseEver)
         .size([sw, sh], Condition::FirstUseEver)
         .title_bar(false)
@@ -5793,7 +6108,7 @@ fn draw_freecam_telemetry(ui: &Ui, x: f32, y: f32, cond: Condition) {
         .map(|r| (r[2], r[3]))
         .unwrap_or((base_w * tele * dpi(ui), 440.0 * tele * dpi(ui)));
     let _style = panel_style(ui);
-    ui.window("Trackside \u{00b7} Freecam Telemetry")
+    ui.window("Tokei \u{00b7} Freecam Telemetry")
         .position([px, py], Condition::FirstUseEver)
         .size([sw, sh], Condition::FirstUseEver)
         .title_bar(false)
