@@ -1115,8 +1115,8 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
     }
     let mut delay_ms = cfg.autoplay_delay_ms as i32;
     ui.set_next_item_width(slider_w(140.0));
-    if ui.slider_config("Action delay (ms)##sw_ap_delay", 250, 2500).build(&mut delay_ms) {
-        let d = delay_ms.clamp(250, 2500) as u64;
+    if ui.slider_config("Action delay (ms)##sw_ap_delay", 250, 3000).build(&mut delay_ms) {
+        let d = delay_ms.clamp(250, 3000) as u64;
         update_config(|c| c.autoplay_delay_ms = d, false, false);
     }
     let ap_st = autoplay::status();
@@ -1213,7 +1213,7 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
             } else {
                 DIM
             };
-            ui.text_colored(col, &wt_st.message);
+            text_wrapped_colored(ui, col, &wt_st.message);
         }
     }
     ui.dummy([0.0, 4.0]);
@@ -1493,6 +1493,7 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                         gemini::reset_session();
                         let m_str = mp.to_string();
                         update_config(|c| c.strategy_coach.model = m_str, false, false);
+                        reask_now();
                     }
                 }
                 let mw = (w - 88.0).max(120.0);
@@ -1506,6 +1507,7 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                     gemini::clear_llm_pause();
                     gemini::reset_session();
                     update_config(|c| c.strategy_coach.model = m, false, false);
+                    reask_now();
                 }
 
                 if sc.backend == "gemini" {
@@ -1543,6 +1545,7 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                         let k = st.gem_key_buf.trim().to_string();
                         gemini::clear_llm_pause();
                         update_config(|c| c.strategy_coach.api_key = k, false, false);
+                        reask_now();
                     }
                     ui.same_line();
                     if btn(ui, "##sw_retry_g", "Retry") {
@@ -1725,7 +1728,7 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                 for i in 0..5 {
                     let mut val = bp.target_stats[i] as i32;
                     ui.set_next_item_width(slider_w(110.0));
-                    if ui.slider_config(&format!("{}##sw_bp_st_{i}", stat_names[i]), 400, 1600).build(&mut val) {
+                    if ui.slider_config(&format!("{}##sw_bp_st_{i}", stat_names[i]), 300, 1800).build(&mut val) {
                         let rounded = ((val + 25) / 50 * 50) as i64;
                         update_config(
                             |c| {
@@ -1735,13 +1738,14 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                             false,
                             false,
                         );
+                        reask_now();
                     }
                 }
                 let g_names = ["Goddess Red", "Goddess Blue", "Goddess Yellow"];
                 for i in 0..3 {
                     let mut val = bp.target_goddess_levels[i] as i32;
                     ui.set_next_item_width(slider_w(130.0));
-                    if ui.slider_config(&format!("{}##sw_bp_g_{i}", g_names[i]), 1, 5).build(&mut val) {
+                    if ui.slider_config(&format!("{}##sw_bp_g_{i}", g_names[i]), 0, 6).build(&mut val) {
                         let v64 = val as i64;
                         update_config(
                             |c| {
@@ -1751,6 +1755,7 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                             false,
                             false,
                         );
+                        reask_now();
                     }
                 }
                 if sweepy_toggle_row(
@@ -1762,6 +1767,7 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                 ) {
                     let nxt = !bp.prefer_red_anchors;
                     update_config(|c| c.strategy_coach.blueprint.prefer_red_anchors = nxt, false, false);
+                    reask_now();
                 }
             }
         }
@@ -1781,16 +1787,23 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
             },
         );
 
-        // Race Schedule Preset combo (defines the base race set)
+        // Race Schedule Preset combo (built-in + external trackside-sweepy-presets.json + custom presets)
         let cur_slug = cfg.parent_config.schedule_preset.as_str();
-        let base_preset = cat.schedule_presets.iter().find(|p| p.slug == cur_slug);
-        let base_sched = base_preset.map(|p| &p.schedule);
-        let cur_label = base_preset
-            .map(|p| p.label.as_str())
-            .unwrap_or(if cfg.parent_config.race_schedule.is_empty() {
-                "No Schedule (Free Train)"
-            } else {
-                "Custom Schedule"
+        let eff_presets = crate::sweepy::effective_schedule_presets();
+        let base_builtin = eff_presets.iter().find(|p| p.slug == cur_slug);
+        let base_custom = cfg.parent_config.custom_presets.get(cur_slug);
+        let base_sched = base_builtin
+            .map(|p| &p.schedule)
+            .or_else(|| base_custom.map(|p| &p.schedule));
+        let cur_label: String = base_builtin
+            .map(|p| p.label.clone())
+            .or_else(|| base_custom.map(|p| format!("{} (custom)", p.label)))
+            .unwrap_or_else(|| {
+                if cfg.parent_config.race_schedule.is_empty() {
+                    "No Schedule (Free Train)".into()
+                } else {
+                    "Custom Schedule".into()
+                }
             });
 
         // Compute live override diff vs base preset
@@ -1838,8 +1851,8 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
             ),
         );
         ui.set_next_item_width((w - 12.0).max(180.0));
-        if let Some(_tok) = ui.begin_combo("##sw_parent_preset", cur_label) {
-            for p in &cat.schedule_presets {
+        if let Some(_tok) = ui.begin_combo("##sw_parent_preset", &cur_label) {
+            for p in &eff_presets {
                 let selected = p.slug == cur_slug;
                 if ui.selectable_config(&p.label).selected(selected).build() {
                     let slug = p.slug.clone();
@@ -1847,6 +1860,25 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                     update_config(
                         |c| {
                             c.parent_config.schedule_preset = slug;
+                            c.parent_config.race_schedule = sched;
+                        },
+                        cfg.mode == "parent_farmer",
+                        false,
+                    );
+                    if cfg.mode != "parent_farmer" {
+                        reask_now();
+                    }
+                }
+            }
+            for (slug, cp) in &cfg.parent_config.custom_presets {
+                let selected = slug == cur_slug;
+                let lbl = format!("{} (custom)##swcp_{slug}", cp.label);
+                if ui.selectable_config(&lbl).selected(selected).build() {
+                    let s = slug.clone();
+                    let sched = cp.schedule.clone();
+                    update_config(
+                        |c| {
+                            c.parent_config.schedule_preset = s;
                             c.parent_config.race_schedule = sched;
                         },
                         cfg.mode == "parent_farmer",
@@ -1870,10 +1902,10 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
             st.show_race_picker = !st.show_race_picker;
         }
         if has_overrides {
-            if let Some(bp) = base_preset {
+            if let Some(bs) = base_sched {
                 ui.same_line();
                 if btn(ui, "##sw_race_reset", "Reset to Preset") {
-                    let sched = bp.schedule.clone();
+                    let sched = bs.clone();
                     update_config(
                         |c| c.parent_config.race_schedule = sched,
                         cfg.mode == "parent_farmer",
@@ -1889,7 +1921,10 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
             ui.same_line();
             if btn(ui, "##sw_race_clear", "Clear All") {
                 update_config(
-                    |c| c.parent_config.race_schedule.clear(),
+                    |c| {
+                        c.parent_config.race_schedule.clear();
+                        c.parent_config.schedule_preset = "none".into();
+                    },
                     cfg.mode == "parent_farmer",
                     false,
                 );
@@ -2095,20 +2130,69 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                     }
                 });
 
+            static RACE_PICK_ERR: OnceLock<Mutex<String>> = OnceLock::new();
+            let err_slot = RACE_PICK_ERR.get_or_init(|| Mutex::new(String::new()));
             if let Some((tk, maybe_pid)) = pending_toggle {
-                update_config(
-                    |c| {
-                        if let Some(pid) = maybe_pid {
-                            c.parent_config.race_schedule.insert(tk, pid);
-                        } else {
-                            c.parent_config.race_schedule.remove(&tk);
+                if let Some(pid) = maybe_pid {
+                    let turn_num = tk.parse::<i64>().unwrap_or(0);
+                    let raw_st = crate::sweepy::latest_state_for_guard();
+                    let ctx = crate::sweepy::ScheduleValidationCtx::from_live(
+                        &snap,
+                        raw_st.as_ref(),
+                        &cfg,
+                    );
+                    match crate::sweepy::validate_schedule_pick(
+                        turn_num,
+                        pid,
+                        &cfg.parent_config.race_schedule,
+                        &ctx,
+                    ) {
+                        Ok(_) => {
+                            if let Ok(mut e) = err_slot.lock() {
+                                e.clear();
+                            }
+                            update_config(
+                                |c| {
+                                    c.parent_config.race_schedule.insert(tk, pid);
+                                    c.parent_config.schedule_preset = "custom".into();
+                                },
+                                cfg.mode == "parent_farmer",
+                                false,
+                            );
+                            if cfg.mode != "parent_farmer" {
+                                reask_now();
+                            }
                         }
-                    },
-                    cfg.mode == "parent_farmer",
-                    false,
-                );
-                if cfg.mode != "parent_farmer" {
-                    reask_now();
+                        Err(reason) => {
+                            if let Ok(mut e) = err_slot.lock() {
+                                *e = reason;
+                            }
+                        }
+                    }
+                } else {
+                    if let Ok(mut e) = err_slot.lock() {
+                        e.clear();
+                    }
+                    update_config(
+                        |c| {
+                            c.parent_config.race_schedule.remove(&tk);
+                            if c.parent_config.race_schedule.is_empty() {
+                                c.parent_config.schedule_preset = "none".into();
+                            } else {
+                                c.parent_config.schedule_preset = "custom".into();
+                            }
+                        },
+                        cfg.mode == "parent_farmer",
+                        false,
+                    );
+                    if cfg.mode != "parent_farmer" {
+                        reask_now();
+                    }
+                }
+            }
+            if let Ok(e) = err_slot.lock() {
+                if !e.is_empty() {
+                    text_wrapped_colored(ui, BAD, &format!("Blocked: {e}"));
                 }
             }
             if narrow {
@@ -2205,17 +2289,27 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
 
             ui.text_colored(GOLD, "Target Skills (priority order):");
             ui.text_colored(DIM, "Add style velocity:");
-            for (lbl, id, list) in [
+            let mut row_x = if narrow { 0.0_f32 } else { ui.calc_text_size("Add style velocity:")[0] + 10.0 };
+            for (bi, (lbl, id, list)) in [
                 ("Front", "fr", crate::sweepy::FRONT_RUNNER_VELOCITY_TARGET_SKILLS),
                 ("Pace", "pc", crate::sweepy::PACE_CHASER_VELOCITY_TARGET_SKILLS),
                 ("Late", "ls", crate::sweepy::LATE_SURGER_VELOCITY_TARGET_SKILLS),
                 ("End", "ec", crate::sweepy::END_CLOSER_VELOCITY_TARGET_SKILLS),
-            ] {
-                ui.same_line();
+            ]
+            .iter()
+            .enumerate()
+            {
+                let bw = ui.calc_text_size(&format!("+{lbl}"))[0] + 16.0;
+                if (!narrow || bi > 0) && row_x + bw <= w {
+                    ui.same_line();
+                    row_x += bw + 6.0;
+                } else {
+                    row_x = bw + 6.0;
+                }
                 if ui.small_button(&format!("+{lbl}##ts_add_{id}_vel")) {
                     update_config(
                         |c| {
-                            for &sid in list {
+                            for &sid in *list {
                                 if !c.parent_config.target_skills.contains(&sid) {
                                     c.parent_config.target_skills.push(sid);
                                 }
@@ -2227,7 +2321,10 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
                 }
             }
             if !cfg.parent_config.target_skills.is_empty() {
-                ui.same_line();
+                let cw_btn = ui.calc_text_size("Clear")[0] + 16.0;
+                if row_x + cw_btn <= w {
+                    ui.same_line();
+                }
                 if ui.small_button("Clear##ts_clear_all") {
                     update_config(|c| c.parent_config.target_skills.clear(), true, false);
                 }

@@ -130,29 +130,22 @@ pub fn ensure_started() -> u16 {
         let _ = std::thread::Builder::new()
             .name("trackside-sweepy-web".into())
             .spawn(move || {
-                for incoming in listener.incoming() {
-                    let Ok(stream) = incoming else { continue };
-                    let is_loopback = stream
-                        .peer_addr()
-                        .map(|a| a.ip().is_loopback())
-                        .unwrap_or(false);
-                    if !is_loopback {
-                        continue;
-                    }
-                    if ACTIVE_CONNS.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
-                        let _ = write_response(
-                            &mut &stream,
-                            503,
-                            "Service Unavailable",
-                            "text/plain; charset=utf-8",
-                            b"Too many concurrent connections",
-                        );
-                        continue;
-                    }
-                    ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
+                // Small fixed worker pool (4 threads) eliminates ~5,500 OS thread spawns/hour
+                // and their process-wide DllMain(DLL_THREAD_ATTACH/DETACH) overhead.
+                let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(MAX_CONCURRENT_CONNS);
+                let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+                for idx in 0..4usize {
+                    let rx_c = std::sync::Arc::clone(&rx);
                     let _ = std::thread::Builder::new()
-                        .name("sweepy-web-req".into())
-                        .spawn(move || {
+                        .name(format!("sweepy-web-w{idx}"))
+                        .spawn(move || loop {
+                            let stream = match rx_c.lock() {
+                                Ok(g) => match g.recv() {
+                                    Ok(s) => s,
+                                    Err(_) => break,
+                                },
+                                Err(_) => break,
+                            };
                             struct ConnGuard;
                             impl Drop for ConnGuard {
                                 fn drop(&mut self) {
@@ -162,6 +155,32 @@ pub fn ensure_started() -> u16 {
                             let _guard = ConnGuard;
                             handle_connection(stream);
                         });
+                }
+
+                for incoming in listener.incoming() {
+                    let Ok(stream) = incoming else { continue };
+                    let is_loopback = stream
+                        .peer_addr()
+                        .map(|a| a.ip().is_loopback())
+                        .unwrap_or(false);
+                    if !is_loopback {
+                        continue;
+                    }
+                    ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
+                    if let Err(err) = tx.try_send(stream) {
+                        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+                        let s = match err {
+                            std::sync::mpsc::TrySendError::Full(s)
+                            | std::sync::mpsc::TrySendError::Disconnected(s) => s,
+                        };
+                        let _ = write_response(
+                            &mut &s,
+                            503,
+                            "Service Unavailable",
+                            "text/plain; charset=utf-8",
+                            b"Too many concurrent connections",
+                        );
+                    }
                 }
             });
     });
@@ -1292,6 +1311,7 @@ pub(crate) fn build_live_state_json_opts(opts: StateQueryOpts) -> J {
         "presets": presets,
         "schedule_presets": schedule_presets,
         "schedule_count": cfg.parent_config.race_schedule.len(),
+        "weights_update": crate::sweepy::weights_updater::status_json(),
         "config": build_scrubbed_config_json(&cfg, gemini::has_env_gemini_key()),
         "logs": logs,
     })
@@ -1469,7 +1489,11 @@ pub(crate) fn apply_config_patch(cfg: &mut SweepyConfig, patch: &JsonMap<String,
     let mut out = PatchOutcome::default();
 
     if let Some(v) = patch.get("enabled").and_then(|v| v.as_bool()) {
+        let was = cfg.enabled;
         cfg.enabled = v;
+        if v && !was {
+            out.should_reask = true;
+        }
     }
     if let Some(v) = patch.get("show_hud").and_then(|v| v.as_bool()) {
         cfg.show_hud = v;
@@ -1511,7 +1535,14 @@ pub(crate) fn apply_config_patch(cfg: &mut SweepyConfig, patch: &JsonMap<String,
         }
     }
     if let Some(v) = patch.get("auto_download_weights").and_then(|v| v.as_bool()) {
+        let was = cfg.auto_download_weights;
         cfg.auto_download_weights = v;
+        #[cfg(not(test))]
+        if v && !was {
+            crate::sweepy::weights_updater::check_async(false);
+        }
+        #[cfg(test)]
+        let _ = was;
     }
     if let Some(v) = patch.get("search_enabled").and_then(|v| v.as_bool()) {
         cfg.search_enabled = v;
@@ -1630,7 +1661,9 @@ pub(crate) fn apply_config_patch(cfg: &mut SweepyConfig, patch: &JsonMap<String,
         if let Some(bp_patch) = sc_patch.get("blueprint").and_then(|v| v.as_object()) {
             if let Some(slug) = bp_patch.get("preset_slug").and_then(|v| v.as_str()) {
                 let slug = slug.trim();
-                if !slug.is_empty() && slug != "custom" {
+                if slug == "custom" {
+                    cfg.strategy_coach.blueprint.preset_slug = "custom".into();
+                } else if !slug.is_empty() {
                     cfg.strategy_coach.blueprint = gemini::blueprint_preset(slug);
                     out.should_reask = true;
                 }

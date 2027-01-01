@@ -164,7 +164,7 @@ pub(crate) fn parse_sha256_digest(raw: Option<&str>) -> Option<String> {
 /// Parse an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into Unix epoch seconds.
 pub(crate) fn parse_iso8601_utc_secs(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.len() < 20 || !s.ends_with('Z') {
+    if s.len() < 20 || !s.is_ascii() || !s.ends_with('Z') {
         return None;
     }
     let b = s.as_bytes();
@@ -417,7 +417,7 @@ pub fn check_async(force: bool) {
     {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("sweepy-weights-updater".into())
         .spawn(move || {
             struct ResetGuard;
@@ -437,6 +437,10 @@ pub fn check_async(force: bool) {
             }
             run_check(force);
         });
+    if spawned.is_err() {
+        PHASE.store(PHASE_IDLE, Ordering::Relaxed);
+        RUNNING.store(false, Ordering::SeqCst);
+    }
 }
 
 fn run_check(force: bool) {

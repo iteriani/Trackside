@@ -1486,13 +1486,47 @@ pub fn is_high_roll_ace_guard(state: &J, cfg: &SweepyConfig) -> Option<String> {
     None
 }
 
+/// Single coalescing atomic background config writer: eliminates thread-per-slider-frame storms,
+/// prevents older snapshots from overwriting newer ones, and uses `.tmp` -> rename so a crash or
+/// concurrent reload never reads a truncated `trackside-sweepy.json`.
 fn save_config_async(cfg: &SweepyConfig) {
-    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+    use std::sync::Condvar;
+    static WRITER: OnceLock<(Mutex<Option<String>>, Condvar)> = OnceLock::new();
     let Ok(text) = serde_json::to_string_pretty(cfg) else { return };
-    std::thread::spawn(move || {
-        let _g = WRITE_LOCK.lock();
-        let _ = std::fs::write(config_path(), text);
+    let pair = WRITER.get_or_init(|| {
+        let p = (Mutex::new(None::<String>), Condvar::new());
+        let _ = std::thread::Builder::new()
+            .name("sweepy-config-io".into())
+            .spawn(move || {
+                let Some((lock, cv)) = WRITER.get() else { return };
+                loop {
+                    let payload = {
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while g.is_none() {
+                            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                        g.take()
+                    };
+                    if let Some(json) = payload {
+                        let path = config_path();
+                        let tmp = path.with_extension("json.tmp");
+                        if std::fs::write(&tmp, &json).is_ok() {
+                            if std::fs::rename(&tmp, &path).is_err() {
+                                let _ = std::fs::remove_file(&tmp);
+                                let _ = std::fs::write(&path, &json);
+                            }
+                        } else {
+                            let _ = std::fs::write(&path, &json);
+                        }
+                    }
+                }
+            });
+        p
     });
+    if let Ok(mut g) = pair.0.lock() {
+        *g = Some(text);
+        pair.1.notify_one();
+    }
 }
 
 // ── UI Snapshot (read by render thread every frame — lock-free-fast!) ───────

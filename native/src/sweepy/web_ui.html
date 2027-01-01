@@ -325,7 +325,7 @@
   }
   .note {
     font-size: 10px;
-    color: var(--dim);
+    color: var(--muted);
     line-height: 1.3;
     word-break: break-word;
   }
@@ -610,6 +610,7 @@
           <select id="selEngine" class="sel">
             <option value="nn_ev">NN + MCTS</option>
             <option value="local_ev">Local EV</option>
+            <option value="sweepy_rl">Sweepy Server</option>
           </select>
           <select id="selProfile" class="sel">
             <option value="auto">Auto</option>
@@ -1389,8 +1390,20 @@
   els.btnReloadCfg.addEventListener("click", async () => {
     const res = await postAction({ action: "reload_config" });
     if (ui.sched) fetchScheduleCatalog(true);
-    if (!res.ok && ui.sched) {
-      showSchedError((res.data && res.data.error) || "Could not reload config.");
+    if (!res.ok) {
+      const msg = (res.data && res.data.error) || "Could not reload config.";
+      if (ui.sched) showSchedError(msg);
+      if (els.weightsStatus) {
+        els.weightsStatus.classList.remove("hidden");
+        els.weightsStatus.style.color = "#eb8099";
+        els.weightsStatus.textContent = "Reload failed: " + msg;
+        fitWindow(false);
+      }
+    } else if (els.weightsStatus) {
+      els.weightsStatus.classList.remove("hidden");
+      els.weightsStatus.style.color = "#8cd1a8";
+      els.weightsStatus.textContent = "Config & presets reloaded from disk.";
+      fitWindow(false);
     }
   });
   els.btnUpdateWeights.addEventListener("click", async () => {
@@ -1574,12 +1587,9 @@
     poll();
   });
 
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "F8") {
-      e.preventDefault();
-      postAction({ action: "toggle_autoplay" });
-    }
-  });
+  // Note: F8 is handled globally by native `poll_f8_hotkey` (GetAsyncKeyState) even when
+  // the Pop-Out window has focus — do NOT bind a duplicate JS keydown F8 handler here or
+  // pressing F8 while Pop-Out is focused double-toggles Autoplay.
 
   function buildStateUrl() {
     const q = [];
@@ -1591,8 +1601,12 @@
 
   let connectedOnce = false;
   let consecutiveFailures = 0;
+  let pollInFlight = false;
+  let stopped = false;
 
   async function poll() {
+    if (pollInFlight || stopped) return;
+    pollInFlight = true;
     try {
       const res = await fetch(buildStateUrl(), { cache: "no-store" });
       if (!res.ok) throw new Error("http " + res.status);
@@ -1608,17 +1622,24 @@
       // Backup auto-close when the game's loopback server shuts down (covers fallback browser
       // or pre-existing singleton Edge windows not bound to the Windows Job Object).
       if (connectedOnce && consecutiveFailures >= 3) {
-        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        stopped = true;
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
         try { window.close(); } catch (_) {}
       }
+    } finally {
+      pollInFlight = false;
+      if (!stopped) schedulePoll();
     }
   }
 
   function schedulePoll() {
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(poll, document.hidden ? 1500 : 650);
+    if (stopped) return;
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(poll, document.hidden ? 1500 : 650);
   }
-  document.addEventListener("visibilitychange", schedulePoll);
+  document.addEventListener("visibilitychange", () => {
+    if (!pollInFlight) schedulePoll();
+  });
 
   window.addEventListener("load", () => {
     fitWindow(true);
@@ -1626,7 +1647,6 @@
   });
 
   poll();
-  schedulePoll();
 })();
 </script>
 </body>
