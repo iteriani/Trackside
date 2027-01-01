@@ -126,15 +126,19 @@ fn apply_staged_update(dir: &PathBuf) {
     }
 }
 
-/// Early-load self-contained plugin DLLs (before the overlay and IL2CPP), so
-/// proxy-style mods get their hooks in on time. SDK-style plugins loaded here
-/// just sit idle until the overlay calls their `hachimi_init` later.
+/// Early-load ONLY plugins that explicitly opt in via a `<stem>.early` marker file in
+/// `trackside_plugins/`. Regular SDK plugins (e.g. `horseACT.dll`) and standalone local plugins
+/// (e.g. `uma_portrait.dll`) are loaded by Trackside's `boot.rs` AFTER Unity finishes its D3D11
+/// & IL2CPP startup settle so their `DllMain` / detour hooks never race Unity's swapchain init.
 fn load_plugins_early(dir: &PathBuf) {
     let plugins = dir.join("trackside_plugins");
     let Ok(rd) = std::fs::read_dir(&plugins) else { return };
     for e in rd.flatten() {
         let p = e.path();
         if p.extension().map(|x| x.eq_ignore_ascii_case("dll")).unwrap_or(false) {
+            if !p.with_extension("early").exists() {
+                continue;
+            }
             let mut w: Vec<u16> = p.as_os_str().to_string_lossy().encode_utf16().collect();
             w.push(0);
             unsafe {

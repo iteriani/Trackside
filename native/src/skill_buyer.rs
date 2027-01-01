@@ -183,6 +183,12 @@ fn clear_selection_state() {
     }
 }
 
+/// Clear tracked `+` clicks after autoplay confirms a skill purchase (since the game's confirm
+/// flow does not always invoke `ClearSelected`, leaving `live_selected_ids()` stale otherwise).
+pub fn clear_pending_selection() {
+    clear_selection_state();
+}
+
 /// Translate the per-item click counts into pending tier skill_ids. Main thread only —
 /// only touches item pointers while the screen is live (cleared on PlayOutView).
 unsafe fn rebuild_selected() {
@@ -782,13 +788,8 @@ unsafe fn read_text_field(base: *mut c_void, off: usize) -> String {
         if m.is_null() {
             continue;
         }
-        let p = il2cpp::method_pointer(m);
-        if p.is_null() {
-            continue;
-        }
-        let f: extern "C" fn(*mut c_void, *const c_void) -> *mut c_void = std::mem::transmute(p);
-        let s = f(tc, m as *const c_void);
-        if !s.is_null() {
+        let (s, exc) = il2cpp::runtime_invoke_exc(m, tc as il2cpp::Object, &mut []);
+        if exc.is_null() && !s.is_null() {
             return il2cpp::read_string(s);
         }
     }

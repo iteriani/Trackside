@@ -19,6 +19,50 @@ use super::{plog, sym, HachimiInitFn, InitResult, SDK_VERSION};
 // feed to step aside (an external plugin like CarrotBlender feeds the same UDP channel; running
 // both would double-send and corrupt the stream).
 static SDK_LOADED: AtomicU32 = AtomicU32::new(0);
+static DEFERRED_LOCAL_DLLS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Load any standalone local plugin DLLs (e.g. `uma_portrait.dll`) on a background thread AFTER
+/// Unity finishes creating its D3D11 device/swapchain, preventing early `DllMain`/detour races.
+pub fn spawn_deferred_local_plugins() {
+    let pending: Vec<PathBuf> = DEFERRED_LOCAL_DLLS
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    if pending.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("trackside-local-plugins".into())
+        .spawn(move || {
+            let mut waited_ms = 0u64;
+            while waited_ms < 20_000 {
+                #[cfg(feature = "banner")]
+                let ready = crate::intro_player::is_captured() || crate::startup_probe::is_title();
+                #[cfg(not(feature = "banner"))]
+                let ready = waited_ms >= 1_500;
+                if ready {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                waited_ms += 200;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            for path in pending {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+                let w = wide(path.as_os_str());
+                let already = unsafe { GetModuleHandleW(w.as_ptr()) };
+                if !already.is_null() {
+                    continue;
+                }
+                let h = unsafe { LoadLibraryW(w.as_ptr()) };
+                if h.is_null() {
+                    plog(&format!("deferred load FAILED: {name}"));
+                } else {
+                    plog(&format!("deferred load OK (post-D3D +{waited_ms}ms): {name}"));
+                }
+            }
+        });
+}
 pub fn sdk_plugins_loaded() -> u32 {
     SDK_LOADED.load(Ordering::Relaxed)
 }
@@ -92,6 +136,17 @@ pub fn init_plugins() -> String {
         }
         let w = wide(path.as_os_str());
         let mut handle = unsafe { GetModuleHandleW(w.as_ptr()) };
+        // Standalone local plugins (those shipping a `<stem>.menu.cfg`, e.g. `uma_portrait.dll`)
+        // do not use `hachimi_init` and spawn their own IL2CPP hook threads from `DllMain`.
+        // Defer loading them until Unity's D3D11 swapchain is captured so they never race boot.
+        if handle.is_null() && path.with_extension("menu.cfg").exists() {
+            DEFERRED_LOCAL_DLLS
+                .lock()
+                .ok()
+                .map(|mut q| q.push(path.clone()));
+            notes.push_str(&format!(" [{name}: deferred post-D3D]"));
+            continue;
+        }
         if handle.is_null() {
             handle = unsafe { LoadLibraryW(w.as_ptr()) };
         }

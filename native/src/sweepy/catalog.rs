@@ -282,7 +282,7 @@ pub fn catalog() -> &'static SweepyCatalog {
             if let Some(arr) = pr.get("turns").and_then(|x| x.as_array()) {
                 for trow in arr {
                     let t = trow.get("turn").and_then(|x| x.as_i64()).unwrap_or(0);
-                    if t <= 0 {
+                    if !(13..=72).contains(&t) {
                         continue;
                     }
                     let year = trow.get("year").and_then(|x| x.as_i64()).unwrap_or(if t <= 24 {
@@ -302,17 +302,17 @@ pub fn catalog() -> &'static SweepyCatalog {
                     if let Some(rlist) = trow.get("races").and_then(|x| x.as_array()) {
                         for r in rlist {
                             if let Some(pid) = r.get("program_id").and_then(|x| x.as_i64()) {
-                                if pid > 0 {
+                                let grade = r.get("grade").and_then(|x| x.as_i64()).unwrap_or(400);
+                                // Strictly enforce G1 (100), G2 (200), G3 (300) only in the voluntary race schedule catalog.
+                                if pid > 0 && matches!(grade, 100 | 200 | 300) {
                                     pids.insert(pid);
-                                    let grade = r.get("grade").and_then(|x| x.as_i64()).unwrap_or(400);
                                     let grade_label = r
                                         .get("grade_label")
                                         .and_then(|x| x.as_str())
                                         .unwrap_or(match grade {
                                             100 => "G1",
                                             200 => "G2",
-                                            300 => "G3",
-                                            _ => "OP",
+                                            _ => "G3",
                                         })
                                         .to_string();
                                     let name = r
@@ -559,6 +559,150 @@ pub fn catalog() -> &'static SweepyCatalog {
                 down_skills: Vec::new(),
             },
         );
+        universal_trainee_events.insert(
+            101,
+            ParentEventMeta {
+                sid: 101,
+                title: "New Year's Resolutions".into(),
+                kind: "trainee".into(),
+                owners: Vec::new(),
+                choices: vec![
+                    ParentChoiceMeta {
+                        summary: "STA +15".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "EN +20".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "SP +20".into(),
+                        skill_ids: Vec::new(),
+                    },
+                ],
+                down_skills: Vec::new(),
+            },
+        );
+        universal_trainee_events.insert(
+            104,
+            ParentEventMeta {
+                sid: 104,
+                title: "At Summer Camp (Year 2)".into(),
+                kind: "trainee".into(),
+                owners: Vec::new(),
+                choices: vec![
+                    ParentChoiceMeta {
+                        summary: "POW +10".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "GUT +10".into(),
+                        skill_ids: Vec::new(),
+                    },
+                ],
+                down_skills: Vec::new(),
+            },
+        );
+        universal_trainee_events.insert(
+            708,
+            ParentEventMeta {
+                sid: 708,
+                title: "Victory!".into(),
+                kind: "trainee".into(),
+                owners: Vec::new(),
+                choices: vec![
+                    ParentChoiceMeta {
+                        summary: "EN -15".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "RNG: EN -12".into(),
+                        skill_ids: Vec::new(),
+                    },
+                ],
+                down_skills: Vec::new(),
+            },
+        );
+        universal_trainee_events.insert(
+            709,
+            ParentEventMeta {
+                sid: 709,
+                title: "Solid Showing".into(),
+                kind: "trainee".into(),
+                owners: Vec::new(),
+                choices: vec![
+                    ParentChoiceMeta {
+                        summary: "EN -20".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "RNG: EN -15".into(),
+                        skill_ids: Vec::new(),
+                    },
+                ],
+                down_skills: Vec::new(),
+            },
+        );
+        universal_trainee_events.insert(
+            710,
+            ParentEventMeta {
+                sid: 710,
+                title: "Defeat".into(),
+                kind: "trainee".into(),
+                owners: Vec::new(),
+                choices: vec![
+                    ParentChoiceMeta {
+                        summary: "EN -25".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "RNG: EN -20".into(),
+                        skill_ids: Vec::new(),
+                    },
+                ],
+                down_skills: Vec::new(),
+            },
+        );
+        universal_trainee_events.insert(
+            713,
+            ParentEventMeta {
+                sid: 713,
+                title: "Get Well Soon!".into(),
+                kind: "trainee".into(),
+                owners: Vec::new(),
+                choices: vec![
+                    ParentChoiceMeta {
+                        summary: "Mood -1, Stat -5".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "RNG: Mood -1, Stat -5 | Fail: Mood -1, Stat -10, Practice Poor".into(),
+                        skill_ids: Vec::new(),
+                    },
+                ],
+                down_skills: Vec::new(),
+            },
+        );
+        universal_trainee_events.insert(
+            714,
+            ParentEventMeta {
+                sid: 714,
+                title: "Don't Overdo It!".into(),
+                kind: "trainee".into(),
+                owners: Vec::new(),
+                choices: vec![
+                    ParentChoiceMeta {
+                        summary: "EN +10, Mood -2, Stat -10".into(),
+                        skill_ids: Vec::new(),
+                    },
+                    ParentChoiceMeta {
+                        summary: "RNG: EN +10, Mood -1 | Fail: Mood -3, Stat -10, Practice Poor".into(),
+                        skill_ids: Vec::new(),
+                    },
+                ],
+                down_skills: Vec::new(),
+            },
+        );
 
         SweepyCatalog {
             chara_names,
@@ -643,11 +787,12 @@ impl SweepyCatalog {
     }
 
     pub fn story_name(&self, story_id: i64) -> String {
-        let from_ts = crate::event_titles::event_title(story_id);
+        let canonical = if story_id == 400_005_430 { 400_005_105 } else { story_id };
+        let from_ts = crate::event_titles::event_title(canonical);
         if !from_ts.is_empty() {
             return from_ts;
         }
-        if let Some(ev) = self.parent_events.get(&story_id.to_string()) {
+        if let Some(ev) = self.parent_events.get(&canonical.to_string()) {
             if !ev.title.is_empty() {
                 return ev.title.clone();
             }
@@ -715,7 +860,8 @@ impl SweepyCatalog {
     }
 
     pub fn lookup_event_for_story(&self, story_id: i64, support_ids: &[i64]) -> Option<&ParentEventMeta> {
-        let sid_s = story_id.to_string();
+        let canonical = if story_id == 400_005_430 { 400_005_105 } else { story_id };
+        let sid_s = canonical.to_string();
         for &scid in support_ids {
             let key = format!("{sid_s}:{scid}");
             if let Some(ev) = self.parent_overrides.get(&key) {
@@ -725,8 +871,8 @@ impl SweepyCatalog {
         if let Some(ev) = self.parent_events.get(&sid_s) {
             return Some(ev);
         }
-        if (501_000_000..502_000_000).contains(&story_id) {
-            if let Some(ev) = self.universal_trainee_events.get(&(story_id % 1000)) {
+        if (501_000_000..502_000_000).contains(&canonical) {
+            if let Some(ev) = self.universal_trainee_events.get(&(canonical % 1000)) {
                 return Some(ev);
             }
         }
@@ -835,5 +981,139 @@ impl SweepyCatalog {
             }
         }
         out
+    }
+
+    pub fn schedule_turn(&self, turn: i64) -> Option<&ScheduleTurn> {
+        self.schedule_turns
+            .binary_search_by_key(&turn, |st| st.turn)
+            .ok()
+            .map(|idx| &self.schedule_turns[idx])
+    }
+
+    pub fn schedule_race_on_turn(&self, turn: i64, program_id: i64) -> Option<&ScheduleRace> {
+        self.schedule_turn(turn)?
+            .races
+            .iter()
+            .find(|r| r.program_id == program_id && matches!(r.grade, 100 | 200 | 300))
+    }
+
+    pub fn turns_for_program(&self, program_id: i64) -> Vec<i64> {
+        self.schedule_turns
+            .iter()
+            .filter(|st| st.races.iter().any(|r| r.program_id == program_id))
+            .map(|st| st.turn)
+            .collect()
+    }
+
+    pub fn turn_label(&self, turn: i64) -> String {
+        if let Some(st) = self.schedule_turn(turn) {
+            if !st.label.is_empty() {
+                return st.label.clone();
+            }
+        }
+        if turn <= 0 {
+            return format!("T{turn}");
+        }
+        if turn >= 73 {
+            return format!("Finals T{turn}");
+        }
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let yr = match (turn - 1) / 24 {
+            0 => "Junior",
+            1 => "Classic",
+            _ => "Senior",
+        };
+        let in_yr = (turn - 1) % 24;
+        let mon = MONTHS[(in_yr / 2) as usize];
+        let half = if in_yr % 2 == 0 { "Early" } else { "Late" };
+        format!("{yr} {mon} {half}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_races_only_contains_g1_g2_g3_and_presets_are_valid() {
+        let cat = catalog();
+        assert!(!cat.schedule_turns.is_empty(), "schedule_turns should not be empty");
+        assert_eq!(cat.schedule_turns.len(), cat.valid_turn_programs.len());
+
+        // Verify raw JSON also contains ONLY G1/G2/G3 races (no OP/Pre-OP bloat).
+        let raw: J = serde_json::from_str(PARENT_RACES_JSON).expect("valid parent races json");
+        let raw_turns = raw["turns"].as_array().expect("turns array");
+        assert!(!raw_turns.is_empty());
+        let mut g1 = 0usize;
+        let mut g2 = 0usize;
+        let mut g3 = 0usize;
+        for trow in raw_turns {
+            let races = trow["races"].as_array().expect("races array");
+            assert!(!races.is_empty(), "no empty turns should remain");
+            for r in races {
+                let grade = r["grade"].as_i64().unwrap_or(0);
+                assert!(
+                    matches!(grade, 100 | 200 | 300),
+                    "unexpected non-G1/G2/G3 grade {grade} in sweepy_parent_races.json"
+                );
+                match grade {
+                    100 => g1 += 1,
+                    200 => g2 += 1,
+                    300 => g3 += 1,
+                    _ => unreachable!(),
+                }
+            }
+        }
+        assert_eq!(g1, 48);
+        assert_eq!(g2, 56);
+        assert_eq!(g3, 108);
+
+        // Verify parsed schedule_turns & valid_turn_programs match G1/G2/G3 strictly.
+        for st in &cat.schedule_turns {
+            assert!((13..=72).contains(&st.turn));
+            assert!(!st.races.is_empty());
+            let pids = cat.valid_turn_programs.get(&st.turn).expect("turn in map");
+            assert_eq!(pids.len(), st.races.len());
+            for r in &st.races {
+                assert!(matches!(r.grade, 100 | 200 | 300));
+                assert!(matches!(r.grade_label.as_str(), "G1" | "G2" | "G3"));
+                assert!(pids.contains(&r.program_id));
+            }
+        }
+
+        // Verify every built-in preset references ONLY verified G1/G2/G3 (turn, program_id) entries.
+        assert!(cat.schedule_presets.len() >= 2);
+        for preset in &cat.schedule_presets {
+            for (tk, &pid) in &preset.schedule {
+                let turn: i64 = tk.parse().expect("numeric preset turn");
+                assert!(
+                    cat.schedule_race_on_turn(turn, pid).is_some(),
+                    "preset '{}' references unverified/non-G1-G3 race ({turn}, {pid})",
+                    preset.slug
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn debut_and_career_goals_remain_intact() {
+        let cat = catalog();
+        // Special Week (100101 -> chara 1001) must still have Junior Make Debut (T12, pid 1069) & mandatory goals.
+        let sw_goals = cat.career_goals_for_card(100101);
+        assert!(!sw_goals.is_empty(), "Special Week career goals missing");
+        let debut = sw_goals
+            .iter()
+            .find(|g| g.turn == 12 && g.kind == 1)
+            .expect("T12 Debut goal");
+        let debut_info = cat.race_info(debut.cond_id);
+        assert_eq!(debut_info.name, "Junior Make Debut");
+        assert_eq!(debut_info.grade, "Debut");
+
+        // Satono Diamond (106701 -> chara 1067) goals remain intact.
+        let sd_goals = cat.career_goals_for_card(106701);
+        assert!(sd_goals.iter().any(|g| g.turn == 31 && g.cond_id == 163));
+        assert_eq!(cat.turn_label(12), "Junior Jun Late");
     }
 }

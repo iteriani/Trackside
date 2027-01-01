@@ -15,11 +15,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde_json::{json, Value as J};
 
 use crate::sweepy::gemini::{
-    self, available_voluntary_races, is_summer_turn, mandatory_goal_race_on_turn,
+    self, is_summer_turn, mandatory_goal_race_on_turn,
 };
 use crate::sweepy::local_ev::{self, best_running_style, EvCandidate, LocalDecision};
 use crate::sweepy::{config_path, find_command_row, j_i64, scheduled_race_for_turn, SweepyConfig};
@@ -600,8 +601,14 @@ fn masked_softmax_and_rank(
 
 // ── Dynamic Weight Loader & Cache ────────────────────────────────────────────
 
-fn model_cache() -> &'static Mutex<HashMap<String, Option<Arc<GmevModel>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<GmevModel>>>>> = OnceLock::new();
+struct CachedModelEntry {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    model: Arc<GmevModel>,
+}
+
+fn model_cache() -> &'static Mutex<HashMap<String, CachedModelEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedModelEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -629,40 +636,50 @@ pub fn reload_models() {
 }
 
 fn load_cached_model(key: &str) -> Option<Arc<GmevModel>> {
-    if let Ok(map) = model_cache().lock() {
-        if let Some(cached) = map.get(key) {
-            return cached.clone();
-        }
-    }
-    let mut loaded = None;
     for path in candidate_weight_paths(key) {
-        if path.is_file() {
-            match GmevModel::load_file(&path) {
-                Ok(m) => {
-                    crate::tools::log(&format!(
-                        "[sweepy-nn] Loaded '{key}' from {} (GMEV v{}, H={}, B={}, dist={})",
-                        path.display(),
-                        m.version,
-                        m.hidden_dim,
-                        m.num_blocks,
-                        m.distributional_value()
-                    ));
-                    loaded = Some(Arc::new(m));
-                    break;
-                }
-                Err(e) => {
-                    crate::tools::log(&format!(
-                        "[sweepy-nn] Failed loading '{}': {e}",
-                        path.display()
-                    ));
+        if !path.is_file() {
+            continue;
+        }
+        let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if let Ok(map) = model_cache().lock() {
+            if let Some(entry) = map.get(key) {
+                if entry.path == path && entry.mtime == mtime {
+                    return Some(Arc::clone(&entry.model));
                 }
             }
         }
+        match GmevModel::load_file(&path) {
+            Ok(m) => {
+                crate::tools::log(&format!(
+                    "[sweepy-nn] Loaded '{key}' from {} (GMEV v{}, H={}, B={}, dist={})",
+                    path.display(),
+                    m.version,
+                    m.hidden_dim,
+                    m.num_blocks,
+                    m.distributional_value()
+                ));
+                let arc = Arc::new(m);
+                if let Ok(mut map) = model_cache().lock() {
+                    map.insert(
+                        key.to_string(),
+                        CachedModelEntry {
+                            path,
+                            mtime,
+                            model: Arc::clone(&arc),
+                        },
+                    );
+                }
+                return Some(arc);
+            }
+            Err(e) => {
+                crate::tools::log(&format!(
+                    "[sweepy-nn] Failed loading '{}': {e}",
+                    path.display()
+                ));
+            }
+        }
     }
-    if let Ok(mut map) = model_cache().lock() {
-        map.insert(key.to_string(), loaded.clone());
-    }
-    loaded
+    None
 }
 
 pub fn resolve_profile_key(profile: &str, card_id: i64, mode_parent: bool) -> &'static str {
@@ -996,6 +1013,11 @@ pub(crate) fn extract_growth_rates_pct(chara: Option<&J>) -> [f32; 5] {
 }
 
 fn is_g1_program_id(pid: i64) -> bool {
+    // Exclude scenario / GM post-turn races (`pid >= 2000`, e.g. Growth / WBC / SWBC / GM Final)
+    // matching `gm_sim::env::execute_post_turn_gm_race`, which does not increment `g1_wins`.
+    if pid >= 2000 {
+        return false;
+    }
     matches!(
         pid,
         1..=5
@@ -1012,14 +1034,6 @@ fn is_g1_program_id(pid: i64) -> bool {
             | 1106..=1118
             | 1132..=1134
             | 1139..=1141
-            | 2001..=2041
-            | 2101..=2141
-            | 2201..=2241
-            | 2301..=2341
-            | 2401..=2441
-            | 2501..=2541
-            | 2701..=2741
-            | 2801..=2882
     )
 }
 
@@ -1032,12 +1046,42 @@ pub(crate) fn count_g1_wins(state: &J) -> usize {
             if j_i64(row.get("result_rank")) != 1 {
                 return false;
             }
+            let pid = j_i64(row.get("program_id"));
+            if pid >= 2000 {
+                return false;
+            }
             let explicit_g1 = match row.get("grade") {
                 Some(J::String(s)) => s.eq_ignore_ascii_case("G1"),
                 Some(v) => j_i64(Some(v)) == 100,
                 None => false,
             };
-            explicit_g1 || is_g1_program_id(j_i64(row.get("program_id")))
+            explicit_g1 || is_g1_program_id(pid)
+        })
+        .count()
+}
+
+pub(crate) fn count_g23_wins(state: &J) -> usize {
+    let Some(arr) = state.get("race_history").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    let cat = crate::sweepy::catalog::catalog();
+    arr.iter()
+        .filter(|row| {
+            if j_i64(row.get("result_rank")) != 1 {
+                return false;
+            }
+            let pid = j_i64(row.get("program_id"));
+            if pid >= 2000 || is_g1_program_id(pid) {
+                return false;
+            }
+            match row.get("grade") {
+                Some(J::String(s)) => s.eq_ignore_ascii_case("G2") || s.eq_ignore_ascii_case("G3"),
+                Some(v) => matches!(j_i64(Some(v)), 200 | 300),
+                None => {
+                    let g = cat.race_info(pid).grade;
+                    g == "G2" || g == "G3"
+                }
+            }
         })
         .count()
 }
@@ -1119,6 +1163,40 @@ struct FacObs {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Estimate SP already spent on mid-run skill purchases (`chara_info.skill_array`, excluding
+/// innate uniques `<200_000`; inherited uniques `900_000+` are purchased for ~120-140 SP).
+/// Returns `(total_spent_sp, extra_unmodeled_sp)` where:
+/// - `total_spent_sp` is total SP already converted into skills (live median ~100 SP/skill).
+/// - `extra_unmodeled_sp` is any spend BEYOND `gm_sim`'s simulated T31 Ramonu spend (~395 SP),
+///   so adding `extra_unmodeled_sp` back into `obs[7]` keeps `v20b` Critic/Policy & PACE
+///   100% in-distribution when the user buys skills mid-run (e.g. T55 before Tenno Sho Spring)!
+pub(crate) fn estimate_midrun_spent_sp(chara: Option<&J>, turn: i64) -> (i32, i32) {
+    let Some(c) = chara else {
+        return (0, 0);
+    };
+    let purchased_cnt = c
+        .get("skill_array")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|row| j_i64(row.get("skill_id")) >= 200_000)
+                .count() as i32
+        })
+        .unwrap_or(0);
+    let total_spent_sp = purchased_cnt * 100;
+    if total_spent_sp <= 0 {
+        return (0, 0);
+    }
+    let has_ramonu = c
+        .get("support_card_array")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().any(|r| j_i64(r.get("support_card_id")) == 30134))
+        .unwrap_or(false);
+    let expected_sim_ramonu = if turn >= 31 && has_ramonu { 395 } else { 0 };
+    let extra_unmodeled = (total_spent_sp - expected_sim_ramonu).max(0);
+    (total_spent_sp, extra_unmodeled)
+}
+
 pub fn extract_obs_and_mask(
     state: &J,
     turn: i64,
@@ -1363,7 +1441,8 @@ pub fn extract_obs_and_mask(
     let vital = j_i64(chara.and_then(|c| c.get("vital"))).max(0);
     let max_vital = j_i64(chara.and_then(|c| c.get("max_vital"))).max(100);
     let mood = j_i64_opt(chara.and_then(|c| c.get("motivation"))).unwrap_or(3);
-    let skill_points = j_i64(chara.and_then(|c| c.get("skill_point"))).max(0);
+    let (_, extra_unmodeled_sp) = estimate_midrun_spent_sp(chara, turn);
+    let skill_points = j_i64(chara.and_then(|c| c.get("skill_point"))).max(0) + extra_unmodeled_sp as i64;
 
     obs[0] = turn as f32 / 78.0;
     obs[1] = (78 - turn).max(0) as f32 / 78.0;
@@ -1523,14 +1602,22 @@ pub fn extract_obs_and_mask(
         for f in 0..5 {
             mask[f] = facs[f].present && facs[f].enabled;
         }
-        // Active Goddess Wisdom (Red Lv6 / Blue 2x crystal / Yellow forced rainbows) ONLY boosts
-        // Training on non-mandatory turns — never waste an active burst on Rest, Outing,
-        // Infirmary, or a non-emergency voluntary Race! (Mandatory Red Anchors like T48/T72/T78
-        // are already handled in the `if is_mandatory_race` branch above, and last-chance
-        // `must_race_now` fan-gate survival is re-enabled via `force_goal_race` below.)
+        // Active Goddess Wisdom on non-mandatory turns:
+        // - Blue (1, 2x crystal) & Yellow (2, forced rainbows) are training-only bursts (except
+        //   last-chance `must_race_now` fan-gate survival via `force_goal_race` below).
+        // - Red (0, +35% Race Bonus, +50 EN, Mood -> Great, Lv6 Training) boosts BOTH Training AND
+        //   G1/Scheduled/Fan-Emergency Races, while masking out Rest/Outing/Infirmary/Wisdom!
         let any_train_enabled = (0..5).any(|f| mask[f]);
-        let training_only_burst = pyr.active_goddess.is_some() && any_train_enabled;
-        if !training_only_burst {
+        let training_only_burst =
+            matches!(pyr.active_goddess, Some(1) | Some(2)) && any_train_enabled;
+        let red_burst = pyr.active_goddess == Some(0) && any_train_enabled;
+        let race_ok = turn >= 13
+            && cmd_enabled(401)
+            && (consec_races < 2 || (mode_parent_farmer && is_scheduled_race));
+        if red_burst {
+            mask[9] = race_ok
+                && (is_scheduled_race || (!is_summer && turn <= 72 && clamped_grade >= 0.99));
+        } else if !training_only_burst {
             // Mirror gm_sim_v19: never allow Rest at >= 68% energy (except Summer with bad cond)
             let rest_ok = vital * 100 < max_vital * 68 || (is_summer && has_bad_cond);
             mask[5] = rest_ok && cmd_enabled(if is_summer { 304 } else { 701 });
@@ -1539,12 +1626,13 @@ pub fn extract_obs_and_mask(
                 mask[7] = cmd_enabled(301);
                 mask[8] = has_bad_cond && cmd_enabled(801);
             }
-            let race_ok = cmd_enabled(401)
-                && (consec_races < 2 || (mode_parent_farmer && is_scheduled_race));
-            mask[9] = if turn < 13 || !race_ok {
+            mask[9] = if !race_ok {
                 false
             } else if is_scheduled_race {
                 true
+            } else if mode_parent_farmer {
+                // P1: In parent_farmer, never detour to unscheduled G2/G3 once fans are met (G1 only!).
+                !is_summer && turn <= 72 && clamped_grade >= 0.99
             } else {
                 !is_summer && turn <= 72 && clamped_grade > 0.0
             };
@@ -1631,13 +1719,20 @@ fn action_to_decision_json(
                 "payload": { "command_id": if is_summer { 304 } else { 701 } }
             }
         })),
-        6 => Some(json!({
-            "op": "rpc_step",
-            "params": {
-                "endpoint": "/single_mode/exec_command",
-                "payload": { "command_id": 390, "select_id": 0 }
-            }
-        })),
+        6 => {
+            let sel_id = if !gemini::extract_bad_conditions(state).is_empty() {
+                9041 // Godolphin Barb Date #2 cures all bad conditions!
+            } else {
+                0
+            };
+            Some(json!({
+                "op": "rpc_step",
+                "params": {
+                    "endpoint": "/single_mode/exec_command",
+                    "payload": { "command_id": 390, "select_id": sel_id }
+                }
+            }))
+        }
         7 => Some(json!({
             "op": "rpc_step",
             "params": {
@@ -1699,26 +1794,113 @@ fn action_to_decision_json(
 /// Align blueprint goal inputs to each model's trained distribution so zero-variance specialist
 /// constants (e.g. `satono_cm24` trained with constant `target_goddess = [5, 4, 3]`, `std = 0.01`)
 /// never suffer a -10 sigma normalization shock when the user's blueprint says `[5, 3, 3]`.
-fn effective_nn_goals(
+pub(crate) fn effective_nn_goals(
     used_key: &str,
     mode_parent: bool,
     cfg: &SweepyConfig,
 ) -> ([i64; 5], [i64; 3], bool, bool) {
     let bp = &cfg.strategy_coach.blueprint;
+    let stale_parent_bp_in_ace = !mode_parent && bp.target_stats[0] < 1350;
     if used_key == "satono_cm24" {
-        let t = [
-            bp.target_stats[0].clamp(1480, 1500),
-            bp.target_stats[1].clamp(1180, 1220),
-            bp.target_stats[2].clamp(1180, 1220),
-            bp.target_stats[3].clamp(880, 920),
-            bp.target_stats[4].clamp(1160, 1200),
-        ];
+        let t = if stale_parent_bp_in_ace {
+            [1500, 1200, 1200, 900, 1180]
+        } else {
+            [
+                bp.target_stats[0].clamp(1480, 1500),
+                bp.target_stats[1].clamp(1180, 1220),
+                bp.target_stats[2].clamp(1180, 1220),
+                bp.target_stats[3].clamp(880, 920),
+                bp.target_stats[4].clamp(1160, 1200),
+            ]
+        };
         (t, [5, 4, 3], true, false)
+    } else if stale_parent_bp_in_ace {
+        ([1500, 1100, 1200, 900, 1150], [4, 4, 4], true, false)
     } else if mode_parent && bp.target_stats.iter().any(|&t| t >= 1350) {
-        ([1150, 800, 1150, 650, 950], bp.target_goddess_levels, bp.prefer_red_anchors, true)
+        // Parent Farmer: promote Stamina (1120) and Power (1120) alongside Speed (1100) as
+        // primary >=1000 targets so the goal-conditioned Generalist NN, MCTS (`compute_parent_terminal`),
+        // and event scoring actively push 1100+ STA & 1100+ POW (also securing Kikuka Sho & Tenno Sho Spring).
+        ([1100, 1120, 1120, 620, 800], bp.target_goddess_levels, bp.prefer_red_anchors, true)
+    } else if mode_parent && bp.target_stats[1] < 1000 && bp.preset_slug == "parent_farm" {
+        let mut t = bp.target_stats;
+        t[1] = 1120;
+        t[2] = t[2].max(1120);
+        (t, bp.target_goddess_levels, bp.prefer_red_anchors, true)
     } else {
         (bp.target_stats, bp.target_goddess_levels, bp.prefer_red_anchors, mode_parent)
     }
+}
+
+/// Pure Ailment Hygiene helper: decides whether an active bad condition in `chara_effect_id_array`
+/// should override the proposed Home action to `ACT_INFIRMARY` (8).
+///
+/// Design (zero hardcoded turn rules — pure board & condition logic):
+/// - Never overrides if Infirmary is illegal (`!mask[8]`), on a mandatory/scheduled/fan-forced
+///   race turn, if MCTS/NN already picked Infirmary (`8`), or if **Blue Wisdom (`Godolphin Barb`)**
+///   is ready to pop (which cures ALL ailments for 0 turns!).
+/// - **Tier 1 (Severe: Slacker=2, Slow Metabolism=4, Migraine=5, Night Owl=1):**
+///   Cure ASAP unless staring at a monster safe training (`best_safe_train_stats >= 65`) or
+///   MCTS already chose Pal Outing Date #2 (which heals 100%).
+/// - **Tier 2 (Moderate: Skin Outbreak=3, Under the Weather=12, Practice Poor=6):**
+///   Cure on dead turns (`best_safe_train_stats < 42`, or `< 52` if Skin Outbreak already dropped
+///   Mood to `<= 2`), OR instead of `Rest` (5) / `Solo Outing` (7) when `vital >= 25` (Infirmary
+///   gives `+20` HP while wiping the ailment so we don't rot at Mood 1-2 for 20 turns).
+pub(crate) fn should_infirmary_override_for_ailment(
+    state: &J,
+    chosen_action: usize,
+    mask: &[bool; NUM_ACTIONS],
+    best_safe_train_stats: i64,
+    blue_ready: bool,
+    is_mandatory: bool,
+    has_sched_race: bool,
+    force_goal_race: bool,
+) -> Option<&'static str> {
+    if !mask[8]
+        || chosen_action == 8
+        || blue_ready
+        || is_mandatory
+        || has_sched_race
+        || force_goal_race
+    {
+        return None;
+    }
+    let chara = state.get("chara_info")?;
+    let arr = chara.get("chara_effect_id_array")?.as_array()?;
+    let mut severe: Option<&'static str> = None;
+    let mut skin_outbreak = false;
+    let mut moderate: Option<&'static str> = None;
+    for x in arr {
+        match j_i64(Some(x)) {
+            2 => severe = Some("Slacker"),
+            4 => severe = severe.or(Some("Slow Metabolism")),
+            5 => severe = severe.or(Some("Migraine")),
+            1 => severe = severe.or(Some("Night Owl")),
+            3 => {
+                skin_outbreak = true;
+                moderate = Some("Skin Outbreak");
+            }
+            12 => moderate = moderate.or(Some("Under the Weather")),
+            6 => moderate = moderate.or(Some("Practice Poor")),
+            _ => {}
+        }
+    }
+    if let Some(name) = severe {
+        if best_safe_train_stats < 65 {
+            return Some(name);
+        }
+        return None;
+    }
+    if let Some(name) = moderate {
+        let mood = j_i64(chara.get("motivation"));
+        let vital = j_i64(chara.get("vital"));
+        let dead_thr = if skin_outbreak && mood <= 2 { 52 } else { 42 };
+        let is_dead_board = best_safe_train_stats < dead_thr;
+        let replacing_rest_or_solo = matches!(chosen_action, 5 | 7) && vital >= 25;
+        if is_dead_board || replacing_rest_or_solo {
+            return Some(name);
+        }
+    }
+    None
 }
 
 pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDecision {
@@ -1740,6 +1922,7 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             .map(|v| v.is_object())
             .unwrap_or(false)
         || matches!(playing_state, 2 | 3 | 4 | 6 | 10)
+        || (playing_state == 5 && turn >= 78)
         || turn > 78;
 
     if scen_id != 5 || is_event || in_race_or_finish {
@@ -1763,7 +1946,7 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
     let (eff_targets, eff_goddess, eff_red_anchors, eff_mode_parent) =
         effective_nn_goals(used_key, mode_parent, cfg);
     let sched_pid = scheduled_race_for_turn(state, turn, cfg).ok().flatten();
-    let vol_races = available_voluntary_races(state, turn);
+    let vol_races = gemini::available_voluntary_races_for_mode(state, turn, mode_parent);
     let top_vol_pid = vol_races.first().map(|r| r.program_id);
     let best_vol_grade = vol_races
         .first()
@@ -1776,12 +1959,15 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
         .unwrap_or(0.0);
 
     // Evaluate upcoming career fan / grade-placement goal urgency before building obs so
-    // obs[15] matches `gm_sim` (`is_scheduled_race || needs_fan_race_now`) — only flip obs[15]
-    // when racing is actually urgent/preferred on this turn, NOT on an early non-urgent G3!
+    // obs[15] matches `gm_sim` (`is_scheduled_race || needs_fan_race_now`)!
     let goal_urg = gemini::evaluate_goal_race_urgency(state, turn);
     let urgent_goal_race = goal_urg
         .as_ref()
-        .map(|u| u.must_race_now || u.prefer_race_now)
+        .map(|u| {
+            u.must_race_now
+                || u.prefer_race_now
+                || (u.fan_deficit > 0 && u.turns_left <= 10 && best_vol_grade > 0.0)
+        })
         .unwrap_or(false);
     let (obs, mut mask) = extract_obs_and_mask(
         state,
@@ -1829,6 +2015,15 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
 
     if force_goal_race {
         mask[9] = true;
+    } else if eff_mode_parent
+        && !cfg.parent_config.race_schedule.is_empty()
+        && !is_mandatory
+        && sched_pid.is_none()
+        && !urgent_goal_race
+    {
+        // Strict Parent Schedule Adherence: when the user set an explicit non-empty Parent Race
+        // Schedule, never inject unscheduled voluntary G1 detours on top of their schedule.
+        mask[9] = false;
     }
 
     // Guard 2: if a voluntary [SCHED] or Fan-Guard race is pending (not a T72+ mandatory race where
@@ -1911,7 +2106,13 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
     // Pure-Rust UmaAi Root Monte Carlo Search (`gm_sim::search` + `gm_sim::nn_eval`):
     // Zero hardcoded turn rules — picks optimal actions purely via parallel rollouts!
     if scen_id == 5 && cfg.search_enabled && !force_goal_race {
-        if let Some(search_out) = crate::sweepy::gm_search::run_live_search(
+        let mut live_mask_u8 = [0u8; NUM_ACTIONS];
+        for a in 0..NUM_ACTIONS {
+            if mask[a] {
+                live_mask_u8[a] = 1;
+            }
+        }
+        if let Some(search_out) = crate::sweepy::gm_search::run_live_search_with_context(
             state,
             turn,
             eff_targets,
@@ -1919,6 +2120,8 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             eff_red_anchors,
             eff_mode_parent,
             sched_pid.is_some() || urgent_goal_race,
+            Some(best_vol_grade),
+            Some(live_mask_u8),
             cfg,
         ) {
             let rf = gm_sim::search::adjust_radical_factor(
@@ -1976,7 +2179,35 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
                 })
             };
 
-            if let Some((chosen_action, decision)) = chosen {
+            if let Some((mut chosen_action, mut decision)) = chosen {
+                if let Some(ailment) = should_infirmary_override_for_ailment(
+                    state,
+                    chosen_action,
+                    &mask,
+                    best_safe_train_stats,
+                    obs[63] > 0.5,
+                    is_mandatory,
+                    sched_pid.is_some(),
+                    force_goal_race,
+                ) {
+                    if let Some(inf_dec) = action_to_decision_json(
+                        8,
+                        state,
+                        turn,
+                        is_summer,
+                        is_mandatory,
+                        sched_pid,
+                        top_vol_pid,
+                        run_style,
+                    ) {
+                        crate::tools::log(&format!(
+                            "[sweepy] T{turn} AILMENT GUARD ({ailment}, best_safe=+{best_safe_train_stats}) -> infirmary (over {})",
+                            ACTION_NAMES[chosen_action]
+                        ));
+                        chosen_action = 8;
+                        decision = inf_dec;
+                    }
+                }
                 let close_call = if ranked.len() >= 2 {
                     (ranked[0].1.tail_value - ranked[1].1.tail_value) <= 0.35
                 } else {
@@ -2122,6 +2353,7 @@ const V_KNOTS_GENERALIST_ACE: [(i64, [f32; 5]); 14] = [
     (72, [26.81, 28.22, 29.40, 30.35, 31.03]),
 ];
 
+#[allow(dead_code)]
 const V_KNOTS_GENERALIST_PAR: [(i64, [f32; 5]); 14] = [
     (1, [35.66, 35.81, 36.00, 36.32, 36.64]),
     (6, [35.50, 35.69, 35.94, 36.25, 36.59]),
@@ -2139,6 +2371,7 @@ const V_KNOTS_GENERALIST_PAR: [(i64, [f32; 5]); 14] = [
     (72, [35.06, 35.54, 36.22, 36.80, 37.34]),
 ];
 
+#[cfg(test)]
 fn ordinal_pct(n: i64) -> String {
     let mod100 = n % 100;
     let suf = if (11..=13).contains(&mod100) {
@@ -2198,8 +2431,52 @@ pub fn estimate_v_percentile(v: f32, q: [f32; 5]) -> i64 {
     (pct.round() as i64).clamp(1, 99)
 }
 
+/// Build a clean Parent-Farming run status checkpoint (G1 win count, 600+/1100+ spark stat
+/// thresholds, SP, and optional informational Critic `V(s)`). Never emits Ace-mode `DOOR?` /
+/// `Bottom X%` alerts because Parent runs intentionally trade training turns for G1 sparks/SP.
+pub fn evaluate_parent_run_pace(
+    state: &J,
+    turn: i64,
+    v_opt: Option<f32>,
+) -> Option<gemini::PaceCheckpoint> {
+    if turn < 1 {
+        return None;
+    }
+    let chara = state.get("chara_info")?;
+    let stats = [
+        j_i64(chara.get("speed")),
+        j_i64(chara.get("stamina")),
+        j_i64(chara.get("power")),
+        j_i64(chara.get("guts")),
+        j_i64(chara.get("wiz")),
+    ];
+    let g1_wins = count_g1_wins(state);
+    let ge600 = stats.iter().filter(|&&s| s >= 600).count();
+    let ge1100 = stats.iter().filter(|&&s| s >= 1100).count();
+    let sp = j_i64(chara.get("skill_point"));
+    let headline = if ge1100 > 0 {
+        format!("PARENT · {g1_wins} G1 · {ge600}/5 600+ ({ge1100} 1100+)")
+    } else {
+        format!("PARENT · {g1_wins} G1 · {ge600}/5 600+")
+    };
+    let detail = match v_opt.filter(|v| v.is_finite()) {
+        Some(v) => format!("SP {sp} · V {v:.2}"),
+        None => format!("SP {sp}"),
+    };
+    Some(gemini::PaceCheckpoint {
+        checkpoint_turn: turn,
+        label: format!("T{turn}"),
+        verdict: "parent".into(),
+        headline,
+        detail,
+        effective_gap: 0,
+    })
+}
+
 /// Evaluate live Grand Masters run quality on ANY turn `1..=78` using the Trained RL NN's
 /// Critic `V(s)` percentile curve + GucciRat's verified Junior structural brick ("Door") rules!
+/// In `parent_farmer` mode, returns a clean `PARENT` status (G1 count & 600+ stats) with no
+/// Ace-pace percentile or `DOOR?` alerts.
 /// Falls back to `None` when non-GM or when `.bin` weights are not loaded (caller falls back to static pace).
 pub fn evaluate_nn_run_pace(
     state: &J,
@@ -2224,17 +2501,68 @@ pub fn evaluate_nn_run_pace(
     let card_id = j_i64(chara.get("card_id"));
     let mode_parent = cfg.mode == "parent_farmer";
     let want_key = resolve_profile_key(&cfg.nn_model_profile, card_id, mode_parent);
-    let (model, used_key) = if let Some(m) = load_cached_model(want_key) {
-        (m, want_key)
+    let model_and_key = if let Some(m) = load_cached_model(want_key) {
+        Some((m, want_key))
     } else {
         let fb = if want_key == "satono_cm24" { "generalist" } else { "satono_cm24" };
-        (load_cached_model(fb)?, fb)
+        load_cached_model(fb).map(|m| (m, fb))
     };
+
+    if mode_parent {
+        let Some((model, used_key)) = model_and_key else {
+            let has_cmds = state
+                .get("home_info")
+                .and_then(|h| h.get("command_info_array"))
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            if !has_cmds {
+                return None;
+            }
+            return evaluate_parent_run_pace(state, turn, None);
+        };
+        let (eff_targets, eff_goddess, eff_red_anchors, eff_mode_parent) =
+            effective_nn_goals(used_key, true, cfg);
+        let sched_pid = scheduled_race_for_turn(state, turn, cfg).ok().flatten();
+        let vol_races = gemini::available_voluntary_races_for_mode(state, turn, true);
+        let best_vol_grade = vol_races
+            .first()
+            .map(|r| match r.grade.as_str() {
+                "G1" => 1.0f32,
+                "G2" => 0.66f32,
+                "G3" => 0.33f32,
+                _ => 0.0f32,
+            })
+            .unwrap_or(0.0);
+        let goal_urg = gemini::evaluate_goal_race_urgency(state, turn);
+        let urgent_goal_race = goal_urg
+            .as_ref()
+            .map(|u| u.must_race_now || u.prefer_race_now)
+            .unwrap_or(false);
+        let (obs, mask) = extract_obs_and_mask(
+            state,
+            turn,
+            eff_targets,
+            eff_goddess,
+            eff_red_anchors,
+            eff_mode_parent,
+            sched_pid.is_some() || urgent_goal_race,
+            best_vol_grade,
+        );
+        let has_live_board = (0..5).any(|f| mask[f]) || obs[14] > 0.5;
+        if !has_live_board {
+            return None;
+        }
+        let v = model.forward(&obs, &mask).value;
+        return evaluate_parent_run_pace(state, turn, Some(v));
+    }
+
+    let (model, used_key) = model_and_key?;
 
     let (eff_targets, eff_goddess, eff_red_anchors, eff_mode_parent) =
         effective_nn_goals(used_key, mode_parent, cfg);
     let sched_pid = scheduled_race_for_turn(state, turn, cfg).ok().flatten();
-    let vol_races = available_voluntary_races(state, turn);
+    let vol_races = gemini::available_voluntary_races_for_mode(state, turn, mode_parent);
     let best_vol_grade = vol_races
         .first()
         .map(|r| match r.grade.as_str() {
@@ -2269,9 +2597,7 @@ pub fn evaluate_nn_run_pace(
     let out = model.forward(&obs, &mask);
     let v = out.value;
 
-    let knots = if mode_parent {
-        &V_KNOTS_GENERALIST_PAR
-    } else if used_key == "satono_cm24" {
+    let knots = if used_key == "satono_cm24" {
         &V_KNOTS_SATONO_ACE
     } else {
         &V_KNOTS_GENERALIST_ACE
@@ -2300,8 +2626,6 @@ pub fn evaluate_nn_run_pace(
         }
     }
 
-    let pct_ord = ordinal_pct(pct);
-
     // 1) Junior Structural Brick ("Door") Checks (GucciRat VOD rules, Ace mode only):
     //    - Ancestors still un-unlocked past T20 (T21..=25)
     //    - Poor bonds (<=1 card >=80) AND <2 bursts by T23..=25
@@ -2314,12 +2638,12 @@ pub fn evaluate_nn_run_pace(
         }
     }
 
-    // Compact 1-line readout (no duplicate Goddess counts, no noisy Pre-Debut warnings, proper 1st/2nd/3rd ordinals)
+    // Compact 1-line readout (no duplicate Goddess counts, no noisy Pre-Debut warnings, clean % formatting)
     let (verdict, headline, detail) = if let Some(ref br) = brick_reason {
         (
             "restart",
             format!("DOOR? {br}"),
-            format!("V {v:.2} ({dv:+.2}) · {pct_ord} pct"),
+            format!("V {v:.2} ({dv:+.2}) · {pct}%"),
         )
     } else if turn < 15 {
         (
@@ -2331,9 +2655,9 @@ pub fn evaluate_nn_run_pace(
         let tier = if pct >= 80 {
             ("ahead", format!("Run: Top {}% HIGH-ROLL", (100 - pct).max(1)))
         } else if pct >= 35 {
-            ("on_track", format!("Run: {pct_ord} pct"))
+            ("on_track", format!("Run: {pct}%"))
         } else {
-            ("behind", format!("Run: {pct_ord} pct (Low-Roll)"))
+            ("behind", format!("Run: {pct}% (Low-Roll)"))
         };
         (tier.0, tier.1, format!("V {v:.2} ({dv:+.2})"))
     } else if (36..=68).contains(&turn) && pct <= 12 {
@@ -2351,13 +2675,13 @@ pub fn evaluate_nn_run_pace(
     } else if pct <= 25 {
         (
             "behind",
-            format!("Run: {pct_ord} pct (Below Pace)"),
+            format!("Run: {pct}% (Below Pace)"),
             format!("V {v:.2} ({dv:+.2}) · Bond {bonded_ge80}/{non_anc_cards}"),
         )
     } else {
         (
             "on_track",
-            format!("Run: {pct_ord} pct"),
+            format!("Run: {pct}%"),
             format!("V {v:.2} ({dv:+.2}) · Bond {bonded_ge80}/{non_anc_cards}"),
         )
     };
@@ -2846,6 +3170,14 @@ mod tests {
         assert_eq!(eff_g, [5, 4, 3]);
         let (_, eff_gen_g, _, _) = effective_nn_goals("generalist", false, &cfg_g);
         assert_eq!(eff_gen_g, [5, 3, 3]);
+
+        // Parent Farmer mode promotes Stamina (1120) & Power (1120) to primary >=1000 targets
+        // so both Generalist NN & MCTS push 1100+ STA/POW and win Kikuka Sho / Tenno Sho Spring.
+        let mut cfg_p = SweepyConfig::default();
+        cfg_p.strategy_coach.blueprint.target_stats = [1500, 1200, 1200, 900, 1180];
+        let (eff_p_t, _, _, eff_p_mode) = effective_nn_goals("generalist", true, &cfg_p);
+        assert!(eff_p_mode);
+        assert_eq!(eff_p_t, [1100, 1120, 1120, 620, 800]);
     }
 
     #[test]
@@ -2933,5 +3265,306 @@ mod tests {
         assert_eq!(obs4[222], 1.0);
         assert_eq!(obs4[223], 1.0);
         assert!(obs4[227..230].iter().all(|&v| v == 0.0), "Even slot has no unpaired left sibling");
+    }
+
+    #[test]
+    fn run97_stale_parent_blueprint_guard_and_playing_state_5_finish() {
+        let mut cfg = SweepyConfig::default();
+        cfg.mode = "scoremaxxer".into();
+        cfg.strategy_coach.blueprint.target_stats = [1100, 650, 1100, 450, 650];
+        cfg.strategy_coach.blueprint.target_goddess_levels = [5, 3, 3];
+
+        // Stale Parent-Farm blueprint in Scoremaxxer must snap to full Ace defaults, NOT [1480, 1180, ...]
+        let (ts_sat, tg_sat, red_sat, parent_sat) = effective_nn_goals("satono_cm24", false, &cfg);
+        assert_eq!(ts_sat, [1500, 1200, 1200, 900, 1180]);
+        assert_eq!(tg_sat, [5, 4, 3]);
+        assert!(red_sat);
+        assert!(!parent_sat);
+
+        let (ts_gen, tg_gen, _, _) = effective_nn_goals("generalist", false, &cfg);
+        assert_eq!(ts_gen, [1500, 1100, 1200, 900, 1150]);
+        assert_eq!(tg_gen, [4, 4, 4]);
+
+        // Mid-career event (`playing_state == 5` on T4 with `unchecked_event_array`) must NEVER emit `terminal_finish`!
+        let st_ev_ps5 = json!({
+            "chara_info": {
+                "turn": 4,
+                "scenario_id": 5,
+                "card_id": 106702,
+                "playing_state": 5,
+                "vital": 77, "max_vital": 100, "motivation": 3,
+                "speed": 156, "stamina": 173, "power": 255, "guts": 147, "wiz": 137
+            },
+            "unchecked_event_array": [{
+                "event_id": 21074,
+                "story_id": 830137003,
+                "event_contents_info": {
+                    "choice_array": [{"select_index": 1}, {"select_index": 2}, {"select_index": 3}]
+                }
+            }]
+        });
+        let dec_ev = decide(&st_ev_ps5, 5, 4, &cfg);
+        assert_eq!(dec_ev.decision["op"], "rpc_step", "Mid-career playing_state=5 event must pick a choice, NOT terminal_finish!");
+        assert_eq!(dec_ev.decision["params"]["endpoint"], "/single_mode/check_event");
+
+        // T78 post-epilogue ConfirmComplete (`playing_state == 5`, no events) must emit `terminal_finish`, NOT `ENTER RACE`!
+        let st_done = json!({
+            "chara_info": {
+                "turn": 78,
+                "scenario_id": 5,
+                "card_id": 106702,
+                "playing_state": 5,
+                "speed": 1403, "stamina": 1172, "power": 1032, "guts": 756, "wiz": 1026
+            }
+        });
+        let dec = decide(&st_done, 5, 78, &cfg);
+        assert_eq!(dec.decision["op"], "terminal_finish");
+    }
+
+    #[test]
+    fn parent_farmer_pace_never_emits_door_or_bottom_pct_alert() {
+        let mut st = mk_satono_state(48, 120_000, 15);
+        // Simulate a G1-heavy parent farming run at T48 with modest raw stats & 8 G1 wins
+        st["chara_info"]["speed"] = json!(720);
+        st["chara_info"]["stamina"] = json!(615);
+        st["chara_info"]["power"] = json!(640);
+        st["chara_info"]["guts"] = json!(410);
+        st["chara_info"]["wiz"] = json!(520);
+        st["chara_info"]["skill_point"] = json!(1420);
+        st["race_history"] = json!([
+            {"turn": 24, "program_id": 1071, "result_rank": 1},
+            {"turn": 31, "program_id": 1079, "result_rank": 1},
+            {"turn": 34, "program_id": 1081, "result_rank": 1},
+            {"turn": 44, "program_id": 1084, "result_rank": 1},
+            {"turn": 46, "program_id": 1087, "result_rank": 1},
+            {"turn": 47, "program_id": 1088, "result_rank": 1}
+        ]);
+
+        // Direct parent helper formats G1 count, 600+ stat count, SP, and optional V(s) cleanly
+        let direct = evaluate_parent_run_pace(&st, 48, Some(32.34)).expect("parent pace");
+        assert_eq!(direct.verdict, "parent");
+        assert_eq!(direct.effective_gap, 0);
+        assert_eq!(direct.headline, "PARENT · 6 G1 · 3/5 600+");
+        assert_eq!(direct.detail, "SP 1420 · V 32.34");
+        assert!(!direct.headline.contains("DOOR"));
+        assert!(!direct.headline.contains("Bottom"));
+
+        // Live evaluate_nn_run_pace in parent_farmer mode must NEVER return "restart" or "DOOR?"
+        let mut cfg = SweepyConfig::default();
+        cfg.mode = "parent_farmer".into();
+        let cp = evaluate_nn_run_pace(&st, 5, 48, &cfg).expect("parent live pace");
+        assert_eq!(cp.verdict, "parent");
+        assert!(cp.headline.starts_with("PARENT · 6 G1 · 3/5 600+"));
+        assert!(!cp.headline.contains("DOOR"));
+        assert!(!cp.headline.contains("Bottom"));
+        assert!(!cp.detail.contains("vs p50"));
+
+        // Empty non-Home event frame still returns None in parent_farmer mode
+        let mut st_empty = st.clone();
+        st_empty["home_info"]["command_info_array"] = json!([]);
+        assert!(evaluate_nn_run_pace(&st_empty, 5, 48, &cfg).is_none());
+    }
+
+    #[test]
+    fn active_red_wisdom_allows_g1_and_scheduled_race_and_parent_farmer_blocks_g23_detours() {
+        // Non-mandatory T48 with ready Red burst -> live mask allows both Wisdom (10) and Race (9)
+        let mut st = mk_satono_state(48, 120_000, 15);
+        st["chara_info"]["vital"] = json!(45);
+        st["home_info"]["command_info_array"] = json!([
+            {"command_id": 101, "is_enable": 1, "failure_rate": 0, "training_partner_array": [1],
+             "params_inc_dec_info_array": [{"target_type": 1, "value": 24}, {"target_type": 10, "value": -20}]},
+            {"command_id": 105, "is_enable": 1, "failure_rate": 0, "training_partner_array": [],
+             "params_inc_dec_info_array": [{"target_type": 2, "value": 16}, {"target_type": 10, "value": -19}]},
+            {"command_id": 106, "is_enable": 1, "failure_rate": 0, "training_partner_array": [],
+             "params_inc_dec_info_array": [{"target_type": 5, "value": 14}, {"target_type": 10, "value": 5}]},
+            {"command_id": 701, "is_enable": 1},
+            {"command_id": 390, "is_enable": 1},
+            {"command_id": 301, "is_enable": 1},
+            {"command_id": 401, "is_enable": 1}
+        ]);
+
+        // 1) Active Red (9040) on G1 voluntary race (grade=1.0): ACT_RACE legal, Rest/Outing/Infirmary/Wisdom masked!
+        let mut st_red = st.clone();
+        st_red["venus_data_set"]["venus_spirit_active_effect_info_array"] = json!([{"chara_id": 9040}]);
+        let (_obs_r_g1, mask_r_g1) = extract_obs_and_mask(
+            &st_red,
+            48,
+            [1150, 800, 1150, 650, 950],
+            [4, 4, 4],
+            true,
+            true,
+            false,
+            1.0,
+        );
+        assert!(mask_r_g1[0] && mask_r_g1[1] && mask_r_g1[4], "Active Red must keep trainings legal");
+        assert!(mask_r_g1[9], "Active Red must allow G1 voluntary race (+35% Race Bonus!)");
+        assert!(!mask_r_g1[5] && !mask_r_g1[6] && !mask_r_g1[7] && !mask_r_g1[8] && !mask_r_g1[10]);
+
+        // Active Red on scheduled race (even G2) -> legal; unscheduled G2 -> masked out!
+        let (_, mask_r_sched) = extract_obs_and_mask(
+            &st_red,
+            48,
+            [1150, 800, 1150, 650, 950],
+            [4, 4, 4],
+            true,
+            true,
+            true,
+            0.66,
+        );
+        assert!(mask_r_sched[9], "Active Red must allow scheduled race");
+        let (_, mask_r_g2) = extract_obs_and_mask(
+            &st_red,
+            48,
+            [1150, 800, 1150, 650, 950],
+            [4, 4, 4],
+            true,
+            true,
+            false,
+            0.66,
+        );
+        assert!(!mask_r_g2[9], "Active Red must mask unscheduled G2 race");
+
+        // 2) Active Blue (9041) & Yellow (9042) still mask ACT_RACE even on G1/scheduled turns!
+        for gid in [9041, 9042] {
+            let mut st_by = st.clone();
+            st_by["venus_data_set"]["venus_spirit_active_effect_info_array"] = json!([{"chara_id": gid}]);
+            let (_, mask_by) = extract_obs_and_mask(
+                &st_by,
+                48,
+                [1150, 800, 1150, 650, 950],
+                [4, 4, 4],
+                true,
+                true,
+                true,
+                1.0,
+            );
+            assert!(!mask_by[9], "Active Blue/Yellow ({gid}) must mask ACT_RACE");
+            assert!(!mask_by[5] && !mask_by[6] && !mask_by[7] && !mask_by[8]);
+        }
+
+        // 3) P1: Unscheduled G2/G3 masked out in parent_farmer when fans met, while G1 & scheduled remain legal
+        let (_, mask_pf_g2) = extract_obs_and_mask(
+            &st,
+            53,
+            [1150, 800, 1150, 650, 950],
+            [4, 4, 4],
+            true,
+            true,
+            false,
+            0.66,
+        );
+        assert!(!mask_pf_g2[9], "parent_farmer must mask unscheduled G2 detour");
+
+        let (_, mask_pf_g3) = extract_obs_and_mask(
+            &st,
+            49,
+            [1150, 800, 1150, 650, 950],
+            [4, 4, 4],
+            true,
+            true,
+            false,
+            0.33,
+        );
+        assert!(!mask_pf_g3[9], "parent_farmer must mask unscheduled G3 detour");
+
+        let (_, mask_pf_g1) = extract_obs_and_mask(
+            &st,
+            54,
+            [1150, 800, 1150, 650, 950],
+            [4, 4, 4],
+            true,
+            true,
+            false,
+            1.0,
+        );
+        assert!(mask_pf_g1[9], "parent_farmer must allow unscheduled G1");
+
+        let (_, mask_pf_sched_g2) = extract_obs_and_mask(
+            &st,
+            53,
+            [1150, 800, 1150, 650, 950],
+            [4, 4, 4],
+            true,
+            true,
+            true,
+            0.66,
+        );
+        assert!(mask_pf_sched_g2[9], "parent_farmer must allow scheduled/fan-urgent G2");
+
+        // Ace mode still allows voluntary G2 when fans met
+        let (_, mask_ace_g2) = extract_obs_and_mask(
+            &st,
+            53,
+            [1500, 1200, 1200, 900, 1180],
+            [5, 4, 3],
+            true,
+            false,
+            false,
+            0.66,
+        );
+        assert!(mask_ace_g2[9], "Ace mode still allows voluntary G2");
+    }
+
+    #[test]
+    fn ailment_hygiene_cures_slacker_asap_and_skin_outbreak_on_dead_turns() {
+        let mut mask = [true; NUM_ACTIONS];
+        mask[10] = false;
+        let mk = |effects: &[i64], mood: i64, vital: i64| {
+            json!({
+                "chara_info": {
+                    "chara_effect_id_array": effects,
+                    "motivation": mood,
+                    "vital": vital
+                }
+            })
+        };
+
+        // 1) Slacker (2): cure ASAP on normal +48 board, skip ONLY on monster +70 rainbow or free Blue ready
+        let st_slacker = mk(&[2], 5, 80);
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_slacker, 0, &mask, 48, false, false, false, false),
+            Some("Slacker")
+        );
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_slacker, 0, &mask, 48, true, false, false, false),
+            None
+        );
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_slacker, 0, &mask, 70, false, false, false, false),
+            None
+        );
+
+        // 2) Skin Outbreak (3): keep strong +50 rainbow at Mood 4, cure on dead +32 board,
+        //    AND cure on +48 board once Mood already fell to 2, OR when replacing Rest at vital>=25!
+        let st_skin_m4 = mk(&[3], 4, 60);
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_skin_m4, 1, &mask, 50, false, false, false, false),
+            None
+        );
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_skin_m4, 1, &mask, 32, false, false, false, false),
+            Some("Skin Outbreak")
+        );
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_skin_m4, 5, &mask, 55, false, false, false, false),
+            Some("Skin Outbreak")
+        );
+        let st_skin_m2 = mk(&[3], 2, 60);
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_skin_m2, 1, &mask, 48, false, false, false, false),
+            Some("Skin Outbreak")
+        );
+
+        // 3) Never override on scheduled/mandatory race or when Infirmary is illegal (Summer)
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_slacker, 9, &mask, 20, false, false, true, false),
+            None
+        );
+        let mut summer_mask = mask;
+        summer_mask[8] = false;
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_slacker, 0, &summer_mask, 20, false, false, false, false),
+            None
+        );
     }
 }

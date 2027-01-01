@@ -74,6 +74,7 @@ pub enum Custom {
     RoomWatcher,     // Room Match watcher — run every signed-up race that is ready, back to back
     SkillAdvisor,    // End-of-career skill buy optimizer (manual Gameplay tab)
     SweepyAdvisor,   // Native live Sweepy Brain move advisor (Grand Live & Grand Masters)
+    UmaLadder,       // Native Uma Ladder Independent Training capture & auto-upload (training.umaladder.moe)
     CareerLog,
     HorseAct,        // horseACT plugin manager — install / update / active state
     LocalPlugins,    // Generic *.menu.cfg standalone plugin settings
@@ -106,6 +107,7 @@ impl Custom {
             Custom::RoomWatcher => "ui:roomwatch",
             Custom::SkillAdvisor => "ui:skilladvisor",
             Custom::SweepyAdvisor => "ui:sweepyadvisor",
+            Custom::UmaLadder => "ui:umaladder",
             Custom::CareerLog => "ui:careerlog",
             Custom::HorseAct => "ui:horseact",
             Custom::LocalPlugins => "ui:localplugins",
@@ -508,6 +510,12 @@ pub fn model() -> Vec<Tab> {
                     Ctrl::Toggle { id: "cbr", label: "Companion feed (CarrotBlender)", get: crate::friendlyplugins::bridge_enabled, set: crate::friendlyplugins::set_bridge_enabled },
                     Ctrl::Custom(Custom::UmaExtract),
                 ],
+            },
+            Section {
+                title: "Uma Ladder (IT)",
+                icon: '\u{E898}',
+                blurb: "Capture finished Independent Training runs and auto-upload them to training.umaladder.moe.",
+                controls: vec![Ctrl::Custom(Custom::UmaLadder)],
             },
             Section {
                 title: "Local plugins",

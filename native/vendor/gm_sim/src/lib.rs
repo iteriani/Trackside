@@ -593,18 +593,18 @@ mod tests {
         env.reset_satono_diamond();
         // P0-4: 106702 NY Satono Diamond growth rates = [15, 15, 0, 0, 0]!
         assert_eq!(env.growth_rates, [15, 15, 0, 0, 0]);
-        // P1-7: Official GM base Speed cap = 1500 (Power & Guts boosted by 12★ Pow / 6★ Gut parents!)
+        // P1-7: Official GM base Speed cap = 1500 (Power & Guts boosted by 15★ Pow / 3★ Gut parents!)
         assert_eq!(env.caps[0], 1500);
-        assert!(env.caps[2] >= 1540);
-        assert!(env.caps[3] >= 1320);
+        assert!(env.caps[2] >= 1558 && env.caps[2] <= 1570);
+        assert!(env.caps[3] >= 1310 && env.caps[3] <= 1316);
         // P0-6: Exact 35% deck Race Bonus (Progenitors = 0%) & Ramonu +5 Wit Recov
         assert!((env.total_deck_race_bonus() - 0.35).abs() < 1e-5);
         assert_eq!(env.deck[1].specialty_priority, 0.0); // Fukukitaru SP=0
         assert_eq!(env.deck[4].wit_friendship_recov, 5); // Ramonu +5 Wit Recov
 
         // Verify Ramonu Wit Rainbow recovers +10 Energy (+5 base + 5 Ramonu)
-        // AND Ramonu dynamic TrEff jumps from 0% (T<=30) to +20% (T>=31)!
-        env.turn = 30;
+        // AND Ramonu dynamic TrEff jumps from 0% (T<=31) to +20% (T>=32, post First Inspiration)!
+        env.turn = 31;
         env.deck[4].bond = 100;
         for f in 0..5 {
             env.board[f].partner_mask = 0;
@@ -615,11 +615,11 @@ mod tests {
         env.board[4].partners_count = 1;
         env.recompute_board_numbers();
         assert_eq!(env.board[4].energy_delta, 10, "Ramonu Wit Rainbow must recover +10 EN!");
-        let wit_t30 = env.board[4].gains[4];
-        env.turn = 31;
-        env.recompute_board_numbers();
         let wit_t31 = env.board[4].gains[4];
-        assert!(wit_t31 > wit_t30, "Ramonu +20% TrEff at T>=31 must increase Wit gain ({} vs {})", wit_t31, wit_t30);
+        env.turn = 32;
+        env.recompute_board_numbers();
+        let wit_t32 = env.board[4].gains[4];
+        assert!(wit_t32 > wit_t31, "Ramonu +20% TrEff at T>=32 must increase Wit gain ({} vs {})", wit_t32, wit_t31);
 
         // v16 empirically verified against Run #123 T18-T20 (-19->-17, -20->-18, -18->-16 @ R1 act=-):
         // Live packet preview (`energy_delta`) omits Darley Red EnRed; actual execution (`actual_energy_delta`)

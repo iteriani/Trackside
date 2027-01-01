@@ -21,6 +21,7 @@ use crate::sweepy::gemini::{
 };
 use crate::sweepy::{config_path, j_i64, AdviceAction, SweepyConfig};
 
+const MAX_TRAINEES: usize = 32;
 const MAX_RECENT_RUNS: usize = 5;
 const MAX_LESSONS: usize = 8;
 const MAX_BUG_FLAGS: usize = 6;
@@ -28,20 +29,24 @@ const MAX_HIGHLIGHTS: usize = 8;
 const MAX_OVERRIDE_NOTES: usize = 10;
 const MIN_REFLECT_TURN: i64 = 37; // Reflect on completed runs OR abandoned runs that reached Summer 1+
 
-static REFLECT_IN_FLIGHT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static REFLECT_IN_FLIGHT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
-/// True while an async post-run AGY reflection thread (`sweepy-reflect-*`) is actively running.
+/// True while one or more async post-run AGY reflection threads (`sweepy-reflect-*`) are running.
 /// Used by the auto-restart loop to wait cleanly before starting Run N+1 so Run N's updated
 /// lessons & bug flags are guaranteed to be persisted first.
 pub fn reflection_in_flight() -> bool {
-    REFLECT_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire)
+    REFLECT_IN_FLIGHT_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0
 }
 
 struct ReflectInFlightGuard;
 impl Drop for ReflectInFlightGuard {
     fn drop(&mut self) {
-        REFLECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        let _ = REFLECT_IN_FLIGHT_COUNT.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |v| Some(v.saturating_sub(1)),
+        );
     }
 }
 
@@ -119,8 +124,9 @@ struct ActiveLedger {
     highlights: Vec<String>,
 }
 
-fn memory_path() -> PathBuf {
-    config_path().with_file_name("trackside-sweepy-memory.json")
+fn memory_path() -> &'static PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| config_path().with_file_name("trackside-sweepy-memory.json"))
 }
 
 fn store_lock() -> &'static Mutex<MemoryStore> {
@@ -137,9 +143,56 @@ fn mlog(msg: &str) {
     crate::tools::log(&format!("[sweepy-mem] {msg}"));
 }
 
+/// Enforce strict memory & disk size bounds on all collections in `MemoryStore` (including LRU
+/// eviction by newest `run_id` when `trainees.len() > MAX_TRAINEES`).
+fn enforce_store_bounds(store: &mut MemoryStore) {
+    for tm in store.trainees.values_mut() {
+        if tm.recent_runs.len() > MAX_RECENT_RUNS {
+            let drop_n = tm.recent_runs.len() - MAX_RECENT_RUNS;
+            tm.recent_runs.drain(0..drop_n);
+        }
+        for run in &mut tm.recent_runs {
+            run.highlights.truncate(MAX_HIGHLIGHTS);
+            run.override_notes.truncate(MAX_OVERRIDE_NOTES);
+        }
+        tm.learned_lessons.truncate(MAX_LESSONS);
+        tm.nn_bug_flags.truncate(MAX_BUG_FLAGS);
+    }
+    while store.trainees.len() > MAX_TRAINEES {
+        let oldest_key = store
+            .trainees
+            .iter()
+            .min_by_key(|(k, tm)| {
+                let newest_run = tm.recent_runs.iter().map(|r| r.run_id).max().unwrap_or(0);
+                (newest_run, k.as_str())
+            })
+            .map(|(k, _)| k.clone());
+        match oldest_key {
+            Some(k) => {
+                store.trainees.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
+
+/// True when `note_state` must start a fresh `ActiveLedger`: inactive, already finalized (e.g.
+/// same-trainee auto-loop Run N+1 without a preceding `on_new_career`), switched trainee, or
+/// career turn jumped backwards by > 2 turns (fresh run started manually on same trainee).
+fn should_reset_ledger(
+    active: bool,
+    finalized: bool,
+    prev_card_id: i64,
+    prev_turn: i64,
+    card_id: i64,
+    turn: i64,
+) -> bool {
+    !active || finalized || prev_card_id != card_id || turn.saturating_add(2) < prev_turn
+}
+
 fn load_store() -> MemoryStore {
     let p = memory_path();
-    let Ok(txt) = std::fs::read_to_string(&p) else {
+    let Ok(txt) = std::fs::read_to_string(p) else {
         return MemoryStore {
             version: 1,
             next_run_id: 1,
@@ -153,14 +206,29 @@ fn load_store() -> MemoryStore {
     if s.next_run_id == 0 {
         s.next_run_id = 1;
     }
+    enforce_store_bounds(&mut s);
     s
 }
 
-fn save_store(store: &MemoryStore) {
-    let p = memory_path();
-    if let Ok(txt) = serde_json::to_string_pretty(store) {
-        let _ = std::fs::write(&p, txt);
+fn write_store_atomic(path: &std::path::Path, store: &MemoryStore) -> std::io::Result<()> {
+    // Compact JSON keeps `trackside-sweepy-memory.json` ~60% smaller and faster to parse/write.
+    let txt = serde_json::to_string(store)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    std::fs::write(&tmp, txt.as_bytes())?;
+    if std::fs::rename(&tmp, path).is_err() {
+        let res = std::fs::write(path, txt.as_bytes());
+        let _ = std::fs::remove_file(&tmp);
+        return res;
     }
+    Ok(())
+}
+
+fn save_store(store: &mut MemoryStore) {
+    enforce_store_bounds(store);
+    let _ = write_store_atomic(memory_path(), store);
 }
 
 fn push_hl(list: &mut Vec<String>, msg: String) {
@@ -183,7 +251,7 @@ pub fn note_state(state: &J, scen_id: i64, bp: &CareerBlueprint) {
     let sp = j_i64(chara.get("skill_point"));
     let mood = j_i64(chara.get("motivation"));
     let bad = extract_bad_conditions(state);
-    let pyr = if scen_id == 5 {
+    let pyr = if scen_id == 5 && state.get("venus_data_set").is_some() {
         parse_gm_pyramid(state)
     } else {
         None
@@ -192,7 +260,7 @@ pub fn note_state(state: &J, scen_id: i64, bp: &CareerBlueprint) {
     let Ok(mut ld) = ledger_lock().lock() else {
         return;
     };
-    if !ld.active || ld.card_id != card_id {
+    if should_reset_ledger(ld.active, ld.finalized, ld.card_id, ld.last_turn, card_id, turn) {
         *ld = ActiveLedger {
             active: true,
             finalized: false,
@@ -334,7 +402,7 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
 
     let recorded_sp = snap.peak_sp.max(snap.sp);
 
-    let (run_summary, existing_lessons, existing_bug_flags, card_key) = {
+    let (run_summary, recent_compact_runs, existing_lessons, existing_bug_flags, card_key) = {
         let Ok(mut st) = store_lock().lock() else {
             return;
         };
@@ -385,10 +453,31 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
         if entry.nn_bug_flags.is_empty() {
             entry.nn_bug_flags = deterministic_nn_bug_flags(&entry.recent_runs);
         }
+        let recent_compact: Vec<J> = entry
+            .recent_runs
+            .iter()
+            .rev()
+            .take(3)
+            .map(|r| {
+                json!({
+                    "run_id": r.run_id,
+                    "end_turn": r.end_turn,
+                    "completed": r.completed,
+                    "final_stats": r.final_stats,
+                    "target_stats": r.target_stats,
+                    "sp": r.sp,
+                    "goddess_levels": r.goddess_levels,
+                    "rests": r.rests,
+                    "stat_drops": r.stat_drops,
+                    "coach_overrides": r.coach_overrides,
+                    "override_notes": r.override_notes,
+                })
+            })
+            .collect();
         let lessons = entry.learned_lessons.clone();
         let bug_flags = entry.nn_bug_flags.clone();
-        save_store(&st);
-        (summary, lessons, bug_flags, key)
+        save_store(&mut st);
+        (summary, recent_compact, lessons, bug_flags, key)
     };
 
     mlog(&format!(
@@ -408,38 +497,15 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
     // Spawn async 1-shot AGY post-run reflection (never blocks gameplay!)
     let coach = cfg.strategy_coach.clone();
     if coach.enabled && coach.backend == "agy" {
-        let recent_snapshot = get_trainee_memory(snap.card_id)
-            .map(|m| m.recent_runs)
-            .unwrap_or_else(|| vec![run_summary.clone()]);
-        REFLECT_IN_FLIGHT.store(true, std::sync::atomic::Ordering::Release);
+        REFLECT_IN_FLIGHT_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let spawned = std::thread::Builder::new()
             .name(format!("sweepy-reflect-{}", run_summary.run_id))
             .spawn(move || {
                 let _guard = ReflectInFlightGuard;
-                let recent_compact: Vec<J> = recent_snapshot
-                    .iter()
-                    .rev()
-                    .take(3)
-                    .map(|r| {
-                        json!({
-                            "run_id": r.run_id,
-                            "end_turn": r.end_turn,
-                            "completed": r.completed,
-                            "final_stats": r.final_stats,
-                            "target_stats": r.target_stats,
-                            "sp": r.sp,
-                            "goddess_levels": r.goddess_levels,
-                            "rests": r.rests,
-                            "stat_drops": r.stat_drops,
-                            "coach_overrides": r.coach_overrides,
-                            "override_notes": r.override_notes,
-                        })
-                    })
-                    .collect();
                 let prompt_json = json!({
                     "blueprint_goal": coach.blueprint.goal_prompt,
                     "latest_run": run_summary,
-                    "recent_runs": recent_compact,
+                    "recent_runs": recent_compact_runs,
                     "previous_learned_lessons": existing_lessons,
                     "previous_nn_bug_flags": existing_bug_flags,
                 });
@@ -468,7 +534,7 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
                                     if refl.has_bug_flags_key {
                                         tm.nn_bug_flags = cleaned_bugs.clone();
                                     }
-                                    save_store(&st);
+                                    save_store(&mut st);
                                 }
                             }
                             mlog(&format!(
@@ -483,7 +549,11 @@ pub fn finalize_current_run(completed: bool, cfg: &SweepyConfig) {
                 }
             });
         if spawned.is_err() {
-            REFLECT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+            let _ = REFLECT_IN_FLIGHT_COUNT.fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |v| Some(v.saturating_sub(1)),
+            );
         }
     }
 }
@@ -603,7 +673,7 @@ pub fn clear_nn_bug_flags(card_id: i64) {
                 tm.nn_bug_flags.clear();
             }
         }
-        save_store(&st);
+        save_store(&mut st);
     }
     mlog(&format!("Cleared NN bug flags (card_id={card_id})"));
 }
@@ -661,7 +731,7 @@ pub fn clear_trainee_memory(card_id: i64) {
         } else {
             st.trainees.clear();
         }
-        save_store(&st);
+        save_store(&mut st);
     }
     mlog(&format!("Cleared cross-run memory (card_id={card_id})"));
 }
@@ -730,5 +800,111 @@ mod tests {
             ..Default::default()
         };
         assert!(deterministic_nn_bug_flags(&[clean]).is_empty());
+    }
+
+    #[test]
+    fn ledger_resets_on_finalized_same_trainee_or_backward_turn_jump() {
+        // Same trainee, active & not finalized, advancing normally -> keep ledger
+        assert!(!should_reset_ledger(true, false, 106702, 24, 106702, 25));
+        assert!(!should_reset_ledger(true, false, 106702, 24, 106702, 24));
+        // Same trainee AFTER prior run finalized (same-parent Auto-Loop Run N+1!) -> MUST reset!
+        assert!(should_reset_ledger(true, true, 106702, 78, 106702, 1));
+        assert!(should_reset_ledger(true, true, 106702, 78, 106702, 78));
+        // Same trainee manually restarted from T35 -> T1 without on_new_career -> MUST reset!
+        assert!(should_reset_ledger(true, false, 106702, 35, 106702, 1));
+        // Different trainee -> MUST reset!
+        assert!(should_reset_ledger(true, false, 106702, 10, 100401, 10));
+        // Inactive -> MUST reset!
+        assert!(should_reset_ledger(false, false, 106702, 1, 106702, 1));
+    }
+
+    #[test]
+    fn enforce_store_bounds_evicts_oldest_trainees_and_caps_fields() {
+        let mut store = MemoryStore {
+            version: 1,
+            next_run_id: 200,
+            trainees: BTreeMap::new(),
+        };
+        for i in 0..(MAX_TRAINEES + 5) {
+            let run_id = (i as u64) + 1;
+            let mut runs = Vec::new();
+            for j in 0..(MAX_RECENT_RUNS + 3) {
+                runs.push(RunSummary {
+                    run_id: run_id * 10 + j as u64,
+                    highlights: (0..20).map(|h| format!("h{h}")).collect(),
+                    override_notes: (0..20).map(|n| format!("n{n}")).collect(),
+                    ..Default::default()
+                });
+            }
+            store.trainees.insert(
+                format!("{}", 100000 + i),
+                TraineeMemory {
+                    card_id: 100000 + i as i64,
+                    trainee_name: format!("Uma {i}"),
+                    recent_runs: runs,
+                    learned_lessons: (0..20).map(|l| format!("L{l}")).collect(),
+                    nn_bug_flags: (0..20).map(|b| format!("B{b}")).collect(),
+                },
+            );
+        }
+
+        enforce_store_bounds(&mut store);
+        assert_eq!(store.trainees.len(), MAX_TRAINEES);
+        // Oldest 5 trainees (0..5) must have been evicted; newest kept.
+        assert!(!store.trainees.contains_key("100000"));
+        assert!(!store.trainees.contains_key("100004"));
+        assert!(store.trainees.contains_key("100005"));
+        for tm in store.trainees.values() {
+            assert!(tm.recent_runs.len() <= MAX_RECENT_RUNS);
+            assert!(tm.learned_lessons.len() <= MAX_LESSONS);
+            assert!(tm.nn_bug_flags.len() <= MAX_BUG_FLAGS);
+            for r in &tm.recent_runs {
+                assert!(r.highlights.len() <= MAX_HIGHLIGHTS);
+                assert!(r.override_notes.len() <= MAX_OVERRIDE_NOTES);
+            }
+        }
+    }
+
+    #[test]
+    fn write_store_atomic_roundtrips_compact_json() {
+        let dir = std::env::temp_dir().join(format!("ts_mem_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("memory.json");
+
+        let mut store = MemoryStore {
+            version: 1,
+            next_run_id: 7,
+            trainees: BTreeMap::new(),
+        };
+        store.trainees.insert(
+            "106702".into(),
+            TraineeMemory {
+                card_id: 106702,
+                trainee_name: "Satono Diamond".into(),
+                recent_runs: vec![RunSummary {
+                    run_id: 6,
+                    trainee: "Satono Diamond".into(),
+                    end_turn: 78,
+                    completed: true,
+                    final_stats: [1480, 1200, 1180, 900, 1150],
+                    ..Default::default()
+                }],
+                learned_lessons: vec!["Keep Red ready for T72/T78".into()],
+                nn_bug_flags: vec![],
+            },
+        );
+        write_store_atomic(&path, &store).unwrap();
+        // Overwrite existing file atomically (tests Windows MoveFileEx replace)
+        store.next_run_id = 8;
+        write_store_atomic(&path, &store).unwrap();
+
+        let txt = std::fs::read_to_string(&path).unwrap();
+        assert!(!txt.contains('\n'), "serialized memory should be compact JSON");
+        let parsed: MemoryStore = serde_json::from_str(&txt).unwrap();
+        assert_eq!(parsed.next_run_id, 8);
+        assert_eq!(parsed.trainees["106702"].recent_runs[0].run_id, 6);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

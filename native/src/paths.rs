@@ -28,34 +28,40 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+
+static CACHED_DLL_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Directory that contains our overlay DLL (the game folder). Falls back to the
-/// current dir if the module can't be located. We look up BOTH `trackside.dll`
-/// (normal) and `heaven_overlay.dll` (when loaded by a Heaven-style proxy that
-/// loads the overlay under the old name) so paths resolve either way.
+/// Directory that contains our overlay DLL (the game folder). Cached in a `OnceLock` so
+/// render-thread callers never repeat `GetModuleHandleW` + `GetModuleFileNameW` syscalls.
+/// Falls back to the current dir if the module can't be located.
 pub fn dll_dir() -> PathBuf {
-    unsafe {
-        let mut h = GetModuleHandleW(wide("trackside.dll").as_ptr());
-        if h.is_null() {
-            h = GetModuleHandleW(wide("heaven_overlay.dll").as_ptr());
-        }
-        if h.is_null() {
-            return PathBuf::from(".");
-        }
-        let mut buf = [0u16; 1024];
-        let n = GetModuleFileNameW(h as _, buf.as_mut_ptr(), buf.len() as u32);
-        if n == 0 {
-            return PathBuf::from(".");
-        }
-        let full = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
-        full.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
-    }
+    CACHED_DLL_DIR
+        .get_or_init(|| unsafe {
+            let mut h = GetModuleHandleW(wide("trackside.dll").as_ptr());
+            if h.is_null() {
+                h = GetModuleHandleW(wide("heaven_overlay.dll").as_ptr());
+            }
+            if h.is_null() {
+                return PathBuf::from(".");
+            }
+            let mut buf = [0u16; 1024];
+            let n = GetModuleFileNameW(h as _, buf.as_mut_ptr(), buf.len() as u32);
+            if n == 0 {
+                return PathBuf::from(".");
+            }
+            let full = PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]));
+            full.parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."))
+        })
+        .clone()
 }
 
 /// A MOD-local file next to the DLL (e.g. the settings JSON).

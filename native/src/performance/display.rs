@@ -52,10 +52,11 @@ pub fn set_ui_scale(s: f32) { UI_SCALE.store(s.clamp(0.7, 1.5).to_bits(), Orderi
 
 // ════════════════════════════ #3 Win32: window ═══════════════════════════════
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, FindWindowW, GetWindowThreadProcessId, SetWindowPos, SetWindowsHookExW,
     HCBT_MINMAX, HHOOK, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_RESTORE, WH_CBT,
+    SW_FORCEMINIMIZE, SW_MINIMIZE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, WH_CBT,
 };
 
 static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -105,9 +106,16 @@ pub fn set_always_on_top(on: bool) {
 
 static mut HCBT: HHOOK = std::ptr::null_mut();
 unsafe extern "system" fn cbt_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    // HCBT_MINMAX: a window is being minimized/maximized. Block minimize when enabled.
-    if ncode == HCBT_MINMAX as i32 && lparam as i32 != SW_RESTORE && BLOCK_MINIMIZE.load(Ordering::Relaxed) {
-        return 1; // non-zero = swallow the operation
+    // HCBT_MINMAX: LOWORD(lParam) is the SW_* show command. Block ONLY minimize commands
+    // (never SW_MAXIMIZE / SW_SHOWNORMAL / SW_SHOW, which would break portrait maximize & window transitions).
+    if ncode == HCBT_MINMAX as i32 && BLOCK_MINIMIZE.load(Ordering::Relaxed) {
+        let cmd = (lparam & 0xFFFF) as i32;
+        if matches!(
+            cmd,
+            SW_MINIMIZE | SW_SHOWMINIMIZED | SW_SHOWMINNOACTIVE | SW_FORCEMINIMIZE
+        ) {
+            return 1; // non-zero = swallow minimize
+        }
     }
     CallNextHookEx(HCBT, ncode, wparam, lparam)
 }
@@ -154,12 +162,19 @@ unsafe extern "C" fn on_set_resolution(w: i32, h: i32, mode: i32, refresh: *cons
         return;
     }
     let orig: unsafe extern "C" fn(i32, i32, i32, *const RefreshRate) = std::mem::transmute(t);
+    // If uma_portrait.dll is loaded and requesting a portrait resolution (w < h), pass through
+    // its requested windowed mode untouched so Trackside's DISPLAY_MODE never fights portrait mode.
+    let portrait_passthrough = w < h && !GetModuleHandleW(wide("uma_portrait.dll").as_ptr()).is_null();
     // Our display mode → Unity FullScreenMode (Exclusive=0, FullScreenWindow=1, Windowed=3).
-    let m = match DISPLAY_MODE.load(Ordering::Relaxed) {
-        1 => 1, // Borderless → FullScreenWindow
-        2 => 0, // Exclusive
-        3 => 3, // Windowed
-        _ => mode,
+    let m = if portrait_passthrough {
+        mode
+    } else {
+        match DISPLAY_MODE.load(Ordering::Relaxed) {
+            1 => 1, // Borderless → FullScreenWindow
+            2 => 0, // Exclusive
+            3 => 3, // Windowed
+            _ => mode,
+        }
     };
     orig(w, h, m, refresh);
     crate::crashlog::crumb(0);

@@ -17,8 +17,9 @@ pub mod memory;
 pub mod nn_ev;
 pub mod stripper;
 pub mod ui;
+pub mod web_ui;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,6 +40,7 @@ pub const PARENT_SCHEDULE_TURN_MIN: i64 = 13;
 pub const PARENT_SCHEDULE_TURN_MAX: i64 = 72;
 pub const PARENT_MAX_TARGET_SKILLS: usize = 64;
 pub const PARENT_MAX_EVENT_LOCKS: usize = 256;
+pub const PARENT_MAX_CUSTOM_PRESETS: usize = 32;
 
 const LEGACY_EVENT_ID: i64 = 205023;
 const LEGACY_STORY_ID: i64 = 400005105;
@@ -79,6 +81,12 @@ fn slog(msg: &str) {
 
 // ── Persisted Config (`trackside-sweepy.json`) ───────────────────────────────
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomSchedulePreset {
+    pub label: String,
+    pub schedule: BTreeMap<String, i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParentConfig {
@@ -88,6 +96,12 @@ pub struct ParentConfig {
     pub filter_preset: String,
     pub target_skills: Vec<i64>,
     pub event_locks: BTreeMap<String, i32>,
+    #[serde(default)]
+    pub custom_presets: BTreeMap<String, CustomSchedulePreset>,
+    /// In Parent Farmer mode, auto-buy Swinging Maestro (200351) — or fallback Corner Recovery ○
+    /// (200352) — from the Skills screen right before entering a Long race (>= 2500m, e.g. Kikuka Sho,
+    /// Tenno Sho Spring, Arima Kinen).
+    pub auto_buy_pre_long_recovery: bool,
 }
 
 impl Default for ParentConfig {
@@ -99,6 +113,8 @@ impl Default for ParentConfig {
             filter_preset: "all".into(),
             target_skills: Vec::new(),
             event_locks: BTreeMap::new(),
+            custom_presets: BTreeMap::new(),
+            auto_buy_pre_long_recovery: true,
         }
     }
 }
@@ -108,6 +124,9 @@ impl Default for ParentConfig {
 pub struct SweepyConfig {
     pub enabled: bool,
     pub show_hud: bool,
+    pub auto_open_popout: bool,
+    pub hud_layout_mode: String, // "auto" | "portrait" | "landscape"
+    pub portrait_dock: String,   // "top" | "mid" | "bottom"
     pub api_url: String,
     pub api_key: String,
     pub account_salt: String,
@@ -158,6 +177,9 @@ impl Default for SweepyConfig {
         Self {
             enabled: true,
             show_hud: true,
+            auto_open_popout: true,
+            hud_layout_mode: "auto".into(),
+            portrait_dock: "mid".into(),
             api_url: DEFAULT_API_URL.into(),
             api_key: String::new(),
             account_salt: generate_salt(),
@@ -215,8 +237,61 @@ fn normalize_event_lock_key(raw: &str) -> Option<String> {
     }
 }
 
-pub fn normalize_parent_config(raw: &ParentConfig) -> ParentConfig {
+pub fn normalize_preset_slug(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_us = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !slug.is_empty() {
+            slug.push('_');
+            prev_us = true;
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    while slug.ends_with('_') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        return String::new();
+    }
     let cat = catalog();
+    let is_reserved = slug == "none"
+        || slug == "custom"
+        || cat.schedule_presets.iter().any(|p| p.slug == slug);
+    if is_reserved {
+        format!("user_{slug}")
+    } else {
+        slug
+    }
+}
+
+fn sanitize_schedule_map(raw: &BTreeMap<String, i64>) -> BTreeMap<String, i64> {
+    let cat = catalog();
+    let mut out = BTreeMap::new();
+    for (k, &pid) in raw {
+        if let Ok(turn) = k.parse::<i64>() {
+            if (PARENT_SCHEDULE_TURN_MIN..=PARENT_SCHEDULE_TURN_MAX).contains(&turn) && pid > 0 {
+                if !cat.valid_turn_programs.is_empty()
+                    && !cat
+                        .valid_turn_programs
+                        .get(&turn)
+                        .map(|s| s.contains(&pid))
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                out.insert(turn.to_string(), pid);
+            }
+        }
+    }
+    out
+}
+
+pub fn normalize_parent_config(raw: &ParentConfig) -> ParentConfig {
     let mut filter_masks = PARENT_FILTER_FULL_MASKS.to_vec();
     for (idx, &width) in PARENT_FILTER_ROW_WIDTHS.iter().enumerate() {
         if let Some(&v) = raw.filter_masks.get(idx) {
@@ -226,23 +301,35 @@ pub fn normalize_parent_config(raw: &ParentConfig) -> ParentConfig {
         }
     }
 
-    let mut race_schedule = BTreeMap::new();
-    for (k, &pid) in &raw.race_schedule {
-        if let Ok(turn) = k.parse::<i64>() {
-            if (PARENT_SCHEDULE_TURN_MIN..=PARENT_SCHEDULE_TURN_MAX).contains(&turn) && pid > 0 {
-                if !cat.valid_turn_programs.is_empty() {
-                    if !cat
-                        .valid_turn_programs
-                        .get(&turn)
-                        .map(|s| s.contains(&pid))
-                        .unwrap_or(false)
-                    {
-                        continue;
-                    }
-                }
-                race_schedule.insert(turn.to_string(), pid);
-            }
+    let race_schedule = sanitize_schedule_map(&raw.race_schedule);
+
+    let mut custom_presets = BTreeMap::new();
+    for (raw_slug, preset) in &raw.custom_presets {
+        if custom_presets.len() >= PARENT_MAX_CUSTOM_PRESETS {
+            break;
         }
+        let label = preset.label.trim().chars().take(48).collect::<String>();
+        let slug_src = if raw_slug.trim().is_empty() {
+            label.as_str()
+        } else {
+            raw_slug.as_str()
+        };
+        let slug = normalize_preset_slug(slug_src);
+        if slug.is_empty() {
+            continue;
+        }
+        let clean_sched = sanitize_schedule_map(&preset.schedule);
+        if clean_sched.is_empty() {
+            continue;
+        }
+        let final_label = if label.is_empty() { slug.clone() } else { label };
+        custom_presets.insert(
+            slug,
+            CustomSchedulePreset {
+                label: final_label,
+                schedule: clean_sched,
+            },
+        );
     }
 
     let mut schedule_preset = raw.schedule_preset.trim().to_string();
@@ -294,6 +381,836 @@ pub fn normalize_parent_config(raw: &ParentConfig) -> ParentConfig {
         filter_preset,
         target_skills,
         event_locks,
+        custom_presets,
+        auto_buy_pre_long_recovery: raw.auto_buy_pre_long_recovery,
+    }
+}
+
+// ── Race Schedule Validation & Soft Warning Engine ───────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScheduleWarning {
+    pub turn: i64,
+    pub program_id: i64,
+    pub kind: String, // "aptitude" | "fans" | "streak"
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ScheduleAudit {
+    pub warnings: Vec<ScheduleWarning>,
+    pub by_turn: BTreeMap<String, Vec<ScheduleWarning>>,
+    pub total_warnings: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScheduleValidationCtx {
+    pub card_id: i64,
+    pub current_turn: i64,
+    pub current_fans: Option<i64>,
+    pub aptitudes: [i64; 6], // [turf, dirt, short, mile, middle, long] (1=G..7=A, 8=S)
+    pub mode_parent: bool,
+}
+
+impl ScheduleValidationCtx {
+    pub fn from_live(snap: &UiSnapshot, raw_state: Option<&J>, cfg: &SweepyConfig) -> Self {
+        let t = &snap.telemetry;
+        let chara = raw_state.and_then(|s| s.get("chara_info"));
+        let card_id = if t.card_id > 0 {
+            t.card_id
+        } else {
+            j_i64(chara.and_then(|c| c.get("card_id")))
+        };
+        let current_turn = if t.turn > 0 {
+            t.turn
+        } else {
+            j_i64(chara.and_then(|c| c.get("turn")))
+        };
+        let current_fans = if t.active && t.turn > 0 {
+            Some(t.fans)
+        } else {
+            chara.and_then(|c| c.get("fans")).and_then(|v| v.as_i64())
+        };
+        let mut aptitudes = t.aptitudes;
+        if aptitudes.iter().all(|&a| a == 0) {
+            if let Some(c) = chara {
+                aptitudes = [
+                    j_i64(c.get("proper_ground_turf")),
+                    j_i64(c.get("proper_ground_dirt")),
+                    j_i64(c.get("proper_distance_short")),
+                    j_i64(c.get("proper_distance_mile")),
+                    j_i64(c.get("proper_distance_middle")),
+                    j_i64(c.get("proper_distance_long")),
+                ];
+            }
+        }
+        Self {
+            card_id,
+            current_turn,
+            current_fans,
+            aptitudes,
+            mode_parent: cfg.mode == "parent_farmer",
+        }
+    }
+}
+
+pub fn aptitude_letter(val: i64) -> &'static str {
+    match val {
+        1 => "G",
+        2 => "F",
+        3 => "E",
+        4 => "D",
+        5 => "C",
+        6 => "B",
+        7 => "A",
+        8 => "S",
+        _ => "?",
+    }
+}
+
+pub fn format_fans_commas(n: i64) -> String {
+    let neg = n < 0;
+    let s = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3 + 1);
+    if neg {
+        out.push('-');
+    }
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+fn career_goal_clash_reason(turn: i64, pid: i64, race_name: &str, card_id: i64) -> Option<String> {
+    if card_id <= 0 {
+        return None;
+    }
+    let cat = catalog();
+    for g in cat.career_goals_for_card(card_id) {
+        if g.kind == 1 && g.cond_id > 0 && g.turn == turn {
+            if g.cond_id == pid {
+                continue;
+            }
+            let goal_info = cat.race_info(g.cond_id);
+            // Allow character-specific variant IDs of the exact same mandatory race
+            // (e.g. Narita Brian's Arima Kinen #1089 vs standard #81).
+            if !goal_info.name.is_empty() && goal_info.name.eq_ignore_ascii_case(race_name) {
+                continue;
+            }
+            let trainee = cat.chara_name(card_id);
+            let t_lbl = cat.turn_label(turn);
+            return Some(format!(
+                "Clashes with {trainee}'s required career goal on T{turn} ({t_lbl}): {} — cannot schedule {race_name} on the same turn.",
+                goal_info.name
+            ));
+        }
+    }
+    None
+}
+
+fn collect_race_turns_with_goals(schedule: &BTreeMap<String, i64>, card_id: i64) -> BTreeSet<i64> {
+    let mut turns = BTreeSet::new();
+    for tk in schedule.keys() {
+        if let Ok(t) = tk.parse::<i64>() {
+            if t > 0 {
+                turns.insert(t);
+            }
+        }
+    }
+    if card_id > 0 {
+        for g in catalog().career_goals_for_card(card_id) {
+            if g.kind == 1 && g.turn > 0 {
+                turns.insert(g.turn);
+            }
+        }
+    }
+    turns
+}
+
+fn compute_turn_warnings(
+    turn: i64,
+    race: &catalog::ScheduleRace,
+    all_race_turns: &BTreeSet<i64>,
+    ctx: &ScheduleValidationCtx,
+) -> Vec<ScheduleWarning> {
+    let mut warnings = Vec::new();
+
+    // 1) Poor aptitude warning (when live trainee aptitude data is available)
+    let has_apt = ctx.aptitudes[0] > 0 || ctx.aptitudes[1] > 0;
+    if has_apt {
+        let is_dirt = race.ground == 2;
+        let ground_apt = if is_dirt {
+            ctx.aptitudes[1]
+        } else {
+            ctx.aptitudes[0]
+        };
+        let min_dist_apt = if ctx.mode_parent { 5 } else { 6 }; // C in Parent, B in Scoremaxxer
+        let min_ground_apt = if is_dirt { 4 } else { min_dist_apt }; // Dirt >= D (4)
+        let surf_name = if is_dirt { "Dirt" } else { "Turf" };
+        if ground_apt > 0 && ground_apt < min_ground_apt {
+            let need_lbl = aptitude_letter(min_ground_apt);
+            let cur_lbl = aptitude_letter(ground_apt);
+            warnings.push(ScheduleWarning {
+                turn,
+                program_id: race.program_id,
+                kind: "aptitude".into(),
+                message: format!(
+                    "Low {surf_name} aptitude ({cur_lbl}, needs {need_lbl}+) — may be skipped or lose"
+                ),
+            });
+        }
+
+        let (dist_name, dist_apt) = if race.distance > 0 {
+            if race.distance <= 1400 {
+                ("Sprint", ctx.aptitudes[2])
+            } else if race.distance <= 1800 {
+                ("Mile", ctx.aptitudes[3])
+            } else if race.distance <= 2400 {
+                ("Medium", ctx.aptitudes[4])
+            } else {
+                ("Long", ctx.aptitudes[5])
+            }
+        } else {
+            match race.dist_cat {
+                0 => ("Sprint", ctx.aptitudes[2]),
+                1 => ("Mile", ctx.aptitudes[3]),
+                2 => ("Medium", ctx.aptitudes[4]),
+                _ => ("Long", ctx.aptitudes[5]),
+            }
+        };
+        if dist_apt > 0 && dist_apt < min_dist_apt {
+            let need_lbl = aptitude_letter(min_dist_apt);
+            let cur_lbl = aptitude_letter(dist_apt);
+            warnings.push(ScheduleWarning {
+                turn,
+                program_id: race.program_id,
+                kind: "aptitude".into(),
+                message: format!(
+                    "Low {dist_name} aptitude ({cur_lbl}, needs {need_lbl}+) — may be skipped or lose"
+                ),
+            });
+        }
+    }
+
+    // 2) Not enough fans warning (for current/upcoming turns when live fan count is known)
+    if let Some(cur_fans) = ctx.current_fans {
+        if race.need_fans > 0
+            && cur_fans < race.need_fans
+            && (ctx.current_turn <= 0 || turn >= ctx.current_turn)
+        {
+            warnings.push(ScheduleWarning {
+                turn,
+                program_id: race.program_id,
+                kind: "fans".into(),
+                message: format!(
+                    "Needs {} fans (currently {})",
+                    format_fans_commas(race.need_fans),
+                    format_fans_commas(cur_fans)
+                ),
+            });
+        }
+    }
+
+    // 3) 3+ consecutive races warning (scheduled + mandatory career goals combined)
+    if all_race_turns.contains(&turn) {
+        let mut start = turn;
+        while all_race_turns.contains(&(start - 1)) {
+            start -= 1;
+        }
+        let mut end = turn;
+        while all_race_turns.contains(&(end + 1)) {
+            end += 1;
+        }
+        let span = end - start + 1;
+        if span >= 3 {
+            warnings.push(ScheduleWarning {
+                turn,
+                program_id: race.program_id,
+                kind: "streak".into(),
+                message: format!(
+                    "{span} races in a row (T{start}–T{end}): fatigue / Skin Outbreak risk"
+                ),
+            });
+        }
+    }
+
+    warnings
+}
+
+/// Validates a single schedule pick `(turn, pid)` against hard rules (returns `Err(reason)` when
+/// blocked) and computes soft warnings (aptitude, fans, 3+ consecutive races) when allowed.
+pub fn validate_schedule_pick(
+    turn: i64,
+    pid: i64,
+    current_schedule: &BTreeMap<String, i64>,
+    ctx: &ScheduleValidationCtx,
+) -> Result<Vec<ScheduleWarning>, String> {
+    let cat = catalog();
+
+    // Hard block 1: Debut / Finals / out of range
+    if turn == 12 {
+        return Err("Turn 12 (Junior Make Debut) is reserved for your required Debut race.".into());
+    }
+    if turn >= 73 {
+        return Err(format!(
+            "Turn {turn} is during the Finals — optional races can only be scheduled on T{PARENT_SCHEDULE_TURN_MIN}–T{PARENT_SCHEDULE_TURN_MAX}."
+        ));
+    }
+    if !(PARENT_SCHEDULE_TURN_MIN..=PARENT_SCHEDULE_TURN_MAX).contains(&turn) {
+        return Err(format!(
+            "Turn {turn} is outside the schedulable career range (T{PARENT_SCHEDULE_TURN_MIN}–T{PARENT_SCHEDULE_TURN_MAX})."
+        ));
+    }
+
+    // Hard block 2: No verified G1/G2/G3 races on this turn
+    let t_lbl = cat.turn_label(turn);
+    let Some(valid_pids) = cat.valid_turn_programs.get(&turn) else {
+        return Err(format!(
+            "No verified G1/G2/G3 races take place on T{turn} ({t_lbl})."
+        ));
+    };
+    if valid_pids.is_empty() {
+        return Err(format!(
+            "No verified G1/G2/G3 races take place on T{turn} ({t_lbl})."
+        ));
+    }
+
+    // Hard block 3: Race does not happen on this turn or is not a verified G1/G2/G3 race
+    let Some(race) = cat.schedule_race_on_turn(turn, pid) else {
+        let other_turns = cat.turns_for_program(pid);
+        if !other_turns.is_empty() {
+            let info = cat.race_info(pid);
+            let when = other_turns
+                .iter()
+                .map(|t| format!("T{t} ({})", cat.turn_label(*t)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "{} does not run on T{turn} ({t_lbl}); it runs on {when}.",
+                info.name
+            ));
+        }
+        if let Some(info) = cat.races.get(&pid) {
+            if !matches!(info.grade.as_str(), "G1" | "G2" | "G3") {
+                return Err(format!(
+                    "{} ({}) is not a G1/G2/G3 race — only verified G1, G2, and G3 races can be scheduled.",
+                    info.name,
+                    if info.grade.is_empty() { "non-graded" } else { info.grade.as_str() }
+                ));
+            }
+            return Err(format!(
+                "{} (#{pid}) is not a verified voluntary race on T{turn} ({t_lbl}).",
+                info.name
+            ));
+        }
+        return Err(format!(
+            "Race #{pid} is not a verified G1/G2/G3 race on T{turn} ({t_lbl})."
+        ));
+    };
+
+    // Hard block 4: Clashes with active trainee's required career goal on this turn
+    if let Some(clash_msg) = career_goal_clash_reason(turn, pid, &race.name, ctx.card_id) {
+        return Err(clash_msg);
+    }
+
+    // Soft warnings computed on the resulting schedule (including this pick)
+    let mut proposed = current_schedule.clone();
+    proposed.insert(turn.to_string(), pid);
+    let all_turns = collect_race_turns_with_goals(&proposed, ctx.card_id);
+    Ok(compute_turn_warnings(turn, race, &all_turns, ctx))
+}
+
+/// Validates a full batch of `(turn, program_id)` entries (rejecting duplicate turns, invalid
+/// turns/races, non-G1/G2/G3 races, and career goal clashes) and returns the clean schedule + audit.
+pub fn validate_schedule_entries(
+    entries: &[(i64, i64)],
+    ctx: &ScheduleValidationCtx,
+) -> Result<(BTreeMap<String, i64>, ScheduleAudit), String> {
+    let mut seen_turns: BTreeMap<i64, i64> = BTreeMap::new();
+    for &(turn, pid) in entries {
+        if let Some(&prev_pid) = seen_turns.get(&turn) {
+            let cat = catalog();
+            let prev_name = cat.race_info(prev_pid).name;
+            let new_name = cat.race_info(pid).name;
+            return Err(format!(
+                "Duplicate race on T{turn} ({}): cannot schedule both {prev_name} and {new_name} (only one race per turn).",
+                cat.turn_label(turn)
+            ));
+        }
+        seen_turns.insert(turn, pid);
+    }
+
+    let mut clean = BTreeMap::new();
+    for (turn, pid) in &seen_turns {
+        validate_schedule_pick(*turn, *pid, &clean, ctx)?;
+        clean.insert(turn.to_string(), *pid);
+    }
+    let audit = audit_full_schedule(&clean, ctx);
+    Ok((clean, audit))
+}
+
+/// Audits every turn in `schedule` and returns all soft warnings (aptitude, low fans, 3+ streak).
+pub fn audit_full_schedule(
+    schedule: &BTreeMap<String, i64>,
+    ctx: &ScheduleValidationCtx,
+) -> ScheduleAudit {
+    let cat = catalog();
+    let all_turns = collect_race_turns_with_goals(schedule, ctx.card_id);
+    let mut warnings = Vec::new();
+    let mut by_turn: BTreeMap<String, Vec<ScheduleWarning>> = BTreeMap::new();
+
+    let mut sorted_entries: Vec<(i64, i64)> = schedule
+        .iter()
+        .filter_map(|(tk, &pid)| tk.parse::<i64>().ok().map(|t| (t, pid)))
+        .collect();
+    sorted_entries.sort_by_key(|(t, _)| *t);
+
+    for (turn, pid) in sorted_entries {
+        let Some(race) = cat.schedule_race_on_turn(turn, pid) else {
+            continue;
+        };
+        let ws = compute_turn_warnings(turn, race, &all_turns, ctx);
+        if !ws.is_empty() {
+            warnings.extend(ws.iter().cloned());
+            by_turn.insert(turn.to_string(), ws);
+        }
+    }
+    let total_warnings = warnings.len();
+    ScheduleAudit {
+        warnings,
+        by_turn,
+        total_warnings,
+    }
+}
+
+/// Checks if an already-saved schedule has any clashes with the currently active trainee's
+/// required career goals (e.g. if the schedule was configured before starting the career).
+pub fn schedule_goal_clashes(schedule: &BTreeMap<String, i64>, card_id: i64) -> Vec<(i64, String)> {
+    if card_id <= 0 {
+        return Vec::new();
+    }
+    let cat = catalog();
+    let mut clashes = Vec::new();
+    let mut sorted: Vec<(i64, i64)> = schedule
+        .iter()
+        .filter_map(|(tk, &pid)| tk.parse::<i64>().ok().map(|t| (t, pid)))
+        .collect();
+    sorted.sort_by_key(|(t, _)| *t);
+    for (turn, pid) in sorted {
+        let race_name = cat
+            .schedule_race_on_turn(turn, pid)
+            .map(|r| r.name.as_str())
+            .unwrap_or("Scheduled race");
+        if let Some(msg) = career_goal_clash_reason(turn, pid, race_name, card_id) {
+            clashes.push((turn, msg));
+        }
+    }
+    clashes
+}
+
+/// Generates a verified zero-clash Mile+Dirt G1 schedule tailored to `card_id` (any of the 75
+/// trainees in `sweepy_career_goals.json`).
+///
+/// Starts from the built-in `dirt_g1` rotation, applies verified smart swaps on the T46/T70
+/// (`Japan Cup #79` ↔ `Mile Championship #78`) and T48/T72 (`Tokyo Daishoten #1027` ↔
+/// `Arima Kinen #81`) pairs whenever one turn is locked by a mandatory career goal and the
+/// paired turn is free, and removes any remaining turns that clash with mandatory career goals.
+pub fn auto_fit_mile_dirt_schedule(card_id: i64) -> BTreeMap<String, i64> {
+    let cat = catalog();
+    let mut sched: BTreeMap<String, i64> = cat
+        .schedule_presets
+        .iter()
+        .find(|p| p.slug == "dirt_g1")
+        .map(|p| p.schedule.clone())
+        .unwrap_or_default();
+
+    if card_id <= 0 || sched.is_empty() {
+        return sched;
+    }
+
+    let mut mandatory_by_turn: BTreeMap<i64, i64> = BTreeMap::new();
+    for g in cat.career_goals_for_card(card_id) {
+        if g.kind == 1 && g.cond_id > 0 && g.turn > 0 {
+            mandatory_by_turn.insert(g.turn, g.cond_id);
+        }
+    }
+    if mandatory_by_turn.is_empty() {
+        return sched;
+    }
+
+    let goal_matches = |goal_pid: i64, target_pid: i64, target_name: &str| -> bool {
+        if goal_pid == target_pid {
+            return true;
+        }
+        let name = cat.race_info(goal_pid).name;
+        !name.is_empty()
+            && name
+                .to_ascii_lowercase()
+                .contains(&target_name.to_ascii_lowercase())
+    };
+
+    // Smart Swap 1: T46 / T70 Pair (Japan Cup #79 <-> Mile Championship #78)
+    let g46 = mandatory_by_turn.get(&46).copied();
+    let g70 = mandatory_by_turn.get(&70).copied();
+    if let (None, Some(p70)) = (g46, g70) {
+        if goal_matches(p70, 79, "Japan Cup") {
+            if cat.schedule_race_on_turn(46, 78).is_some() {
+                sched.insert("46".into(), 78);
+                sched.remove("70");
+            }
+        } else if goal_matches(p70, 78, "Mile Championship") {
+            if cat.schedule_race_on_turn(46, 79).is_some() {
+                sched.insert("46".into(), 79);
+                sched.remove("70");
+            }
+        }
+    } else if let (Some(p46), None) = (g46, g70) {
+        if goal_matches(p46, 78, "Mile Championship") {
+            if cat.schedule_race_on_turn(70, 79).is_some() {
+                sched.insert("70".into(), 79);
+                sched.remove("46");
+            }
+        } else if goal_matches(p46, 79, "Japan Cup") {
+            if cat.schedule_race_on_turn(70, 78).is_some() {
+                sched.insert("70".into(), 78);
+                sched.remove("46");
+            }
+        }
+    }
+
+    // Smart Swap 2: T48 / T72 Pair (Tokyo Daishoten #1027 <-> Arima Kinen #81)
+    let g48 = mandatory_by_turn.get(&48).copied();
+    let g72 = mandatory_by_turn.get(&72).copied();
+    if let (Some(p48), None) = (g48, g72) {
+        if goal_matches(p48, 81, "Arima Kinen") {
+            if cat.schedule_race_on_turn(72, 1027).is_some() {
+                sched.insert("72".into(), 1027);
+                sched.remove("48");
+            }
+        }
+    } else if let (None, Some(p72)) = (g48, g72) {
+        if goal_matches(p72, 1027, "Tokyo Daishoten") {
+            if cat.schedule_race_on_turn(48, 81).is_some() {
+                sched.insert("48".into(), 81);
+                sched.remove("72");
+            }
+        }
+    }
+
+    // Remove any remaining clashing or unverified turns (same-race / variant IDs pass).
+    sched.retain(|tk, &mut pid| {
+        let Ok(turn) = tk.parse::<i64>() else {
+            return false;
+        };
+        let Some(race) = cat.schedule_race_on_turn(turn, pid) else {
+            return false;
+        };
+        career_goal_clash_reason(turn, pid, &race.name, card_id).is_none()
+    });
+
+    sched
+}
+
+/// Resolves the best matching built-in preset slug for an auto-fitted Mile+Dirt schedule
+/// (matching the trainee's own curated `mile_dirt_*` preset or `dirt_g1` if identical, else `"custom"`).
+pub fn matching_mile_dirt_preset_slug(card_id: i64, schedule: &BTreeMap<String, i64>) -> String {
+    let presets = effective_schedule_presets();
+    let chara_id = if card_id >= 10000 { card_id / 100 } else { card_id };
+    let curated_slug = match chara_id {
+        1006 => Some("mile_dirt_oguri"),
+        1014 => Some("mile_dirt_pasa"),
+        1015 => Some("mile_dirt_opera"),
+        1040 => Some("mile_dirt_gold_city"),
+        1026 => Some("mile_dirt_bourbon"),
+        1004 => Some("mile_dirt_maruzensky"),
+        1019 => Some("mile_dirt_digital"),
+        1034 => Some("mile_dirt_inari"),
+        1024 => Some("mile_dirt_mayano"),
+        1020 => Some("mile_dirt_seiun"),
+        _ => None,
+    };
+    if let Some(slug) = curated_slug {
+        if presets
+            .iter()
+            .any(|p| p.slug == slug && &p.schedule == schedule)
+        {
+            return slug.to_string();
+        }
+    }
+    if presets
+        .iter()
+        .any(|p| p.slug == "dirt_g1" && &p.schedule == schedule)
+    {
+        return "dirt_g1".to_string();
+    }
+    if schedule.is_empty() {
+        "none".to_string()
+    } else {
+        "custom".to_string()
+    }
+}
+
+// ── External Hot-Reloadable Schedule Presets Sidecar ─────────────────────────
+
+pub(crate) fn external_presets_path() -> std::path::PathBuf {
+    crate::paths::local_file("trackside-sweepy-presets.json")
+}
+
+fn clean_external_slug(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if (ch == '_' || ch == '-' || ch.is_whitespace()) && !prev_sep && !slug.is_empty() {
+            slug.push(if ch == '-' { '-' } else { '_' });
+            prev_sep = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    while slug.ends_with('_') || slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+fn parse_one_external_preset(
+    raw_slug: &str,
+    obj: &JsonMap<String, J>,
+    warnings: &mut Vec<String>,
+) -> Option<catalog::SchedulePreset> {
+    let cat = catalog();
+    let slug = clean_external_slug(raw_slug);
+    if slug.is_empty() || slug == "none" || slug == "custom" {
+        warnings.push(format!("Skipped external preset with invalid/reserved slug '{raw_slug}'"));
+        return None;
+    }
+    let label_raw = obj
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let label: String = if label_raw.is_empty() {
+        slug.clone()
+    } else {
+        label_raw.chars().take(64).collect()
+    };
+    let Some(smap) = obj.get("schedule").and_then(|v| v.as_object()) else {
+        warnings.push(format!("Skipped external preset '{slug}': missing 'schedule' object"));
+        return None;
+    };
+
+    let mut clean_sched = BTreeMap::new();
+    for (tk, pv) in smap {
+        let Ok(turn) = tk.trim().parse::<i64>() else {
+            warnings.push(format!("Preset '{slug}': skipped non-numeric turn '{tk}'"));
+            continue;
+        };
+        let Some(pid) = pv.as_i64().filter(|&p| p > 0) else {
+            warnings.push(format!("Preset '{slug}': skipped invalid program_id on T{turn}"));
+            continue;
+        };
+        if !(PARENT_SCHEDULE_TURN_MIN..=PARENT_SCHEDULE_TURN_MAX).contains(&turn) {
+            warnings.push(format!("Preset '{slug}': skipped out-of-range turn T{turn}"));
+            continue;
+        }
+        let is_valid = cat
+            .valid_turn_programs
+            .get(&turn)
+            .map(|set| set.contains(&pid))
+            .unwrap_or(false);
+        if !is_valid {
+            warnings.push(format!(
+                "Preset '{slug}': skipped unverified/non-G1-G3 race #{pid} on T{turn}"
+            ));
+            continue;
+        }
+        clean_sched.insert(turn.to_string(), pid);
+    }
+
+    if clean_sched.is_empty() {
+        warnings.push(format!("Skipped external preset '{slug}': no valid G1/G2/G3 races"));
+        return None;
+    }
+
+    Some(catalog::SchedulePreset {
+        slug,
+        label,
+        schedule: clean_sched,
+    })
+}
+
+/// Parses an external `trackside-sweepy-presets.json` string into validated `SchedulePreset`s
+/// plus non-fatal warning strings for any skipped/invalid entries.
+///
+/// Accepts:
+/// 1) `{ "schedule_presets": [ { "slug": "...", "label": "...", "schedule": { "23": 624 } } ] }`
+/// 2) `[ { "slug": "...", "label": "...", "schedule": { "23": 624 } } ]`
+/// 3) `{ "my_slug": { "label": "...", "schedule": { "23": 624 } } }`
+pub fn parse_external_schedule_presets_str(raw: &str) -> (Vec<catalog::SchedulePreset>, Vec<String>) {
+    let mut out: Vec<catalog::SchedulePreset> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return (out, warnings);
+    }
+    let val: J = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(e) => {
+            warnings.push(format!("Invalid JSON in trackside-sweepy-presets.json: {e}"));
+            return (out, warnings);
+        }
+    };
+
+    let push_or_replace = |list: &mut Vec<catalog::SchedulePreset>, preset: catalog::SchedulePreset| {
+        if let Some(existing) = list.iter_mut().find(|p| p.slug == preset.slug) {
+            *existing = preset;
+        } else {
+            list.push(preset);
+        }
+    };
+
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(obj) = item.as_object() {
+                let raw_slug = obj.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(p) = parse_one_external_preset(raw_slug, obj, &mut warnings) {
+                    push_or_replace(&mut out, p);
+                }
+            }
+        }
+    } else if let Some(root) = val.as_object() {
+        if let Some(arr) = root.get("schedule_presets").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    let raw_slug = obj.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(p) = parse_one_external_preset(raw_slug, obj, &mut warnings) {
+                        push_or_replace(&mut out, p);
+                    }
+                }
+            }
+        } else if let Some(map_obj) = root.get("schedule_presets").and_then(|v| v.as_object()) {
+            for (k, v) in map_obj {
+                if let Some(obj) = v.as_object() {
+                    let raw_slug = obj.get("slug").and_then(|s| s.as_str()).unwrap_or(k.as_str());
+                    if let Some(p) = parse_one_external_preset(raw_slug, obj, &mut warnings) {
+                        push_or_replace(&mut out, p);
+                    }
+                }
+            }
+        } else {
+            for (k, v) in root {
+                if let Some(obj) = v.as_object() {
+                    if obj.get("schedule").is_some() {
+                        let raw_slug = obj.get("slug").and_then(|s| s.as_str()).unwrap_or(k.as_str());
+                        if let Some(p) = parse_one_external_preset(raw_slug, obj, &mut warnings) {
+                            push_or_replace(&mut out, p);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        warnings.push("trackside-sweepy-presets.json root must be a JSON object or array".into());
+    }
+
+    (out, warnings)
+}
+
+#[derive(Default)]
+struct ExternalPresetsCache {
+    path: std::path::PathBuf,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    presets: Vec<catalog::SchedulePreset>,
+}
+
+fn load_external_schedule_presets_with_cache(
+    path: &std::path::Path,
+    cache: &mut ExternalPresetsCache,
+) -> Vec<catalog::SchedulePreset> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        if cache.stamp.is_some() || !cache.presets.is_empty() {
+            cache.path = path.to_path_buf();
+            cache.stamp = None;
+            cache.presets.clear();
+        }
+        return Vec::new();
+    };
+    let stamp = (meta.modified().ok(), meta.len());
+    if cache.path == path && cache.stamp == Some(stamp) {
+        return cache.presets.clone();
+    }
+
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let (presets, warnings) = parse_external_schedule_presets_str(&raw);
+            for w in &warnings {
+                slog(&format!("external presets: {w}"));
+            }
+            slog(&format!(
+                "Hot-loaded {} external schedule preset(s) from {}",
+                presets.len(),
+                path.display()
+            ));
+            cache.path = path.to_path_buf();
+            cache.stamp = Some(stamp);
+            cache.presets = presets.clone();
+            presets
+        }
+        Err(e) => {
+            slog(&format!(
+                "external presets: failed to read {}: {e}",
+                path.display()
+            ));
+            cache.presets.clone()
+        }
+    }
+}
+
+/// Loads optional hot-reloadable schedule presets from `trackside-sweepy-presets.json` next to
+/// `trackside.dll`, caching by `(mtime, file_len)` so steady-state checks cost a single stat call.
+pub fn load_external_schedule_presets() -> Vec<catalog::SchedulePreset> {
+    static CACHE: OnceLock<Mutex<ExternalPresetsCache>> = OnceLock::new();
+    let path = external_presets_path();
+    let mut guard = CACHE
+        .get_or_init(|| Mutex::new(ExternalPresetsCache::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    load_external_schedule_presets_with_cache(&path, &mut guard)
+}
+
+/// Merges external presets into built-in presets: matching slugs override in place, new slugs append.
+pub fn merge_schedule_presets(
+    base: &[catalog::SchedulePreset],
+    external: &[catalog::SchedulePreset],
+) -> Vec<catalog::SchedulePreset> {
+    let mut merged = base.to_vec();
+    for ext in external {
+        if let Some(existing) = merged.iter_mut().find(|p| p.slug == ext.slug) {
+            *existing = ext.clone();
+        } else {
+            merged.push(ext.clone());
+        }
+    }
+    merged
+}
+
+/// Returns built-in embedded schedule presets merged with any hot-reloaded external presets from
+/// `trackside-sweepy-presets.json`.
+pub fn effective_schedule_presets() -> Vec<catalog::SchedulePreset> {
+    let base = &catalog().schedule_presets;
+    let ext = load_external_schedule_presets();
+    if ext.is_empty() {
+        base.clone()
+    } else {
+        merge_schedule_presets(base, &ext)
     }
 }
 
@@ -321,21 +1238,21 @@ pub(crate) fn config_path() -> std::path::PathBuf {
     crate::paths::local_file("trackside-sweepy.json")
 }
 
-fn load_config() -> SweepyConfig {
-    let path = config_path();
-    let mut cfg: SweepyConfig = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default();
+fn normalize_loaded_config(mut cfg: SweepyConfig, fallback_salt: Option<&str>) -> (SweepyConfig, bool) {
     if cfg.api_url.trim().is_empty() {
         cfg.api_url = DEFAULT_API_URL.into();
     } else {
         cfg.api_url = cfg.api_url.trim().trim_end_matches('/').to_string();
     }
     cfg.api_key = cfg.api_key.trim().to_string();
+    let mut generated_salt = false;
     if cfg.account_salt.trim().len() < 32 {
-        cfg.account_salt = generate_salt();
-        save_config_async(&cfg);
+        if let Some(existing) = fallback_salt.filter(|s| s.trim().len() >= 32) {
+            cfg.account_salt = existing.to_string();
+        } else {
+            cfg.account_salt = generate_salt();
+            generated_salt = true;
+        }
     }
     cfg.mode = if cfg.mode.eq_ignore_ascii_case("parent_farmer") {
         "parent_farmer".into()
@@ -358,7 +1275,70 @@ fn load_config() -> SweepyConfig {
     } else {
         cfg.radical_factor = cfg.radical_factor.clamp(0.0, 10.0);
     }
+    (cfg, generated_salt)
+}
+
+fn load_config() -> SweepyConfig {
+    let path = config_path();
+    let raw: SweepyConfig = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default();
+    let (cfg, generated_salt) = normalize_loaded_config(raw, None);
+    if generated_salt {
+        save_config_async(&cfg);
+    }
     cfg
+}
+
+/// Reads and normalizes a `SweepyConfig` JSON file from `path`, returning an error on missing or
+/// malformed JSON so live config is never clobbered during manual editing.
+pub fn parse_config_from_path(
+    path: &std::path::Path,
+    fallback_salt: Option<&str>,
+) -> Result<SweepyConfig, String> {
+    let raw_str = std::fs::read_to_string(path)
+        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let clean_str = raw_str.trim_start_matches('\u{feff}');
+    let raw_val: J = serde_json::from_str(clean_str)
+        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))?;
+    let has_explicit_salt = raw_val
+        .get("account_salt")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().len() >= 32)
+        .unwrap_or(false);
+    let mut parsed: SweepyConfig = serde_json::from_value(raw_val)
+        .map_err(|e| format!("Invalid SweepyConfig in {}: {e}", path.display()))?;
+    if !has_explicit_salt {
+        if let Some(existing) = fallback_salt.filter(|s| s.trim().len() >= 32) {
+            parsed.account_salt = existing.to_string();
+        }
+    }
+    let (cfg, _) = normalize_loaded_config(parsed, fallback_salt);
+    Ok(cfg)
+}
+
+/// Hot-reloads `trackside-sweepy.json` from disk into live memory (zero restart / zero recompile).
+/// Returns `(reloaded_config, mode_changed)`.
+pub fn reload_config_from_disk() -> Result<(SweepyConfig, bool), String> {
+    let path = config_path();
+    let (existing_salt, old_mode) = config_lock()
+        .lock()
+        .map(|c| (c.account_salt.clone(), c.mode.clone()))
+        .unwrap_or_default();
+    let new_cfg = parse_config_from_path(&path, Some(existing_salt.as_str()))?;
+    let mode_changed = new_cfg.mode != old_mode;
+    if let Ok(mut guard) = config_lock().lock() {
+        *guard = new_cfg.clone();
+    }
+    slog(&format!(
+        "Hot-reloaded config from {} (mode={}, preset={}, races={})",
+        path.display(),
+        new_cfg.mode,
+        new_cfg.parent_config.schedule_preset,
+        new_cfg.parent_config.race_schedule.len()
+    ));
+    Ok((new_cfg, mode_changed))
 }
 
 static LAST_STATE_FOR_GUARD: OnceLock<Mutex<Option<J>>> = OnceLock::new();
@@ -553,11 +1533,28 @@ impl Default for AdviceSnap {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CandidateSnap {
+    pub key: String,
+    pub ev: f64,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DecisionMetaSnap {
+    pub source: String,
+    pub engine_tag: String,
+    pub projected_value: Option<f32>,
+    pub close_call: bool,
+    pub candidates: Vec<CandidateSnap>,
+}
+
 #[derive(Debug, Clone)]
 pub struct UiSnapshot {
     pub brain_status: String,      // "ready" | "working" | "no_key" | "error"
     pub brain_detail: String,
     pub advice: AdviceSnap,
+    pub decision_meta: DecisionMetaSnap,
     pub telemetry: TelemetrySnap,
     pub event_view: Option<EventViewSnap>,
     pub logs: VecDeque<String>,
@@ -569,9 +1566,10 @@ impl Default for UiSnapshot {
             brain_status: "working".into(),
             brain_detail: "Not checked yet".into(),
             advice: AdviceSnap::default(),
+            decision_meta: DecisionMetaSnap::default(),
             telemetry: TelemetrySnap::default(),
             event_view: None,
-            logs: VecDeque::with_capacity(24),
+            logs: VecDeque::with_capacity(64),
         }
     }
 }
@@ -603,10 +1601,26 @@ fn ui_lock() -> &'static Mutex<UiSnapshot> {
 fn push_log(msg: String) {
     slog(&msg);
     if let Ok(mut u) = ui_lock().lock() {
-        if u.logs.len() >= 20 {
+        if u.logs.len() >= 60 {
             u.logs.pop_front();
         }
         u.logs.push_back(msg);
+    }
+}
+
+pub fn recent_logs(max: usize) -> Vec<String> {
+    ui_lock()
+        .lock()
+        .map(|u| {
+            let skip = u.logs.len().saturating_sub(max);
+            u.logs.iter().skip(skip).cloned().collect()
+        })
+        .unwrap_or_default()
+}
+
+fn set_decision_meta(meta: DecisionMetaSnap) {
+    if let Ok(mut u) = ui_lock().lock() {
+        u.decision_meta = meta;
     }
 }
 
@@ -694,8 +1708,13 @@ fn send_cmd(msg: EngineMsg) {
 
 /// Called from `boot.rs` once Trackside finishes starting.
 pub fn init() {
-    let _ = config_lock();
+    let cfg = get_config();
     let _ = ensure_engine();
+    web_ui::ensure_started();
+    if cfg.enabled && cfg.auto_open_popout {
+        // Defer launching Edge/Chrome until Unity finishes D3D11 init so startup never stalls.
+        web_ui::open_popout_window_deferred();
+    }
     send_cmd(EngineMsg::CheckBrain);
 }
 
@@ -1048,6 +2067,16 @@ impl EngineState {
 
     fn spawn_check_brain(&self) {
         let cfg = get_config();
+        // Offline local engines (NN + MCTS / Local EV) need zero remote HTTP calls on boot!
+        if cfg.brain_engine == "nn_ev" || cfg.brain_engine == "local_ev" {
+            let label = if cfg.brain_engine == "nn_ev" {
+                "Local NN ready"
+            } else {
+                "Local EV ready"
+            };
+            set_brain_status("ready", label);
+            return;
+        }
         if cfg.api_key.trim().is_empty() {
             set_brain_status("no_key", "No API key (click Get Free Key)");
             return;
@@ -1139,6 +2168,7 @@ impl EngineState {
             }
             if let Some(rc) = headers.get("result_code").and_then(|x| x.as_i64()) {
                 if rc != 1 {
+                    self.pending_skill_buy_req = false;
                     return;
                 }
             }
@@ -1162,8 +2192,18 @@ impl EngineState {
         let mut is_skill_buy_resp = false;
         if self.pending_skill_buy_req {
             self.pending_skill_buy_req = false;
-            if inc_chara_pre.is_some() && !has_wrapper {
-                is_skill_buy_resp = true;
+            if let (Some(inc), Some(prev)) = (inc_chara_pre, prev_chara.as_ref()) {
+                let signal_count = CAREER_SIGNAL_KEYS
+                    .iter()
+                    .filter(|&&k| data_block.contains_key(k))
+                    .count();
+                if !has_wrapper
+                    && signal_count == 1
+                    && data_block.contains_key("chara_info")
+                    && j_i64(inc.get("turn")) == j_i64(prev.get("turn"))
+                {
+                    is_skill_buy_resp = true;
+                }
             }
         } else if !has_wrapper {
             if let (Some(inc), Some(prev)) = (inc_chara_pre, prev_chara.as_ref()) {
@@ -1517,13 +2557,14 @@ impl EngineState {
             .ok()
             .and_then(|u| u.telemetry.pace_checkpoint.clone());
         if let Some(cp) = cp_opt {
+            let cfg = get_config();
             let is_milestone = matches!(cur_turn, 21 | 24 | 30 | 36 | 48 | 60 | 72);
-            let is_door_pause_turn = cp.verdict == "restart"
+            let is_door_pause_turn = cfg.mode != "parent_farmer"
+                && cp.verdict == "restart"
                 && ((21..=25).contains(&cur_turn) || matches!(cur_turn, 36 | 48 | 60));
             if (is_milestone || is_door_pause_turn) && self.last_logged_pace_cp < cur_turn {
                 self.last_logged_pace_cp = cur_turn;
                 push_log(format!("T{cur_turn} PACE: {} — {}", cp.headline, cp.detail));
-                let cfg = get_config();
                 if is_door_pause_turn && autoplay::is_enabled() {
                     if cfg.auto_loop_careers && cfg.auto_retire_on_brick {
                         autoplay::start_retire_and_restart(&cp.headline);
@@ -1744,7 +2785,9 @@ impl EngineState {
         ];
         let cfg_now = get_config();
         let state_val = J::Object(self.state.clone());
-        // Preserve last valid Home-board NN V(s) reading across empty `(+0)` event/transition packets
+        // Preserve last valid Home-board pace reading across empty `(+0)` event/transition packets
+        // (only when the mode hasn't toggled between `parent_farmer` and `scoremaxxer`).
+        let is_parent_mode = cfg_now.mode == "parent_farmer";
         let prev_pace = ui_lock()
             .lock()
             .ok()
@@ -1754,10 +2797,19 @@ impl EngineState {
                 } else {
                     None
                 }
-            });
-        let pace_checkpoint = nn_ev::evaluate_nn_run_pace(&state_val, self.scenario_id, turn_val, &cfg_now)
-            .or(prev_pace)
-            .or_else(|| gemini::evaluate_run_pace(turn_val, stats_arr, &cfg_now.strategy_coach.blueprint));
+            })
+            .filter(|cp| (cp.verdict == "parent") == is_parent_mode);
+        let pace_checkpoint = if is_parent_mode {
+            nn_ev::evaluate_nn_run_pace(&state_val, self.scenario_id, turn_val, &cfg_now)
+                .or(prev_pace)
+                .or_else(|| nn_ev::evaluate_parent_run_pace(&state_val, turn_val, None))
+        } else {
+            nn_ev::evaluate_nn_run_pace(&state_val, self.scenario_id, turn_val, &cfg_now)
+                .or(prev_pace)
+                .or_else(|| {
+                    gemini::evaluate_run_pace(turn_val, stats_arr, &cfg_now.strategy_coach.blueprint)
+                })
+        };
 
         let snap = TelemetrySnap {
             active: true,
@@ -2418,17 +3470,58 @@ fn run_decide_worker(
         ..
     } = &adv.action
     {
-        if *pid > 0 && !*mandatory {
+        if *pid > 0 {
             if let Ok(mut ar) = shared_advised.lock() {
                 *ar = Some(AdvisedRace {
                     turn,
                     program_id: *pid,
-                    mandatory: false,
+                    mandatory: *mandatory,
                     target_rank: *clock_limit as i32,
                 });
             }
+            maybe_trigger_pre_long_recovery_buy(&state_snapshot, turn, *pid, op, &cfg_now);
         }
     }
+    let meta = if let Some(ref ld) = local_decision {
+        let src = if was_override {
+            "Strategy Coach Override".to_string()
+        } else if ld.engine_tag.contains("mcts") {
+            "NN + MCTS".to_string()
+        } else if cfg_start.brain_engine == "nn_ev" {
+            "Trained NN".to_string()
+        } else {
+            "Local EV".to_string()
+        };
+        DecisionMetaSnap {
+            source: src,
+            engine_tag: ld.engine_tag.clone(),
+            projected_value: ld.projected_value,
+            close_call: ld.close_call,
+            candidates: ld
+                .candidates
+                .iter()
+                .take(8)
+                .map(|c| CandidateSnap {
+                    key: c.key.clone(),
+                    ev: c.ev,
+                    summary: c.summary.clone(),
+                })
+                .collect(),
+        }
+    } else {
+        DecisionMetaSnap {
+            source: if was_override {
+                "Strategy Coach Override".into()
+            } else {
+                "Sweepy Server".into()
+            },
+            engine_tag: cfg_start.brain_engine.clone(),
+            projected_value: None,
+            close_call: false,
+            candidates: Vec::new(),
+        }
+    };
+    set_decision_meta(meta);
     let log_line = if adv.subline.is_empty() {
         format!("T{turn}: {}", adv.headline)
     } else {
@@ -2437,6 +3530,158 @@ fn run_decide_worker(
     set_advice(adv);
     set_brain_status("ready", format!("T{turn} OK"));
     push_log(log_line);
+}
+
+const SWINGING_MAESTRO_SKILL_ID: i32 = 200351;
+const CORNER_RECOVERY_SKILL_ID: i32 = 200352;
+const CORNER_RECOVERY_GROUP_ID: i32 = 20035;
+const CORNER_RECOVERY_BASE_SP: i32 = 170;
+const FAST_LEARNER_EFFECT_ID: i64 = 7;
+const LONG_RACE_MIN_DISTANCE: i64 = 2500;
+
+fn pre_long_effective_cost(base_cost: i32, hint_level: i32, fast_learner: bool) -> i32 {
+    const HINT_DISCOUNTS: [f64; 6] = [0.0, 0.10, 0.20, 0.30, 0.35, 0.40];
+    let lvl = hint_level.clamp(0, 5) as usize;
+    let mut discount = HINT_DISCOUNTS[lvl];
+    if fast_learner {
+        discount += 0.10;
+    }
+    let mult = (1.0 - discount).max(0.0);
+    ((base_cost as f64) * mult + 1e-9).floor().max(0.0) as i32
+}
+
+/// Pure helper: right before a Long race (`>= 2500m`) in Parent Farmer mode, decide whether to
+/// auto-buy Swinging Maestro (`200351`) — with prerequisite Corner Recovery ○ (`200352`) if needed
+/// — or fall back to Corner Recovery ○ (`200352`) if Maestro hasn't popped yet or SP is short.
+pub(crate) fn plan_pre_long_recovery_skills(state: &J) -> Option<(Vec<i32>, String)> {
+    let ci = state.get("chara_info")?;
+    let sp = j_i64(ci.get("skill_point")) as i32;
+    if sp <= 0 {
+        return None;
+    }
+    let mut owned = std::collections::HashSet::<i32>::new();
+    if let Some(arr) = ci.get("skill_array").and_then(|v| v.as_array()) {
+        for s in arr {
+            let sid = j_i64(s.get("skill_id")) as i32;
+            if sid > 0 {
+                owned.insert(sid);
+            }
+        }
+    }
+    if owned.contains(&SWINGING_MAESTRO_SKILL_ID) {
+        return None;
+    }
+    let has_corner = owned.contains(&CORNER_RECOVERY_SKILL_ID);
+    let fast_learner = ci
+        .get("chara_effect_id_array")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().any(|x| j_i64(Some(x)) == FAST_LEARNER_EFFECT_ID))
+        .unwrap_or(false);
+
+    let mut maestro_tip_lv: Option<i32> = None;
+    let mut corner_tip_lv: Option<i32> = None;
+    if let Some(tips) = ci.get("skill_tips_array").and_then(|v| v.as_array()) {
+        for t in tips {
+            let gid = j_i64(t.get("group_id")) as i32;
+            if gid != CORNER_RECOVERY_GROUP_ID {
+                continue;
+            }
+            let rarity = j_i64(t.get("rarity")) as i32;
+            let lv = j_i64(t.get("level")) as i32;
+            if rarity == 2 {
+                maestro_tip_lv = Some(maestro_tip_lv.map_or(lv, |p| p.max(lv)));
+            } else if rarity == 1 {
+                corner_tip_lv = Some(corner_tip_lv.map_or(lv, |p| p.max(lv)));
+            }
+        }
+    }
+
+    let corner_cost = pre_long_effective_cost(
+        CORNER_RECOVERY_BASE_SP,
+        corner_tip_lv.unwrap_or(0),
+        fast_learner,
+    );
+    if let Some(m_lv) = maestro_tip_lv {
+        let maestro_cost = pre_long_effective_cost(CORNER_RECOVERY_BASE_SP, m_lv, fast_learner);
+        if has_corner {
+            if sp >= maestro_cost {
+                return Some((vec![SWINGING_MAESTRO_SKILL_ID], "Swinging Maestro".into()));
+            }
+            return None;
+        }
+        if sp >= corner_cost + maestro_cost {
+            return Some((
+                vec![CORNER_RECOVERY_SKILL_ID, SWINGING_MAESTRO_SKILL_ID],
+                "Corner Recovery ○ + Swinging Maestro".into(),
+            ));
+        }
+        if sp >= corner_cost {
+            return Some((
+                vec![CORNER_RECOVERY_SKILL_ID],
+                "Corner Recovery ○ (SP short for Maestro)".into(),
+            ));
+        }
+        return None;
+    }
+
+    // No Maestro hint yet: fall back to Corner Recovery ○ if hinted & unowned.
+    if !has_corner && corner_tip_lv.is_some() && sp >= corner_cost {
+        return Some((vec![CORNER_RECOVERY_SKILL_ID], "Corner Recovery ○".into()));
+    }
+    None
+}
+
+static LAST_PRE_LONG_BUY: OnceLock<Mutex<(i64, i64)>> = OnceLock::new();
+
+fn maybe_trigger_pre_long_recovery_buy(
+    state: &J,
+    turn: i64,
+    program_id: i64,
+    op: &str,
+    cfg: &SweepyConfig,
+) {
+    if cfg.mode != "parent_farmer"
+        || !cfg.parent_config.auto_buy_pre_long_recovery
+        || !autoplay::is_enabled()
+        || autoplay::has_active_loop_task()
+        || op == "race_resume_macro"
+        || program_id <= 0
+    {
+        return;
+    }
+    let playing_state = state
+        .get("chara_info")
+        .map(|c| j_i64(c.get("playing_state")))
+        .unwrap_or(0);
+    if playing_state != 1 {
+        return;
+    }
+    let info = catalog().race_info(program_id);
+    if info.distance < LONG_RACE_MIN_DISTANCE {
+        return;
+    }
+    let sm_cid = state
+        .get("chara_info")
+        .map(|c| j_i64(c.get("single_mode_chara_id")))
+        .unwrap_or(0);
+    let key = (sm_cid, turn);
+    {
+        let mut g = LAST_PRE_LONG_BUY
+            .get_or_init(|| Mutex::new((0, 0)))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *g == key {
+            return;
+        }
+        if let Some((picks, label)) = plan_pre_long_recovery_skills(state) {
+            *g = key;
+            autoplay::start_targeted_skill_buy(picks, label.clone());
+            push_log(format!(
+                "T{turn}: Pre-Long ({} {}m) — auto-buying {label}",
+                info.name, info.distance
+            ));
+        }
+    }
 }
 
 /// Check whether a scheduled race in `parent_config.race_schedule` should actually run on `turn`,
@@ -2477,16 +3722,13 @@ pub(crate) fn scheduled_race_for_turn(
 
     let info = catalog().race_info(pid);
 
-    // Aptitude Guard: skip forced race if surface or distance aptitude is C or worse (< 6 = B)
+    // Aptitude Guard: allow Dirt >= D (4); Turf/Distance >= C (5) in parent_farmer, >= B (6) in Ace.
     let chara = state.get("chara_info");
     let turf_apt = j_i64(chara.and_then(|c| c.get("proper_ground_turf")));
     let dirt_apt = j_i64(chara.and_then(|c| c.get("proper_ground_dirt")));
     if (turf_apt > 0 || dirt_apt > 0) && info.distance > 0 {
-        let ground_apt = if info.ground.eq_ignore_ascii_case("Dirt") {
-            dirt_apt
-        } else {
-            turf_apt
-        };
+        let is_dirt = info.ground.eq_ignore_ascii_case("Dirt");
+        let ground_apt = if is_dirt { dirt_apt } else { turf_apt };
         let dist_apt = if info.distance <= 1400 {
             j_i64(chara.and_then(|c| c.get("proper_distance_short")))
         } else if info.distance <= 1800 {
@@ -2496,9 +3738,11 @@ pub(crate) fn scheduled_race_for_turn(
         } else {
             j_i64(chara.and_then(|c| c.get("proper_distance_long")))
         };
-        if ground_apt < 6 || dist_apt < 6 {
+        let min_dist_apt = if cfg.mode == "parent_farmer" { 5 } else { 6 };
+        let min_ground_apt = if is_dirt { 4 } else { min_dist_apt };
+        if ground_apt < min_ground_apt || dist_apt < min_dist_apt {
             return Err(format!(
-                "Skip [SCHED] {} ({}m {}): aptitude < B (ground={ground_apt}, dist={dist_apt})",
+                "Skip [SCHED] {} ({}m {}): aptitude too low (ground={ground_apt}/{min_ground_apt}, dist={dist_apt}/{min_dist_apt})",
                 info.name, info.distance, info.ground
             ));
         }
@@ -2699,8 +3943,8 @@ pub(crate) fn summarize_training_row(row: Option<&J>) -> String {
 }
 
 fn active_goddess_in_state(state: &J) -> &'static str {
-    if let Some(arr) = state
-        .get("venus_data_set")
+    let venus = state.get("venus_data_set");
+    if let Some(arr) = venus
         .and_then(|v| v.get("venus_spirit_active_effect_info_array"))
         .and_then(|a| a.as_array())
     {
@@ -2708,6 +3952,26 @@ fn active_goddess_in_state(state: &J) -> &'static str {
             let gid = j_i64(eff.get("chara_id"));
             if matches!(gid, 9040..=9042) {
                 return goddess_label(gid);
+            }
+        }
+    }
+    // Before activating `/spirit_use`, `active_effect_info_array` is empty — read the ready apex (`spirit_num == 15`)!
+    if let Some(arr) = venus
+        .and_then(|v| v.get("spirit_info_array"))
+        .and_then(|a| a.as_array())
+    {
+        for sp in arr {
+            if j_i64(sp.get("spirit_num")) == 15 {
+                let sid = j_i64(sp.get("spirit_id"));
+                let gid = match sid {
+                    9040 | 1..=8 => 9040,
+                    9041 | 9..=16 => 9041,
+                    9042 | 17..=24 => 9042,
+                    _ => 0,
+                };
+                if gid > 0 {
+                    return goddess_label(gid);
+                }
             }
         }
     }
@@ -2967,7 +4231,8 @@ pub fn format_decision(decision: &J, state: &J, burn_clocks: bool) -> AdviceSnap
                 .and_then(|a| a.as_array())
                 .and_then(|a| a.first());
             let choice_count = ev.map(|e| event_choices(e).len()).unwrap_or(2);
-            let sid = ev.map(|e| j_i64(e.get("story_id"))).unwrap_or(0);
+            let raw_sid = ev.map(|e| j_i64(e.get("story_id"))).unwrap_or(0);
+            let sid = if raw_sid == 400_005_430 { 400_005_105 } else { raw_sid };
             let ev_name = if sid > 0 {
                 catalog().story_name(sid)
             } else {
@@ -3316,6 +4581,19 @@ mod tests {
         assert!(cat.parent_events.len() > 500);
         assert!(cat.skill_name(200012).contains("Right-Handed"));
         let ev = cat.lookup_event_for_story(809001004, &[30021]).expect("override");
+        assert!(ev.title.len() > 0);
+        // Active Goddess label resolves ready apex from spirit_info_array spirit_num==15
+        let st_rdy = json!({
+            "venus_data_set": {
+                "venus_spirit_active_effect_info_array": [],
+                "spirit_info_array": [
+                    {"spirit_num": 15, "spirit_id": 9040}
+                ]
+            }
+        });
+        assert_eq!(active_goddess_in_state(&st_rdy), goddess_label(9040));
+        // 400005430 canonicalizes to 400005105 story title
+        assert_eq!(cat.story_name(400_005_430), cat.story_name(400_005_105));
         assert!(ev.choices[0].summary.contains("WIT +5"));
     }
 
@@ -3371,5 +4649,457 @@ mod tests {
         cfg.force_schedule_in_scoremaxxer = false;
         let keep_off = apply_scoremaxxer_schedule_override(train, &state, 46, &cfg);
         assert!(matches!(keep_off.action, AdviceAction::Training { .. }));
+    }
+
+    #[test]
+    fn schedule_validation_hard_blocks_invalid_picks_and_goal_clashes() {
+        let empty = BTreeMap::new();
+        let ctx_sw = ScheduleValidationCtx {
+            card_id: 100101, // Special Week (T12 Debut, T27 Kisaragi Sho, T34 Derby #166, T44 Kikuka Sho #168, T70 Japan Cup #79, T72 Arima #81)
+            current_turn: 20,
+            current_fans: Some(30_000),
+            aptitudes: [7, 1, 2, 5, 7, 7], // Turf A, Dirt G, Spr F, Mile C, Med A, Long A
+            mode_parent: true,
+        };
+
+        // 1) Debut (T12) and Finals (T73+) are hard-blocked
+        let err_debut = validate_schedule_pick(12, 1069, &empty, &ctx_sw).unwrap_err();
+        assert!(err_debut.contains("Debut"), "unexpected debut err: {err_debut}");
+        let err_finals = validate_schedule_pick(73, 81, &empty, &ctx_sw).unwrap_err();
+        assert!(err_finals.contains("Finals"), "unexpected finals err: {err_finals}");
+
+        // 2) Turn with zero G1/G2/G3 races (T28 was OP-only and pruned!) is hard-blocked
+        let err_t28 = validate_schedule_pick(28, 163, &empty, &ctx_sw).unwrap_err();
+        assert!(err_t28.contains("No verified G1/G2/G3"), "unexpected t28 err: {err_t28}");
+
+        // 3) Valid G1 race on the WRONG turn (Satsuki Sho #163 runs on T31, not T34) is hard-blocked
+        let err_wrong_turn = validate_schedule_pick(34, 163, &empty, &ctx_sw).unwrap_err();
+        assert!(err_wrong_turn.contains("does not run on T34"), "unexpected wrong-turn err: {err_wrong_turn}");
+        assert!(err_wrong_turn.contains("T31"), "should tell user actual turn: {err_wrong_turn}");
+
+        // 4) Non-G1/G2/G3 race (Debut #1069) on a valid turn is hard-blocked
+        let err_non_g = validate_schedule_pick(31, 1069, &empty, &ctx_sw).unwrap_err();
+        assert!(err_non_g.contains("G1/G2/G3"), "unexpected non-graded err: {err_non_g}");
+
+        // 5) Career goal clash: Special Week's T34 goal is Derby (#166), so Japanese Oaks (#165) MUST be blocked!
+        let err_clash = validate_schedule_pick(34, 165, &empty, &ctx_sw).unwrap_err();
+        assert!(err_clash.contains("Special Week"), "should name trainee: {err_clash}");
+        assert!(err_clash.contains("Tokyo Yushun"), "should name goal race: {err_clash}");
+        assert!(err_clash.contains("Japanese Oaks"), "should name conflicting pick: {err_clash}");
+
+        // Picking the exact same race as the goal (Derby #166 on T34) is allowed
+        assert!(validate_schedule_pick(34, 166, &empty, &ctx_sw).is_ok());
+
+        // Character-specific goal variant (Narita Brian #101601 has Arima Kinen #1089 on T48; standard #81 is the same race!)
+        let ctx_nb = ScheduleValidationCtx {
+            card_id: 101601,
+            current_turn: 20,
+            current_fans: Some(50_000),
+            aptitudes: [7, 1, 2, 6, 7, 7],
+            mode_parent: true,
+        };
+        assert!(validate_schedule_pick(48, 81, &empty, &ctx_nb).is_ok());
+        // But Tokyo Daishoten (#1027) on T48 DOES clash with Narita Brian's Arima Kinen!
+        assert!(validate_schedule_pick(48, 1027, &empty, &ctx_nb).is_err());
+
+        // 6) Duplicate turn in bulk schedule validation is hard-blocked
+        let dup_err = validate_schedule_entries(&[(31, 163), (31, 162)], &ScheduleValidationCtx::default())
+            .unwrap_err();
+        assert!(dup_err.contains("Duplicate race on T31"), "unexpected dup err: {dup_err}");
+    }
+
+    #[test]
+    fn schedule_validation_soft_warnings_allow_pick_and_explain_risks() {
+        let mut sched = BTreeMap::new();
+        sched.insert("45".into(), 77); // Queen Elizabeth II Cup (G1)
+        sched.insert("46".into(), 79); // Japan Cup (G1)
+
+        // Special Week has mandatory Kikuka Sho on T44!
+        // Adding T45 + T46 forms a 3-race streak T44-T46 with her career goal!
+        let ctx = ScheduleValidationCtx {
+            card_id: 100101,
+            current_turn: 20,
+            current_fans: Some(2_100), // Too low for Japan Cup (25,000) / Tokyo Daishoten (25,000)
+            aptitudes: [7, 3, 2, 5, 7, 7], // Turf A, Dirt E (3), Sprint F (2), Mile C (5), Med A, Long A
+            mode_parent: false, // Scoremaxxer requires Turf/Dist >= B (6)
+        };
+
+        // 1) Low Dirt aptitude (E) + low fans on Tokyo Daishoten (#1027 on T48) -> allowed with BOTH warnings!
+        let warns_dirt = validate_schedule_pick(48, 1027, &sched, &ctx)
+            .expect("poor aptitude & low fans should warn, not block");
+        assert!(warns_dirt.iter().any(|w| w.kind == "aptitude" && w.message.contains("Dirt") && w.message.contains("(E")));
+        assert!(warns_dirt.iter().any(|w| w.kind == "fans" && w.message.contains("2,100")));
+
+        // 2) Full audit detects the 3-race streak T44-T46 (T44 Kikuka Sho goal + T45 + T46)
+        let audit = audit_full_schedule(&sched, &ctx);
+        assert!(
+            audit
+                .warnings
+                .iter()
+                .any(|w| w.kind == "streak" && w.message.contains("3 races in a row (T44–T46)")),
+            "expected T44-T46 streak warning, got: {:?}",
+            audit.warnings
+        );
+        assert!(audit.by_turn.contains_key("45"));
+        assert!(audit.by_turn.contains_key("46"));
+
+        // 3) Mile C (5): warns in Scoremaxxer (needs B+), does NOT warn in Parent Farmer (allows C+)
+        let warns_mile_score = validate_schedule_pick(33, 164, &BTreeMap::new(), &ctx)
+            .expect("low distance apt warns");
+        assert!(warns_mile_score.iter().any(|w| w.kind == "aptitude" && w.message.contains("Mile")));
+        let mut ctx_parent = ctx.clone();
+        ctx_parent.mode_parent = true;
+        let warns_mile_parent = validate_schedule_pick(33, 164, &BTreeMap::new(), &ctx_parent)
+            .expect("mile C ok in parent mode");
+        assert!(!warns_mile_parent.iter().any(|w| w.kind == "aptitude"));
+    }
+
+    #[test]
+    fn custom_presets_backwards_compat_and_slug_normalization() {
+        // Old trackside-sweepy.json without `custom_presets` must deserialize cleanly!
+        let old_json = r#"{"filter_masks":[16383],"race_schedule":{"31":163},"schedule_preset":"custom","filter_preset":"all","target_skills":[],"event_locks":{}}"#;
+        let parsed: ParentConfig = serde_json::from_str(old_json).expect("backwards compat");
+        assert!(parsed.custom_presets.is_empty());
+        assert_eq!(parsed.race_schedule.get("31"), Some(&163));
+
+        // Reserved/built-in slugs get prefixed safely
+        assert_eq!(normalize_preset_slug("My Turf Route!"), "my_turf_route");
+        assert_eq!(normalize_preset_slug("none"), "user_none");
+        assert_eq!(normalize_preset_slug("turf_med_long"), "user_turf_med_long");
+        assert_eq!(normalize_preset_slug("   "), "");
+
+        // Normalization keeps valid custom presets and strips invalid/non-G1-G3 entries inside them
+        let mut cfg = ParentConfig::default();
+        let mut sched = BTreeMap::new();
+        sched.insert("31".into(), 163); // valid Satsuki Sho G1
+        sched.insert("12".into(), 1069); // invalid Debut turn -> dropped
+        cfg.custom_presets.insert(
+            "My Route".into(),
+            CustomSchedulePreset {
+                label: "My Route".into(),
+                schedule: sched,
+            },
+        );
+        let norm = normalize_parent_config(&cfg);
+        let saved = norm.custom_presets.get("my_route").expect("normalized slug");
+        assert_eq!(saved.label, "My Route");
+        assert_eq!(saved.schedule.len(), 1);
+        assert_eq!(saved.schedule.get("31"), Some(&163));
+    }
+
+    #[test]
+    fn curated_mile_dirt_presets_exist_and_have_zero_goal_clashes() {
+        let cat = catalog();
+        let expected: &[(&str, i64, usize)] = &[
+            ("mile_dirt_oguri", 100601, 22),
+            ("mile_dirt_pasa", 101401, 22),
+            ("mile_dirt_opera", 101501, 21),
+            ("mile_dirt_gold_city", 104001, 20),
+            ("mile_dirt_bourbon", 102602, 23),
+            ("mile_dirt_maruzensky", 100401, 23),
+            ("mile_dirt_digital", 101901, 23),
+            ("mile_dirt_inari", 103401, 22),
+            ("mile_dirt_mayano", 102401, 21),
+        ];
+
+        for &(slug, card_id, expected_count) in expected {
+            let preset = cat
+                .schedule_presets
+                .iter()
+                .find(|p| p.slug == slug)
+                .unwrap_or_else(|| panic!("missing built-in preset '{slug}'"));
+            assert_eq!(
+                preset.schedule.len(),
+                expected_count,
+                "unexpected race count for preset '{slug}'"
+            );
+            for (tk, &pid) in &preset.schedule {
+                let turn: i64 = tk.parse().expect("numeric turn");
+                assert!(
+                    cat.schedule_race_on_turn(turn, pid).is_some(),
+                    "preset '{slug}' has invalid/non-G1-G3 race ({turn}, {pid})"
+                );
+            }
+            let clashes = schedule_goal_clashes(&preset.schedule, card_id);
+            assert!(
+                clashes.is_empty(),
+                "preset '{slug}' has career-goal clashes for card {card_id}: {clashes:?}"
+            );
+            // Must match universal auto_fit_mile_dirt_schedule output identically!
+            let auto_fitted = auto_fit_mile_dirt_schedule(card_id);
+            assert_eq!(
+                preset.schedule, auto_fitted,
+                "preset '{slug}' diverged from auto_fit_mile_dirt_schedule({card_id})"
+            );
+            assert_eq!(
+                matching_mile_dirt_preset_slug(card_id, &auto_fitted),
+                slug
+            );
+        }
+
+        // Mayano Top Gun alt costume (102402) matches mile_dirt_mayano with 0 clashes and drops T48/T54/T60
+        let my = auto_fit_mile_dirt_schedule(102402);
+        assert_eq!(my.len(), 21);
+        assert!(!my.contains_key("48"));
+        assert!(!my.contains_key("54"));
+        assert!(!my.contains_key("60"));
+        assert_eq!(my.get("46"), Some(&79));
+        assert_eq!(my.get("70"), Some(&78));
+        assert_eq!(matching_mile_dirt_preset_slug(102402, &my), "mile_dirt_mayano");
+
+        // Spot-check key smart swaps:
+        // Gold City: double swap T46 -> Mile CS (#78) + T72 -> Tokyo Daishoten (#1027)
+        let gc = auto_fit_mile_dirt_schedule(104001);
+        assert_eq!(gc.get("46"), Some(&78));
+        assert!(!gc.contains_key("70"));
+        assert_eq!(gc.get("72"), Some(&1027));
+        assert!(!gc.contains_key("48"));
+
+        // Oguri Cap: T70 -> Japan Cup (#79), T46 removed (mandatory Mile CS)
+        let og = auto_fit_mile_dirt_schedule(100601);
+        assert_eq!(og.get("70"), Some(&79));
+        assert!(!og.contains_key("46"));
+
+        // Maruzensky: T72 -> Tokyo Daishoten (#1027), T48 removed (mandatory Arima Kinen)
+        let mz = auto_fit_mile_dirt_schedule(100401);
+        assert_eq!(mz.get("72"), Some(&1027));
+        assert!(!mz.contains_key("48"));
+    }
+
+    #[test]
+    fn external_schedule_presets_hot_reload_override_and_reject_invalid_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "trackside_ext_presets_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("trackside-sweepy-presets.json");
+
+        // 1) Initial file: adds a new preset + overrides built-in `turf_med_long` + mixes invalid entries
+        let v1 = r#"{
+            "schedule_presets": [
+                {
+                    "slug": "my_live_route",
+                    "label": "My Live Route",
+                    "schedule": {
+                        "31": 163,
+                        "34": 166,
+                        "12": 1069,
+                        "34_bad": 166,
+                        "70": 999999
+                    }
+                },
+                {
+                    "slug": "turf_med_long",
+                    "label": "Overridden Turf Med/Long (2)",
+                    "schedule": { "46": 79, "72": 81 }
+                },
+                {
+                    "slug": "all_invalid",
+                    "label": "Should Be Skipped",
+                    "schedule": { "12": 1069, "73": 81 }
+                },
+                {
+                    "slug": "none",
+                    "label": "Reserved Slug",
+                    "schedule": { "31": 163 }
+                }
+            ]
+        }"#;
+        std::fs::write(&path, v1).expect("write v1");
+
+        let mut cache = ExternalPresetsCache::default();
+        let ext1 = load_external_schedule_presets_with_cache(&path, &mut cache);
+        assert_eq!(ext1.len(), 2, "only valid presets should load");
+        let added = ext1.iter().find(|p| p.slug == "my_live_route").expect("added preset");
+        assert_eq!(added.schedule.len(), 2, "invalid turns/pids must be stripped");
+        assert_eq!(added.schedule.get("31"), Some(&163));
+        assert_eq!(added.schedule.get("34"), Some(&166));
+        assert!(!added.schedule.contains_key("12"));
+        assert!(!added.schedule.contains_key("70"));
+
+        let merged1 = merge_schedule_presets(&catalog().schedule_presets, &ext1);
+        let overridden = merged1.iter().find(|p| p.slug == "turf_med_long").expect("overridden");
+        assert_eq!(overridden.label, "Overridden Turf Med/Long (2)");
+        assert_eq!(overridden.schedule.len(), 2);
+        assert!(merged1.iter().any(|p| p.slug == "my_live_route"));
+
+        // 2) Modify file on disk (different length/content) -> hot-reloads immediately without recompile!
+        let v2 = r#"{
+            "my_map_route": {
+                "label": "Map Format Hot Reload",
+                "schedule": { "23": 624, "52": 1, "60": 1022 }
+            }
+        }"#;
+        std::fs::write(&path, v2).expect("write v2");
+        let ext2 = load_external_schedule_presets_with_cache(&path, &mut cache);
+        assert_eq!(ext2.len(), 1);
+        assert_eq!(ext2[0].slug, "my_map_route");
+        assert_eq!(ext2[0].label, "Map Format Hot Reload");
+        assert_eq!(ext2[0].schedule.len(), 3);
+
+        // 3) Plain array format + malformed JSON safety check
+        let (arr_p, arr_w) = parse_external_schedule_presets_str(
+            r#"[{"slug":"arr_test","label":"Array Preset","schedule":{"31":163,"28":163}}]"#,
+        );
+        assert_eq!(arr_p.len(), 1);
+        assert_eq!(arr_p[0].schedule.len(), 1);
+        assert!(!arr_w.is_empty(), "invalid T28 race should emit warning");
+
+        let (bad_p, bad_w) = parse_external_schedule_presets_str("{ not valid json");
+        assert!(bad_p.is_empty());
+        assert!(!bad_w.is_empty());
+
+        // 4) Config hot-reload parser preserves salt and rejects broken JSON
+        let cfg_file = dir.join("trackside-sweepy.json");
+        std::fs::write(
+            &cfg_file,
+            r#"{"mode":"parent_farmer","search_rollouts":1024,"parent_config":{"schedule_preset":"custom","race_schedule":{"31":163,"12":1069}}}"#,
+        )
+        .expect("write cfg");
+        let reloaded = parse_config_from_path(&cfg_file, Some("0123456789abcdef0123456789abcdef"))
+            .expect("parse config");
+        assert_eq!(reloaded.mode, "parent_farmer");
+        assert_eq!(reloaded.search_rollouts, 1024);
+        assert_eq!(reloaded.account_salt, "0123456789abcdef0123456789abcdef");
+        assert_eq!(reloaded.parent_config.race_schedule.len(), 1);
+        assert_eq!(reloaded.parent_config.race_schedule.get("31"), Some(&163));
+
+        std::fs::write(&cfg_file, "{ broken").expect("write broken");
+        assert!(parse_config_from_path(&cfg_file, None).is_err());
+
+        // Deleting external presets file clears cache cleanly
+        let _ = std::fs::remove_file(&path);
+        let ext3 = load_external_schedule_presets_with_cache(&path, &mut cache);
+        assert!(ext3.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_fit_mile_dirt_zero_clashes_across_all_75_trainees() {
+        let cat = catalog();
+        assert_eq!(
+            cat.career_goals.len(),
+            75,
+            "expected all 75 trainees in sweepy_career_goals.json"
+        );
+        for &chara_id in cat.career_goals.keys() {
+            let card_id = chara_id * 100 + 1;
+            let fitted = auto_fit_mile_dirt_schedule(card_id);
+            assert!(
+                !fitted.is_empty(),
+                "empty schedule for chara {chara_id} ({})",
+                cat.chara_name(card_id)
+            );
+            for (tk, &pid) in &fitted {
+                let turn: i64 = tk.parse().expect("numeric turn");
+                let race = cat.schedule_race_on_turn(turn, pid).unwrap_or_else(|| {
+                    panic!(
+                        "unverified/non-G1-G3 race ({turn}, {pid}) for chara {chara_id} ({})",
+                        cat.chara_name(card_id)
+                    )
+                });
+                assert!(matches!(race.grade, 100 | 200 | 300));
+            }
+            let clashes = schedule_goal_clashes(&fitted, card_id);
+            assert!(
+                clashes.is_empty(),
+                "career-goal clash for chara {chara_id} ({}): {clashes:?}",
+                cat.chara_name(card_id)
+            );
+            let entries: Vec<(i64, i64)> = fitted
+                .iter()
+                .map(|(k, &pid)| (k.parse::<i64>().unwrap(), pid))
+                .collect();
+            let ctx = ScheduleValidationCtx {
+                card_id,
+                ..Default::default()
+            };
+            assert!(
+                validate_schedule_entries(&entries, &ctx).is_ok(),
+                "validate_schedule_entries failed for chara {chara_id} ({})",
+                cat.chara_name(card_id)
+            );
+        }
+    }
+
+    #[test]
+    fn pre_long_recovery_plans_maestro_and_corner_recovery_accurately() {
+        // 1) Already owns Swinging Maestro -> None
+        let st_owned = json!({
+            "chara_info": {
+                "skill_point": 800,
+                "skill_array": [{"skill_id": 200351}],
+                "skill_tips_array": [{"group_id": 20035, "rarity": 2, "level": 3}]
+            }
+        });
+        assert!(plan_pre_long_recovery_skills(&st_owned).is_none());
+
+        // 2) Maestro hint Lv1 (153 SP) + Corner unhinted (170 SP) = 323 SP -> buys [200352, 200351]
+        let st_both = json!({
+            "chara_info": {
+                "skill_point": 323,
+                "skill_array": [],
+                "skill_tips_array": [{"group_id": 20035, "rarity": 2, "level": 1}]
+            }
+        });
+        let (ids, lbl) = plan_pre_long_recovery_skills(&st_both).expect("both");
+        assert_eq!(ids, vec![200352, 200351]);
+        assert!(lbl.contains("Swinging Maestro"));
+
+        // 3) SP short for Maestro (200 SP < 323), covers Corner Recovery (170 SP) -> fallback [200352]
+        let st_short = json!({
+            "chara_info": {
+                "skill_point": 200,
+                "skill_array": [],
+                "skill_tips_array": [{"group_id": 20035, "rarity": 2, "level": 1}]
+            }
+        });
+        let (ids_s, _) = plan_pre_long_recovery_skills(&st_short).expect("corner fallback");
+        assert_eq!(ids_s, vec![200352]);
+
+        // 4) Already owns Corner Recovery + Maestro hint Lv3 (30%) + Fast Learner (10%) = 102 SP exact
+        let st_upgrade = json!({
+            "chara_info": {
+                "skill_point": 102,
+                "chara_effect_id_array": [7],
+                "skill_array": [{"skill_id": 200352}],
+                "skill_tips_array": [{"group_id": 20035, "rarity": 2, "level": 3}]
+            }
+        });
+        let (ids_u, _) = plan_pre_long_recovery_skills(&st_upgrade).expect("upgrade to maestro");
+        assert_eq!(ids_u, vec![200351]);
+
+        // 5) 101 SP is 1 SP short -> None
+        let st_101 = json!({
+            "chara_info": {
+                "skill_point": 101,
+                "chara_effect_id_array": [7],
+                "skill_array": [{"skill_id": 200352}],
+                "skill_tips_array": [{"group_id": 20035, "rarity": 2, "level": 3}]
+            }
+        });
+        assert!(plan_pre_long_recovery_skills(&st_101).is_none());
+
+        // 6) No Maestro hint yet, Corner Recovery hint Lv2 (136 SP) -> buys [200352]
+        let st_white = json!({
+            "chara_info": {
+                "skill_point": 136,
+                "skill_array": [],
+                "skill_tips_array": [{"group_id": 20035, "rarity": 1, "level": 2}]
+            }
+        });
+        let (ids_w, _) = plan_pre_long_recovery_skills(&st_white).expect("white corner");
+        assert_eq!(ids_w, vec![200352]);
+
+        // 7) No Maestro hint yet, already owns Corner Recovery -> None
+        let st_white_owned = json!({
+            "chara_info": {
+                "skill_point": 500,
+                "skill_array": [{"skill_id": 200352}],
+                "skill_tips_array": [{"group_id": 20035, "rarity": 1, "level": 2}]
+            }
+        });
+        assert!(plan_pre_long_recovery_skills(&st_white_owned).is_none());
     }
 }

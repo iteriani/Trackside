@@ -1,0 +1,1593 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Sweepy Advisor</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: auto;
+    min-height: 100%;
+    background: #111314;
+    color: #e6eded;
+    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.35;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    user-select: none;
+  }
+  .win {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    background: #111314;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    padding: 10px 12px;
+  }
+  .hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .hdr-l {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .hdr-r {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .title {
+    color: #42c2b3;
+    font-weight: 600;
+    font-size: 12px;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    color: #8c9999;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #8c9999;
+    flex-shrink: 0;
+  }
+  .turn {
+    font-size: 11.5px;
+    color: #8c9999;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: 4px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: #8c9999;
+    cursor: pointer;
+  }
+  .icon-btn:hover {
+    background: #262d2e;
+    color: #e6eded;
+  }
+  .icon-btn.active {
+    background: #262d2e;
+    border-color: rgba(255, 255, 255, 0.14);
+    color: #e6eded;
+  }
+  .sep {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.08);
+    margin: 7px 0;
+    flex-shrink: 0;
+  }
+  .hero {
+    display: flex;
+    align-items: stretch;
+    gap: 10px;
+    padding: 2px 0;
+  }
+  .bar {
+    width: 4px;
+    border-radius: 2px;
+    background: #8c9999;
+    flex-shrink: 0;
+  }
+  .hero-body {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    min-width: 0;
+    flex: 1;
+  }
+  .action {
+    font-size: 13px;
+    font-weight: 600;
+    color: #e6eded;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pace {
+    font-size: 12px;
+    color: #8c9999;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-variant-numeric: tabular-nums;
+  }
+  .verdict {
+    font-size: 11.5px;
+    color: #8c9999;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .btns {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 3px 8px;
+    border-radius: 4px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    color: #e6eded;
+    background: #333842;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn:hover { background: #3e4552; }
+  .btn:active { background: #292e36; }
+  .btn-on {
+    background: #1a7038;
+    border-color: rgba(140, 209, 168, 0.28);
+  }
+  .btn-on:hover { background: #218544; }
+  .btn-dry {
+    background: #735714;
+    border-color: rgba(242, 189, 122, 0.30);
+  }
+  .btn-dry:hover { background: #876618; }
+  .btn-hide {
+    background: #732934;
+    border-color: rgba(235, 128, 153, 0.35);
+  }
+  .btn-hide:hover { background: #87323f; }
+
+  /* Minimal collapsible settings menu (all sections default OFF) */
+  .hidden { display: none !important; }
+  .drawer {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .tog-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+  .tog {
+    padding: 2px 7px;
+    border-radius: 4px;
+    font-family: inherit;
+    font-size: 11.5px;
+    color: #8c9999;
+    background: #1b1f20;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    cursor: pointer;
+  }
+  .tog:hover { color: #e6eded; background: #262d2e; }
+  .tog.on {
+    color: #e6eded;
+    background: #262d2e;
+    border-color: rgba(66, 194, 179, 0.55);
+  }
+  .sec {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .grid2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 6px;
+  }
+  .chk-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 3px 7px;
+    border-radius: 4px;
+    font-family: inherit;
+    font-size: 11.5px;
+    color: #b7c2c2;
+    background: #1b1f20;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    cursor: pointer;
+  }
+  .chk-btn:hover { background: #262d2e; color: #e6eded; }
+  .chk-btn .st { font-size: 11px; color: #8c9999; }
+  .chk-btn.on .st { color: #8cd1a8; font-weight: 600; }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .lbl {
+    font-size: 11.5px;
+    color: #8c9999;
+    white-space: nowrap;
+    min-width: 64px;
+  }
+  select.sel {
+    flex: 1;
+    min-width: 0;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-family: inherit;
+    font-size: 11.5px;
+    color: #e6eded;
+    background: #1b1f20;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    outline: none;
+  }
+  select.sel:focus { border-color: rgba(66, 194, 179, 0.65); }
+  .log-box {
+    max-height: 108px;
+    overflow-y: auto;
+    padding: 5px 6px;
+    border-radius: 4px;
+    background: #0c0e0f;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 10.5px;
+    line-height: 1.35;
+    color: #9aa6a6;
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+  }
+
+  /* Race Schedule Picker (flat Trackside graphite, fast & compact) */
+  input.inp {
+    flex: 1;
+    min-width: 0;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-family: inherit;
+    font-size: 11.5px;
+    color: #e6eded;
+    background: #1b1f20;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    outline: none;
+    user-select: text;
+  }
+  input.inp:focus { border-color: rgba(66, 194, 179, 0.65); }
+  input.inp::placeholder { color: #6e7b7b; }
+  .btn-sm {
+    padding: 2px 7px;
+    font-size: 11px;
+  }
+  .btn-danger {
+    background: #59232c;
+    border-color: rgba(235, 128, 153, 0.30);
+    color: #f3c4cf;
+  }
+  .btn-danger:hover { background: #6e2b36; }
+  .btn-accent {
+    background: #1f3332;
+    border-color: rgba(66, 194, 179, 0.45);
+    color: #a9e6dd;
+  }
+  .btn-accent:hover { background: #27403e; color: #e6eded; }
+  .sched-info {
+    padding: 4px 7px;
+    border-radius: 4px;
+    background: rgba(42, 138, 92, 0.18);
+    border: 1px solid rgba(140, 209, 168, 0.40);
+    color: #8cd1a8;
+    font-size: 10.5px;
+    line-height: 1.3;
+  }
+  .chip-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px;
+  }
+  .chip {
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-family: inherit;
+    font-size: 10.5px;
+    color: #8c9999;
+    background: #181c1d;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .chip:hover { color: #e6eded; background: #23292a; }
+  .chip.on {
+    color: #e6eded;
+    background: #243332;
+    border-color: rgba(66, 194, 179, 0.60);
+    font-weight: 500;
+  }
+  .chip-sep {
+    width: 1px;
+    height: 12px;
+    background: rgba(255, 255, 255, 0.10);
+    margin: 0 2px;
+  }
+  .sched-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 10.5px;
+    color: #8c9999;
+  }
+  .sched-err {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 7px;
+    border-radius: 4px;
+    background: rgba(168, 42, 62, 0.24);
+    border: 1px solid rgba(235, 128, 153, 0.55);
+    color: #f7bcc9;
+    font-size: 11px;
+    line-height: 1.3;
+    user-select: text;
+  }
+  .sched-err-x {
+    background: transparent;
+    border: none;
+    color: #f7bcc9;
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0 2px;
+    flex-shrink: 0;
+  }
+  .sched-warn-bar {
+    padding: 4px 7px;
+    border-radius: 4px;
+    background: rgba(168, 118, 28, 0.18);
+    border: 1px solid rgba(242, 189, 122, 0.42);
+    color: #f2bd7a;
+    font-size: 10.5px;
+    line-height: 1.3;
+  }
+  .sched-list {
+    max-height: 248px;
+    overflow-y: auto;
+    border-radius: 4px;
+    background: #0c0e0f;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .turn-grp {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .turn-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 2px 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #8c9999;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  }
+  .turn-hdr.has-pick { color: #8cd1a8; }
+  .goal-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 5px;
+    border-radius: 3px;
+    font-size: 10px;
+    font-weight: 600;
+    color: #94b8ff;
+    background: rgba(74, 128, 224, 0.18);
+    border: 1px solid rgba(148, 184, 255, 0.35);
+    white-space: nowrap;
+    max-width: 195px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .race-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    width: 100%;
+    padding: 3px 5px;
+    border-radius: 3px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: #c8d2d2;
+    font-family: inherit;
+    font-size: 11px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .race-row:hover {
+    background: #1a2021;
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+  .race-row.sel {
+    background: rgba(42, 138, 92, 0.22);
+    border-color: rgba(140, 209, 168, 0.45);
+    color: #e6eded;
+  }
+  .race-row.clash {
+    opacity: 0.62;
+    color: #a8999c;
+  }
+  .race-row.clash:hover {
+    opacity: 0.92;
+    background: rgba(168, 42, 62, 0.16);
+    border-color: rgba(235, 128, 153, 0.35);
+  }
+  .r-chk {
+    width: 12px;
+    font-size: 11px;
+    font-weight: 700;
+    text-align: center;
+    flex-shrink: 0;
+    color: #606d6d;
+  }
+  .race-row.sel .r-chk { color: #8cd1a8; }
+  .race-row.clash .r-chk { color: #eb8099; }
+  .g-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    padding: 0 4px;
+    border-radius: 3px;
+    font-size: 9.5px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .g-100 { background: rgba(232, 178, 56, 0.22); color: #f5cc66; border: 1px solid rgba(245, 204, 102, 0.42); }
+  .g-200 { background: rgba(84, 146, 232, 0.20); color: #94b8ff; border: 1px solid rgba(148, 184, 255, 0.36); }
+  .g-300 { background: rgba(96, 176, 134, 0.18); color: #8cd1a8; border: 1px solid rgba(140, 209, 168, 0.30); }
+  .r-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .race-row.sel .r-name { font-weight: 600; }
+  .r-spec {
+    font-size: 10px;
+    color: #8c9999;
+    white-space: nowrap;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .surf-turf { color: #7bc99f; }
+  .surf-dirt { color: #e2ad6c; }
+  .warn-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+    padding: 1px 4px 2px 22px;
+  }
+  .warn-pill {
+    display: inline-block;
+    padding: 1px 5px;
+    border-radius: 3px;
+    font-size: 10px;
+    color: #f2bd7a;
+    background: rgba(168, 118, 28, 0.20);
+    border: 1px solid rgba(242, 189, 122, 0.38);
+    line-height: 1.25;
+  }
+  .sched-empty {
+    padding: 14px 8px;
+    text-align: center;
+    font-size: 11px;
+    color: #7c8989;
+  }
+</style>
+</head>
+<body>
+  <div id="win" class="win">
+    <div class="hdr">
+      <div class="hdr-l">
+        <span id="title" class="title">SWEEPY ADVISOR</span>
+        <span class="status">
+          <span id="dot" class="dot"></span>
+          <span id="statusTxt">Connecting...</span>
+        </span>
+      </div>
+      <div class="hdr-r">
+        <span id="turnTxt" class="turn"></span>
+        <button id="btnGear" class="icon-btn" type="button" aria-label="Settings" title="Settings">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="sep"></div>
+
+    <div class="hero">
+      <div id="heroBar" class="bar"></div>
+      <div class="hero-body">
+        <div id="actionTxt" class="action">WAITING</div>
+        <div id="paceTxt" class="pace">Run: --</div>
+        <div id="verdictTxt" class="verdict hidden"></div>
+      </div>
+    </div>
+
+    <div class="sep"></div>
+
+    <div class="btns">
+      <button id="btnAuto" class="btn" type="button">AUTO: OFF [F8]</button>
+      <button id="btnMode" class="btn" type="button">Mode: Score</button>
+      <button id="btnHide" class="btn" type="button" title="Hides Sweepy HUD and all Trackside in-game UI (keeps skips &amp; autoplay running)">In-Game UI: ON</button>
+    </div>
+
+    <!-- Collapsible Settings Panel (default OFF; every section defaults OFF) -->
+    <div id="drawer" class="drawer hidden">
+      <div class="sep"></div>
+      <div class="tog-row">
+        <button id="togCommentary" class="tog" type="button">Commentary</button>
+        <button id="togSettings" class="tog" type="button">Sweepy</button>
+        <button id="togSched" class="tog" type="button">Schedules</button>
+        <button id="togLogs" class="tog" type="button">Logs</button>
+      </div>
+
+      <!-- Sweepy Settings (default OFF) -->
+      <div id="secSettings" class="sec hidden">
+        <div class="grid2">
+          <button class="chk-btn" data-cfg="enabled" type="button"><span>Advisor</span><span class="st">ON</span></button>
+          <button class="chk-btn" data-cfg="search_enabled" type="button"><span>MCTS Search</span><span class="st">ON</span></button>
+          <button class="chk-btn" data-cfg="autoplay_dry_run" type="button"><span>Dry Run</span><span class="st">OFF</span></button>
+          <button class="chk-btn" data-cfg="burn_clocks" type="button"><span>Burn Clocks</span><span class="st">OFF</span></button>
+          <button class="chk-btn" data-cfg="advise_skills" type="button"><span>Skill Advice</span><span class="st">OFF</span></button>
+          <button class="chk-btn" data-cfg="pause_after_first_inspo" type="button"><span>Pause Inspo</span><span class="st">ON</span></button>
+          <button class="chk-btn" data-cfg="pause_on_restart_pace" type="button"><span>Pause Door</span><span class="st">OFF</span></button>
+          <button class="chk-btn" data-cfg="auto_open_popout" type="button"><span>Auto-Open</span><span class="st">ON</span></button>
+          <button class="chk-btn" data-cfg="auto_buy_pre_long_recovery" type="button" title="Parent Mode: auto-buy Swinging Maestro (or Corner Recovery) right before Long races (>=2500m)"><span>Pre-Long Recov</span><span class="st">ON</span></button>
+        </div>
+        <div class="row">
+          <span class="lbl">Engine</span>
+          <select id="selEngine" class="sel">
+            <option value="nn_ev">NN + MCTS</option>
+            <option value="local_ev">Local EV</option>
+          </select>
+          <select id="selProfile" class="sel">
+            <option value="auto">Auto</option>
+            <option value="satono_cm24">Satono</option>
+            <option value="generalist">Generalist</option>
+          </select>
+        </div>
+        <div class="btns">
+          <button id="btnReask" class="btn" type="button">Re-ask</button>
+          <button id="btnReset" class="btn" type="button">Reset</button>
+          <button id="btnReloadCfg" class="btn" type="button" title="Hot-reload trackside-sweepy.json and trackside-sweepy-presets.json from disk">Reload JSON</button>
+        </div>
+      </div>
+
+      <!-- Race Schedules & Presets (default OFF) -->
+      <div id="secSched" class="sec hidden">
+        <div class="row">
+          <span class="lbl">Blueprint</span>
+          <select id="selBlueprint" class="sel"></select>
+        </div>
+        <div class="row">
+          <span class="lbl">Preset</span>
+          <select id="selSchedule" class="sel"></select>
+        </div>
+        <div class="row">
+          <span class="lbl">Quick Fit</span>
+          <button id="btnAutoFitMileDirt" class="btn btn-sm btn-accent" style="flex:1;" type="button" title="Auto-fit a zero-clash Mile+Dirt G1 schedule for your active trainee">Auto-Fit Mile+Dirt</button>
+          <button id="btnDelPreset" class="btn btn-sm btn-danger hidden" type="button" title="Delete selected custom preset">Del</button>
+          <button id="btnClearSched" class="btn btn-sm" type="button" title="Clear all scheduled races">Clear</button>
+        </div>
+        <div class="row">
+          <span class="lbl">Save As</span>
+          <input id="inpPresetName" class="inp" type="text" maxlength="48" placeholder="New preset name..." />
+          <button id="btnSavePreset" class="btn btn-sm" type="button">Save</button>
+        </div>
+        <div class="row">
+          <button id="btnForceSched" class="chk-btn" style="flex:1;" type="button">
+            <span>Force Schedule in Score</span>
+            <span id="forceSchedSt" class="st">OFF</span>
+          </button>
+        </div>
+
+        <div id="schedErr" class="sched-err hidden" role="alert">
+          <span id="schedErrTxt"></span>
+          <button id="btnDismissErr" class="sched-err-x" type="button" aria-label="Dismiss">&times;</button>
+        </div>
+        <div id="schedInfo" class="sched-info hidden" role="status"></div>
+        <div id="schedWarnBar" class="sched-warn-bar hidden"></div>
+
+        <div class="sched-meta">
+          <span id="schedTraineeInfo">G1–G3 races · 1 per turn</span>
+          <span id="schedCountInfo">0 selected</span>
+        </div>
+
+        <div class="chip-bar" id="schedYearChips">
+          <button class="chip on" data-yr="all" type="button">All</button>
+          <button class="chip" data-yr="1" type="button">Junior</button>
+          <button class="chip" data-yr="2" type="button">Classic</button>
+          <button class="chip" data-yr="3" type="button">Senior</button>
+          <button class="chip" data-yr="sel" type="button" id="chipYrSel">Selected (0)</button>
+        </div>
+        <div class="chip-bar">
+          <button class="chip on" data-gr="all" type="button">All</button>
+          <button class="chip" data-gr="100" type="button">G1</button>
+          <button class="chip" data-gr="200" type="button">G2</button>
+          <button class="chip" data-gr="300" type="button">G3</button>
+          <span class="chip-sep"></span>
+          <button class="chip on" data-sf="all" type="button">Any</button>
+          <button class="chip" data-sf="1" type="button">Turf</button>
+          <button class="chip" data-sf="2" type="button">Dirt</button>
+        </div>
+        <div class="row">
+          <input id="inpRaceSearch" class="inp" type="text" placeholder="Filter race, turn (T31), 2000m, track..." />
+        </div>
+
+        <div id="schedList" class="sched-list">
+          <div class="sched-empty">Loading G1–G3 race catalog...</div>
+        </div>
+      </div>
+
+      <!-- Logs (default OFF) -->
+      <div id="secLogs" class="sec hidden">
+        <div id="logBox" class="log-box">No logs yet.</div>
+      </div>
+    </div>
+  </div>
+
+<script>
+(function () {
+  const CAT_COLORS = {
+    training:  "#38d97a",
+    rest:      "#47a3f5",
+    outing:    "#f5a82e",
+    infirmary: "#f05757",
+    error:     "#f05757",
+    race:      "#ff7070",
+    event:     "#c27af5",
+    lesson:    "#29d6d6",
+    concert:   "#fa85b8",
+    wisdom:    "#fad13d",
+    skills:    "#75bdff",
+    evolve:    "#a89efa",
+    minigame:  "#f08a38",
+    finish:    "#61f0c7",
+    searching: "#f2bd7a"
+  };
+
+  const TONE_COLORS = {
+    good: "#8cd1a8",
+    info: "#94b8ff",
+    warn: "#f2bd7a",
+    bad:  "#eb8099",
+    dim:  "#8c9999"
+  };
+
+  const els = {
+    win:           document.getElementById("win"),
+    title:         document.getElementById("title"),
+    dot:           document.getElementById("dot"),
+    statusTxt:     document.getElementById("statusTxt"),
+    turnTxt:       document.getElementById("turnTxt"),
+    btnGear:       document.getElementById("btnGear"),
+    heroBar:       document.getElementById("heroBar"),
+    actionTxt:     document.getElementById("actionTxt"),
+    paceTxt:       document.getElementById("paceTxt"),
+    verdictTxt:    document.getElementById("verdictTxt"),
+    btnAuto:       document.getElementById("btnAuto"),
+    btnMode:       document.getElementById("btnMode"),
+    btnHide:       document.getElementById("btnHide"),
+    drawer:        document.getElementById("drawer"),
+    togCommentary: document.getElementById("togCommentary"),
+    togSettings:   document.getElementById("togSettings"),
+    togSched:      document.getElementById("togSched"),
+    togLogs:       document.getElementById("togLogs"),
+    secSettings:   document.getElementById("secSettings"),
+    secSched:      document.getElementById("secSched"),
+    secLogs:       document.getElementById("secLogs"),
+    selEngine:     document.getElementById("selEngine"),
+    selProfile:    document.getElementById("selProfile"),
+    btnReask:           document.getElementById("btnReask"),
+    btnReset:           document.getElementById("btnReset"),
+    btnReloadCfg:       document.getElementById("btnReloadCfg"),
+    selBlueprint:       document.getElementById("selBlueprint"),
+    selSchedule:        document.getElementById("selSchedule"),
+    btnAutoFitMileDirt: document.getElementById("btnAutoFitMileDirt"),
+    btnDelPreset:       document.getElementById("btnDelPreset"),
+    btnClearSched:      document.getElementById("btnClearSched"),
+    inpPresetName:      document.getElementById("inpPresetName"),
+    btnSavePreset:      document.getElementById("btnSavePreset"),
+    btnForceSched:      document.getElementById("btnForceSched"),
+    forceSchedSt:       document.getElementById("forceSchedSt"),
+    schedErr:           document.getElementById("schedErr"),
+    schedErrTxt:        document.getElementById("schedErrTxt"),
+    btnDismissErr:      document.getElementById("btnDismissErr"),
+    schedInfo:          document.getElementById("schedInfo"),
+    schedWarnBar:       document.getElementById("schedWarnBar"),
+    schedTraineeInfo: document.getElementById("schedTraineeInfo"),
+    schedCountInfo:   document.getElementById("schedCountInfo"),
+    chipYrSel:        document.getElementById("chipYrSel"),
+    inpRaceSearch:    document.getElementById("inpRaceSearch"),
+    schedList:        document.getElementById("schedList"),
+    logBox:           document.getElementById("logBox")
+  };
+
+  // All panels & toggles strictly default OFF for minimal footprint & efficiency.
+  const ui = {
+    drawer: false,
+    commentary: false,
+    settings: false,
+    sched: false,
+    logs: false
+  };
+
+  let lastState = null;
+  let lastFitH = 0;
+  let bpPopulated = false;
+  let pollTimer = null;
+
+  // Lazy schedule catalog state (fetched ONLY when user opens Schedules drawer)
+  const schedState = {
+    loaded: false,
+    loading: false,
+    catalog: null,
+    lastLiveKey: "",
+    filterYear: "all",
+    filterGrade: "all",
+    filterSurface: "all",
+    search: "",
+    errorText: ""
+  };
+
+  function fitWindow(force) {
+    try {
+      const rect = els.win.getBoundingClientRect();
+      const targetInnerW = 440;
+      const maxH = Math.max(400, (window.screen && window.screen.availHeight ? window.screen.availHeight : 900) - 60);
+      const targetInnerH = Math.min(Math.ceil(rect.height), maxH);
+      if (!force && Math.abs(targetInnerH - lastFitH) < 2) return;
+      const chromeW = Math.max(0, window.outerWidth - window.innerWidth);
+      const chromeH = Math.max(0, window.outerHeight - window.innerHeight);
+      if (targetInnerH > 40) {
+        lastFitH = targetInnerH;
+        window.resizeTo(targetInnerW + chromeW, targetInnerH + chromeH);
+      }
+    } catch (_) {}
+  }
+
+  function syncDrawerVisibility() {
+    els.btnGear.classList.toggle("active", ui.drawer);
+    els.drawer.classList.toggle("hidden", !ui.drawer);
+    els.togCommentary.classList.toggle("on", ui.commentary);
+    els.togSettings.classList.toggle("on", ui.settings);
+    els.togSched.classList.toggle("on", ui.sched);
+    els.togLogs.classList.toggle("on", ui.logs);
+
+    els.verdictTxt.classList.toggle("hidden", !ui.commentary);
+    els.secSettings.classList.toggle("hidden", !ui.settings);
+    els.secSched.classList.toggle("hidden", !ui.sched);
+    els.secLogs.classList.toggle("hidden", !ui.logs);
+
+    requestAnimationFrame(() => fitWindow(true));
+  }
+
+  async function postAction(payload, opts) {
+    try {
+      const res = await fetch("/api/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      if (!opts || !opts.skipPoll) {
+        await poll();
+      }
+      return { ok: res.ok, status: res.status, data };
+    } catch (_) {
+      return { ok: false, status: 0, data: { ok: false, error: "Connection failed" } };
+    }
+  }
+
+  function showSchedError(msg) {
+    schedState.errorText = msg || "";
+    if (schedState.errorText) {
+      els.schedErrTxt.textContent = schedState.errorText;
+      els.schedErr.classList.remove("hidden");
+      showSchedInfo("");
+    } else {
+      els.schedErrTxt.textContent = "";
+      els.schedErr.classList.add("hidden");
+    }
+    requestAnimationFrame(() => fitWindow(true));
+  }
+
+  function showSchedInfo(msg) {
+    const txt = msg || "";
+    if (txt) {
+      els.schedInfo.textContent = txt;
+      els.schedInfo.classList.remove("hidden");
+    } else {
+      els.schedInfo.textContent = "";
+      els.schedInfo.classList.add("hidden");
+    }
+    requestAnimationFrame(() => fitWindow(true));
+  }
+
+  async function fetchScheduleCatalog(force) {
+    if (!ui.sched) return;
+    if (schedState.loading) return;
+    if (schedState.loaded && !force) return;
+    schedState.loading = true;
+    try {
+      const res = await fetch("/api/schedule_catalog", { cache: "no-store" });
+      if (!res.ok) throw new Error("http " + res.status);
+      const data = await res.json();
+      if (data && data.ok) {
+        schedState.catalog = data;
+        schedState.loaded = true;
+        renderSchedulePresetsDropdown();
+        renderSchedulePicker();
+      }
+    } catch (_) {
+      if (!schedState.loaded) {
+        els.schedList.innerHTML = '<div class="sched-empty">Could not load race catalog.</div>';
+      }
+    } finally {
+      schedState.loading = false;
+      requestAnimationFrame(() => fitWindow(true));
+    }
+  }
+
+  function renderSchedulePresetsDropdown() {
+    const cat = schedState.catalog;
+    if (!cat) return;
+    const curSp = cat.schedule_preset || "none";
+    const builtins = Array.isArray(cat.builtin_presets) ? cat.builtin_presets : [];
+    const customs = Array.isArray(cat.custom_presets) ? cat.custom_presets : [];
+
+    els.selSchedule.innerHTML = "";
+    const noneOpt = document.createElement("option");
+    noneOpt.value = "none";
+    noneOpt.textContent = "No Schedule (Free Train)";
+    els.selSchedule.appendChild(noneOpt);
+
+    const custOpt = document.createElement("option");
+    custOpt.value = "custom";
+    custOpt.textContent = "Custom Schedule";
+    els.selSchedule.appendChild(custOpt);
+
+    if (customs.length > 0) {
+      const grpC = document.createElement("optgroup");
+      grpC.label = "Saved Presets";
+      customs.forEach((cp) => {
+        const opt = document.createElement("option");
+        opt.value = cp.slug;
+        opt.textContent = cp.label + " (" + cp.count + ")";
+        grpC.appendChild(opt);
+      });
+      els.selSchedule.appendChild(grpC);
+    }
+
+    if (builtins.length > 0) {
+      const grpB = document.createElement("optgroup");
+      grpB.label = "Built-in Presets";
+      builtins.forEach((sp) => {
+        if (sp.slug === "none" || sp.slug === "custom") return;
+        const opt = document.createElement("option");
+        opt.value = sp.slug;
+        opt.textContent = sp.label;
+        grpB.appendChild(opt);
+      });
+      els.selSchedule.appendChild(grpB);
+    }
+
+    if (document.activeElement !== els.selSchedule) {
+      els.selSchedule.value = curSp;
+      if (els.selSchedule.value !== curSp) {
+        els.selSchedule.value = Object.keys(cat.schedule || {}).length ? "custom" : "none";
+      }
+    }
+
+    const isCustomSelected = customs.some((cp) => cp.slug === curSp);
+    els.btnDelPreset.classList.toggle("hidden", !isCustomSelected);
+  }
+
+  function shortTurnLabel(turnObj) {
+    const raw = String(turnObj.label || "");
+    const parts = raw.split(" ");
+    if (parts.length >= 3) {
+      return "T" + turnObj.turn + " · " + parts.slice(1).join(" ") + " (" + parts[0] + ")";
+    }
+    return "T" + turnObj.turn + (raw ? " · " + raw : "");
+  }
+
+  function renderSchedulePicker() {
+    const cat = schedState.catalog;
+    if (!cat || !ui.sched) return;
+
+    const schedule = cat.schedule || {};
+    const selKeys = Object.keys(schedule);
+    const selCount = selKeys.length;
+    els.schedCountInfo.textContent = selCount + (selCount === 1 ? " race" : " races");
+    els.chipYrSel.textContent = "Selected (" + selCount + ")";
+
+    const tr = cat.trainee || {};
+    if (tr.card_id > 0 && tr.name) {
+      const goalNote = tr.has_career_goals ? "Goals locked" : "Goals unverified";
+      els.schedTraineeInfo.textContent = tr.name + " · " + goalNote;
+    } else {
+      els.schedTraineeInfo.textContent = "G1–G3 races · 1 per turn";
+    }
+
+    const warnings = Array.isArray(cat.warnings) ? cat.warnings : [];
+    const clashes = Array.isArray(cat.goal_clashes) ? cat.goal_clashes : [];
+    if (clashes.length > 0 && !schedState.errorText) {
+      showSchedError(clashes.map((c) => c.message).join(" | "));
+    }
+
+    if (warnings.length > 0) {
+      const kinds = [];
+      if (warnings.some((w) => w.kind === "aptitude")) kinds.push("aptitude");
+      if (warnings.some((w) => w.kind === "fans")) kinds.push("low fans");
+      if (warnings.some((w) => w.kind === "streak")) kinds.push("3+ in a row");
+      els.schedWarnBar.textContent =
+        "⚠ " + warnings.length + (warnings.length === 1 ? " warning" : " warnings") +
+        (kinds.length ? " (" + kinds.join(", ") + ")" : "") +
+        " — allowed, see highlighted turns";
+      els.schedWarnBar.classList.remove("hidden");
+    } else {
+      els.schedWarnBar.classList.add("hidden");
+    }
+
+    const goalByTurn = {};
+    (Array.isArray(cat.career_goals) ? cat.career_goals : []).forEach((g) => {
+      goalByTurn[String(g.turn)] = g;
+    });
+    const warnsByTurn = cat.warnings_by_turn || {};
+
+    const q = schedState.search.trim().toLowerCase();
+    const yr = schedState.filterYear;
+    const gr = schedState.filterGrade;
+    const sf = schedState.filterSurface;
+    const turns = Array.isArray(cat.turns) ? cat.turns : [];
+
+    const frag = document.createDocumentFragment();
+    let shownTurns = 0;
+
+    for (let i = 0; i < turns.length; i++) {
+      const t = turns[i];
+      const tKey = String(t.turn);
+      const curPid = schedule[tKey] ? Number(schedule[tKey]) : 0;
+      const goal = goalByTurn[tKey] || null;
+
+      if (yr === "sel" && !curPid) continue;
+      if (yr === "1" && t.year !== 1) continue;
+      if (yr === "2" && t.year !== 2) continue;
+      if (yr === "3" && t.year !== 3) continue;
+
+      const races = Array.isArray(t.races) ? t.races : [];
+      const matching = [];
+      for (let j = 0; j < races.length; j++) {
+        const r = races[j];
+        const isSel = curPid === r.program_id;
+        if (yr === "sel" && !isSel) continue;
+
+        if (q) {
+          const hay = (
+            "t" + t.turn + " " + t.label + " " + r.name + " " + r.grade_label + " " +
+            r.distance + "m " + r.dist_label + " " + r.surface + " " + r.track
+          ).toLowerCase();
+          if (hay.indexOf(q) === -1) continue;
+        } else if (!isSel) {
+          if (gr !== "all" && String(r.grade) !== gr) continue;
+          if (sf !== "all" && String(r.ground) !== sf) continue;
+        }
+        matching.push(r);
+      }
+
+      if (matching.length === 0) continue;
+      shownTurns++;
+
+      const grp = document.createElement("div");
+      grp.className = "turn-grp";
+
+      const hdr = document.createElement("div");
+      hdr.className = "turn-hdr" + (curPid ? " has-pick" : "");
+      const hdrLbl = document.createElement("span");
+      hdrLbl.textContent = shortTurnLabel(t);
+      hdr.appendChild(hdrLbl);
+
+      if (goal) {
+        const gtag = document.createElement("span");
+        gtag.className = "goal-tag";
+        gtag.title = "Required career goal: " + goal.name + " (" + goal.req + ")";
+        gtag.textContent = "GOAL: " + goal.name;
+        hdr.appendChild(gtag);
+      }
+      grp.appendChild(hdr);
+
+      for (let j = 0; j < matching.length; j++) {
+        const r = matching[j];
+        const isSel = curPid === r.program_id;
+        const isGoalSame = goal && (
+          goal.program_id === r.program_id ||
+          (goal.name && goal.name.toLowerCase() === r.name.toLowerCase())
+        );
+        const isGoalClash = !!(goal && !isGoalSame);
+
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "race-row" + (isSel ? " sel" : "") + (isGoalClash ? " clash" : "");
+        row.dataset.turn = tKey;
+        row.dataset.pid = String(r.program_id);
+        row.dataset.sel = isSel ? "1" : "0";
+        row.title = r.name + " · " + r.grade_label + " · " + r.distance + "m " + r.dist_label + " · " + r.surface +
+          (r.track ? " (" + r.track + ")" : "") +
+          (r.need_fans > 0 ? " · Need " + r.need_fans.toLocaleString() + " fans" : "") +
+          (r.filly_only ? " · Filly only" : "") +
+          (isGoalClash ? " · Clashes with goal " + goal.name : "");
+
+        const chk = document.createElement("span");
+        chk.className = "r-chk";
+        chk.textContent = isSel ? "✓" : (isGoalClash ? "×" : "○");
+        row.appendChild(chk);
+
+        const gb = document.createElement("span");
+        gb.className = "g-badge g-" + r.grade;
+        gb.textContent = r.grade_label;
+        row.appendChild(gb);
+
+        const nm = document.createElement("span");
+        nm.className = "r-name";
+        nm.textContent = r.name;
+        row.appendChild(nm);
+
+        const sp = document.createElement("span");
+        sp.className = "r-spec";
+        const distSpan = document.createTextNode(r.distance + "m " + r.dist_label + " · ");
+        const sfSpan = document.createElement("span");
+        sfSpan.className = r.ground === 2 ? "surf-dirt" : "surf-turf";
+        sfSpan.textContent = r.surface;
+        sp.appendChild(distSpan);
+        sp.appendChild(sfSpan);
+        row.appendChild(sp);
+
+        grp.appendChild(row);
+
+        if (isSel && Array.isArray(warnsByTurn[tKey]) && warnsByTurn[tKey].length > 0) {
+          const wp = document.createElement("div");
+          wp.className = "warn-pills";
+          warnsByTurn[tKey].forEach((w) => {
+            const pill = document.createElement("span");
+            pill.className = "warn-pill";
+            pill.textContent = "⚠ " + w.message;
+            wp.appendChild(pill);
+          });
+          grp.appendChild(wp);
+        }
+      }
+
+      frag.appendChild(grp);
+    }
+
+    els.schedList.innerHTML = "";
+    if (shownTurns === 0) {
+      const em = document.createElement("div");
+      em.className = "sched-empty";
+      em.textContent = yr === "sel" ? "No races selected yet — pick a preset or browse by year." : "No G1–G3 races match these filters.";
+      els.schedList.appendChild(em);
+    } else {
+      els.schedList.appendChild(frag);
+    }
+  }
+
+  function hexToRgba(hex, alpha) {
+    if (!hex || hex.length !== 7 || hex[0] !== "#") return "rgba(255,255,255,0.14)";
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
+    return "rgba(" + r + "," + g + "," + b + "," + alpha + ")";
+  }
+
+  function formatPace(pace, active, isParent) {
+    if (!active) return { text: "No active career", color: "#8c9999", weight: "400" };
+    if (!pace || !pace.available) {
+      return isParent
+        ? { text: "PARENT", color: "#94b8ff", weight: "500" }
+        : { text: "Run: --", color: "#8c9999", weight: "400" };
+    }
+
+    const tier = String(pace.tier || "ON PACE").toUpperCase();
+    const pct = Math.round(Number(pace.percentile || 50));
+    const topPct = Math.max(1, Math.round(Number(pace.top_pct || (100 - pct))));
+    const verdict = String(pace.verdict || "");
+
+    if (isParent || verdict === "parent" || tier === "PARENT") {
+      const hl = (pace.headline && String(pace.headline).trim()) || "";
+      const txt = hl.startsWith("PARENT") ? hl : "PARENT";
+      return { text: txt, color: "#94b8ff", weight: "500" };
+    }
+    if (verdict === "early") {
+      return { text: "Run: Early (" + pct + "%)", color: "#8c9999", weight: "400" };
+    }
+    if (pace.door_alert || tier === "GLUE") {
+      const prefix = pace.door_alert ? "!! DOOR? " : "Run: ";
+      return { text: prefix + pct + "% · GLUE", color: "#eb8099", weight: "600" };
+    }
+    if (tier === "HIGH-ROLL") {
+      return { text: "Run: Top " + topPct + "% · HIGH-ROLL", color: "#8cd1a8", weight: "500" };
+    }
+    if (tier === "ABOVE AVG") {
+      return { text: "Run: Top " + topPct + "% · ABOVE AVG", color: "#8cd1a8", weight: "400" };
+    }
+    if (tier === "LOW-ROLL") {
+      return { text: "Run: " + pct + "% · LOW-ROLL", color: "#f2bd7a", weight: "500" };
+    }
+    return { text: "Run: " + pct + "% · ON PACE", color: "#94b8ff", weight: "400" };
+  }
+
+  function render(st) {
+    lastState = st;
+
+    if (st.theme_accent) {
+      els.title.style.color = st.theme_accent;
+    }
+
+    const bs = st.brain_status || "";
+    els.dot.style.background =
+      bs === "ready" ? "#8cd1a8" : (bs === "error" || bs === "no_key" ? "#eb8099" : "#f2bd7a");
+    els.statusTxt.textContent = bs === "ready" ? "Ready" : (st.brain_detail || "Standby");
+    els.turnTxt.textContent = st.active && st.turn > 0 ? ("T" + st.turn) : "";
+
+    const adv = st.advice || {};
+    const heroCol = CAT_COLORS[adv.category] || "#8c9999";
+    els.win.style.borderColor = hexToRgba(heroCol, 0.55);
+    els.heroBar.style.background = heroCol;
+    els.actionTxt.style.color = heroCol;
+    els.actionTxt.textContent = (adv.headline && adv.headline.trim()) ? adv.headline.trim() : "WAITING";
+
+    const cfg = st.config || {};
+    const isParent = cfg.mode === "parent_farmer";
+
+    const p = formatPace(st.pace, st.active, isParent);
+    els.paceTxt.textContent = p.text;
+    els.paceTxt.style.color = p.color;
+    els.paceTxt.style.fontWeight = p.weight;
+
+    if (ui.commentary && st.commentary && st.commentary.text) {
+      els.verdictTxt.textContent = st.commentary.text;
+      els.verdictTxt.style.color = TONE_COLORS[st.commentary.tone] || "#8c9999";
+    }
+
+    const ap = st.autoplay || {};
+    const apOn = !!ap.enabled;
+    const apDry = !!ap.dry_run;
+    els.btnAuto.className = "btn" + (apOn ? (apDry ? " btn-dry" : " btn-on") : "");
+    els.btnAuto.textContent = apOn
+      ? (apDry ? "AUTO: DRY [F8]" : "AUTO: ON [F8]")
+      : "AUTO: OFF [F8]";
+
+    els.btnMode.textContent = isParent ? "Mode: Parent" : "Mode: Score";
+
+    const hidden = !!st.hide_all_ui;
+    els.btnHide.className = "btn" + (hidden ? " btn-hide" : "");
+    els.btnHide.textContent = hidden ? "In-Game UI: HIDDEN" : "In-Game UI: ON";
+
+    if (ui.settings) {
+      document.querySelectorAll(".chk-btn[data-cfg]").forEach((btn) => {
+        const k = btn.dataset.cfg;
+        const on = !!cfg[k];
+        btn.classList.toggle("on", on);
+        const stEl = btn.querySelector(".st");
+        if (stEl) stEl.textContent = on ? "ON" : "OFF";
+      });
+      if (document.activeElement !== els.selEngine && cfg.brain_engine) {
+        els.selEngine.value = cfg.brain_engine;
+      }
+      if (document.activeElement !== els.selProfile && cfg.nn_model_profile) {
+        els.selProfile.value = cfg.nn_model_profile;
+      }
+    }
+
+    if (ui.sched) {
+      const presets = Array.isArray(st.presets) ? st.presets : [];
+      if (!bpPopulated && presets.length > 0) {
+        els.selBlueprint.innerHTML = "";
+        const custBp = document.createElement("option");
+        custBp.value = "custom";
+        custBp.textContent = "Custom Blueprint";
+        els.selBlueprint.appendChild(custBp);
+        presets.forEach((pr) => {
+          const opt = document.createElement("option");
+          opt.value = pr.slug;
+          opt.textContent = pr.label;
+          els.selBlueprint.appendChild(opt);
+        });
+        bpPopulated = true;
+      }
+      const curBp = cfg.strategy_coach && cfg.strategy_coach.blueprint
+        ? cfg.strategy_coach.blueprint.preset_slug : "";
+      if (document.activeElement !== els.selBlueprint && curBp) {
+        els.selBlueprint.value = curBp;
+      }
+      const fs = !!cfg.force_schedule_in_scoremaxxer;
+      const cnt = Number(st.schedule_count || 0);
+      els.btnForceSched.classList.toggle("on", fs);
+      els.forceSchedSt.textContent = fs ? ("ON (" + cnt + ")") : "OFF";
+
+      // Refresh schedule catalog lazily only on first open or when trainee/fans/turn/mode/schedule/presets change
+      const curSp = cfg.parent_config ? (cfg.parent_config.schedule_preset || "none") : "none";
+      const spSig = Array.isArray(st.schedule_presets)
+        ? st.schedule_presets.map((p) => p.slug + ":" + p.count + ":" + p.label).join(",")
+        : "";
+      const liveKey = [
+        st.card_id || 0,
+        st.turn || 0,
+        st.fans || 0,
+        cfg.mode || "",
+        curSp,
+        cnt,
+        spSig
+      ].join("|");
+      if (!schedState.loaded) {
+        schedState.lastLiveKey = liveKey;
+        fetchScheduleCatalog(false);
+      } else if (liveKey !== schedState.lastLiveKey) {
+        schedState.lastLiveKey = liveKey;
+        fetchScheduleCatalog(true);
+      }
+    }
+
+    if (ui.logs) {
+      const logs = Array.isArray(st.logs) ? st.logs : [];
+      const txt = logs.length ? logs.join("\n") : "No logs yet.";
+      if (els.logBox.textContent !== txt) {
+        const atBottom = els.logBox.scrollHeight - els.logBox.scrollTop - els.logBox.clientHeight < 20;
+        els.logBox.textContent = txt;
+        if (atBottom) els.logBox.scrollTop = els.logBox.scrollHeight;
+      }
+    }
+
+    fitWindow(false);
+  }
+
+  // Primary quick actions
+  els.btnAuto.addEventListener("click", () => postAction({ action: "toggle_autoplay" }));
+  els.btnMode.addEventListener("click", () => {
+    const isParent = lastState && lastState.config && lastState.config.mode === "parent_farmer";
+    postAction({
+      action: "update_config",
+      patch: { mode: isParent ? "scoremaxxer" : "parent_farmer" }
+    });
+  });
+  els.btnHide.addEventListener("click", () => postAction({ action: "toggle_hide_all_ui" }));
+
+  // Gear icon & OFF-by-default section toggles
+  els.btnGear.addEventListener("click", () => {
+    ui.drawer = !ui.drawer;
+    syncDrawerVisibility();
+  });
+  els.togCommentary.addEventListener("click", () => {
+    ui.commentary = !ui.commentary;
+    syncDrawerVisibility();
+    if (ui.commentary) poll();
+  });
+  els.togSettings.addEventListener("click", () => {
+    ui.settings = !ui.settings;
+    syncDrawerVisibility();
+    if (ui.settings) poll();
+  });
+  els.togSched.addEventListener("click", () => {
+    ui.sched = !ui.sched;
+    syncDrawerVisibility();
+    if (ui.sched) {
+      fetchScheduleCatalog(false);
+      poll();
+    }
+  });
+  els.togLogs.addEventListener("click", () => {
+    ui.logs = !ui.logs;
+    syncDrawerVisibility();
+    if (ui.logs) poll();
+  });
+
+  // Sweepy Settings controls
+  document.querySelectorAll(".chk-btn[data-cfg]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const k = btn.dataset.cfg;
+      const cur = !!(lastState && lastState.config && lastState.config[k]);
+      const patch = {};
+      patch[k] = !cur;
+      postAction({ action: "update_config", patch });
+    });
+  });
+  els.selEngine.addEventListener("change", () => {
+    postAction({ action: "update_config", patch: { brain_engine: els.selEngine.value } });
+  });
+  els.selProfile.addEventListener("change", () => {
+    postAction({ action: "update_config", patch: { nn_model_profile: els.selProfile.value } });
+  });
+  els.btnReask.addEventListener("click", () => postAction({ action: "reask" }));
+  els.btnReset.addEventListener("click", () => postAction({ action: "reset" }));
+  els.btnReloadCfg.addEventListener("click", async () => {
+    const res = await postAction({ action: "reload_config" });
+    if (ui.sched) fetchScheduleCatalog(true);
+    if (!res.ok && ui.sched) {
+      showSchedError((res.data && res.data.error) || "Could not reload config.");
+    }
+  });
+
+  // Schedules & Presets controls
+  els.selBlueprint.addEventListener("change", () => {
+    postAction({
+      action: "update_config",
+      patch: { strategy_coach: { blueprint: { preset_slug: els.selBlueprint.value } } }
+    });
+  });
+
+  els.btnDismissErr.addEventListener("click", () => showSchedError(""));
+
+  els.selSchedule.addEventListener("change", async () => {
+    const slug = els.selSchedule.value;
+    if (slug === "custom") return;
+    showSchedError("");
+    showSchedInfo("");
+    const res = await postAction({ action: "apply_schedule_preset", slug }, { skipPoll: true });
+    if (!res.ok) {
+      showSchedError((res.data && res.data.error) || "Could not load preset.");
+      renderSchedulePresetsDropdown();
+      return;
+    }
+    if (schedState.catalog && res.data) {
+      schedState.catalog.schedule = res.data.schedule || {};
+      schedState.catalog.schedule_preset = res.data.schedule_preset || slug;
+      schedState.catalog.warnings = res.data.warnings || [];
+      schedState.catalog.warnings_by_turn = res.data.warnings_by_turn || {};
+      schedState.catalog.goal_clashes = res.data.goal_clashes || [];
+      renderSchedulePresetsDropdown();
+      renderSchedulePicker();
+    }
+    poll();
+  });
+
+  els.btnAutoFitMileDirt.addEventListener("click", async () => {
+    showSchedError("");
+    showSchedInfo("");
+    const res = await postAction({ action: "auto_fit_mile_dirt" }, { skipPoll: true });
+    if (!res.ok) {
+      showSchedError((res.data && res.data.error) || "Could not auto-fit schedule.");
+      return;
+    }
+    if (res.data) {
+      const cnt = Number(res.data.count || 0);
+      const nm = (res.data.chara_name && String(res.data.chara_name).trim()) || "active trainee";
+      showSchedInfo("Fitted " + cnt + " G1s for " + nm);
+      if (schedState.catalog) {
+        schedState.catalog.schedule = res.data.schedule || {};
+        schedState.catalog.schedule_preset = res.data.schedule_preset || "custom";
+        schedState.catalog.warnings = res.data.warnings || [];
+        schedState.catalog.warnings_by_turn = res.data.warnings_by_turn || {};
+        schedState.catalog.goal_clashes = res.data.goal_clashes || [];
+        renderSchedulePresetsDropdown();
+        renderSchedulePicker();
+      }
+    }
+    poll();
+  });
+
+  els.btnClearSched.addEventListener("click", async () => {
+    showSchedError("");
+    showSchedInfo("");
+    const res = await postAction({ action: "apply_schedule_preset", slug: "none" }, { skipPoll: true });
+    if (res.ok && schedState.catalog) {
+      schedState.catalog.schedule = {};
+      schedState.catalog.schedule_preset = "none";
+      schedState.catalog.warnings = [];
+      schedState.catalog.warnings_by_turn = {};
+      schedState.catalog.goal_clashes = [];
+      renderSchedulePresetsDropdown();
+      renderSchedulePicker();
+    }
+    poll();
+  });
+
+  async function saveCurrentPreset() {
+    const name = (els.inpPresetName.value || "").trim();
+    showSchedError("");
+    const res = await postAction({ action: "save_custom_preset", name }, { skipPoll: true });
+    if (!res.ok) {
+      showSchedError((res.data && res.data.error) || "Could not save preset.");
+      return;
+    }
+    els.inpPresetName.value = "";
+    if (schedState.catalog && res.data) {
+      schedState.catalog.custom_presets = res.data.custom_presets || [];
+      schedState.catalog.schedule_preset = res.data.schedule_preset || res.data.slug;
+      renderSchedulePresetsDropdown();
+    }
+    poll();
+  }
+
+  els.btnSavePreset.addEventListener("click", saveCurrentPreset);
+  els.inpPresetName.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      saveCurrentPreset();
+    }
+  });
+
+  els.btnDelPreset.addEventListener("click", async () => {
+    const slug = els.selSchedule.value;
+    showSchedError("");
+    const res = await postAction({ action: "delete_custom_preset", slug }, { skipPoll: true });
+    if (!res.ok) {
+      showSchedError((res.data && res.data.error) || "Could not delete preset.");
+      return;
+    }
+    if (schedState.catalog && res.data) {
+      schedState.catalog.custom_presets = res.data.custom_presets || [];
+      schedState.catalog.schedule_preset = res.data.schedule_preset || "custom";
+      renderSchedulePresetsDropdown();
+    }
+    poll();
+  });
+
+  els.btnForceSched.addEventListener("click", () => {
+    const cur = !!(lastState && lastState.config && lastState.config.force_schedule_in_scoremaxxer);
+    postAction({ action: "update_config", patch: { force_schedule_in_scoremaxxer: !cur } });
+  });
+
+  document.querySelectorAll(".chip[data-yr]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      schedState.filterYear = btn.dataset.yr;
+      document.querySelectorAll(".chip[data-yr]").forEach((b) => b.classList.toggle("on", b === btn));
+      renderSchedulePicker();
+    });
+  });
+  document.querySelectorAll(".chip[data-gr]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      schedState.filterGrade = btn.dataset.gr;
+      document.querySelectorAll(".chip[data-gr]").forEach((b) => b.classList.toggle("on", b === btn));
+      renderSchedulePicker();
+    });
+  });
+  document.querySelectorAll(".chip[data-sf]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      schedState.filterSurface = btn.dataset.sf;
+      document.querySelectorAll(".chip[data-sf]").forEach((b) => b.classList.toggle("on", b === btn));
+      renderSchedulePicker();
+    });
+  });
+  els.inpRaceSearch.addEventListener("input", () => {
+    schedState.search = els.inpRaceSearch.value || "";
+    renderSchedulePicker();
+  });
+
+  els.schedList.addEventListener("click", async (e) => {
+    const row = e.target.closest(".race-row");
+    if (!row) return;
+    const turn = Number(row.dataset.turn);
+    const pid = Number(row.dataset.pid);
+    const isSel = row.dataset.sel === "1";
+    showSchedError("");
+    const payload = isSel
+      ? { action: "set_schedule_race", turn, program_id: null }
+      : { action: "set_schedule_race", turn, program_id: pid };
+    const res = await postAction(payload, { skipPoll: true });
+    if (!res.ok) {
+      showSchedError((res.data && res.data.error) || "Race pick blocked.");
+      return;
+    }
+    if (schedState.catalog && res.data) {
+      schedState.catalog.schedule = res.data.schedule || {};
+      schedState.catalog.schedule_preset = res.data.schedule_preset || "custom";
+      schedState.catalog.warnings = res.data.warnings || [];
+      schedState.catalog.warnings_by_turn = res.data.warnings_by_turn || {};
+      schedState.catalog.goal_clashes = res.data.goal_clashes || [];
+      renderSchedulePresetsDropdown();
+      renderSchedulePicker();
+    }
+    poll();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "F8") {
+      e.preventDefault();
+      postAction({ action: "toggle_autoplay" });
+    }
+  });
+
+  function buildStateUrl() {
+    const q = [];
+    if (ui.commentary) q.push("commentary=1");
+    if (ui.sched) q.push("sched=1");
+    if (ui.logs) q.push("logs=1");
+    return q.length ? ("/api/state?" + q.join("&")) : "/api/state";
+  }
+
+  async function poll() {
+    try {
+      const res = await fetch(buildStateUrl(), { cache: "no-store" });
+      if (!res.ok) throw new Error("http " + res.status);
+      const data = await res.json();
+      render(data);
+    } catch (_) {
+      els.dot.style.background = "#eb8099";
+      els.statusTxt.textContent = "Disconnected";
+      els.win.style.borderColor = "rgba(255,255,255,0.10)";
+    }
+  }
+
+  function schedulePoll() {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(poll, document.hidden ? 1500 : 650);
+  }
+  document.addEventListener("visibilitychange", schedulePoll);
+
+  window.addEventListener("load", () => {
+    fitWindow(true);
+    setTimeout(() => fitWindow(true), 120);
+  });
+
+  poll();
+  schedulePoll();
+})();
+</script>
+</body>
+</html>

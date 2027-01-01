@@ -11,13 +11,14 @@ use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::{json, Value as J};
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -28,6 +29,7 @@ use windows_sys::Win32::Networking::WinHttp::{
 
 const UA: &str = "Trackside-Sweepy/2.0";
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_READ_CHUNK_BYTES: usize = 64 * 1024;
 const GM_JOB_MAX_WAIT_SECS: u64 = 600;
 
 const VALID_BRAIN_OPS: &[&str] = &[
@@ -85,6 +87,38 @@ impl Drop for Handle {
     }
 }
 
+/// Process-wide WinHTTP session handle. Microsoft documents `WinHttpOpen` HINTERNET session
+/// handles as thread-safe and explicitly recommends reusing one per process so HTTP keep-alive
+/// connection pooling & TLS session resumption stay warm instead of churning sockets on every
+/// 200-500ms `/v1/gm/jobs` poll.
+struct SharedSession(*mut c_void);
+unsafe impl Send for SharedSession {}
+unsafe impl Sync for SharedSession {}
+
+fn shared_session() -> Result<*mut c_void, BrainError> {
+    static SESS: OnceLock<SharedSession> = OnceLock::new();
+    let ptr = SESS
+        .get_or_init(|| {
+            let ua = wide(UA);
+            let h = unsafe {
+                WinHttpOpen(
+                    ua.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            };
+            SharedSession(h)
+        })
+        .0;
+    if ptr.is_null() {
+        Err(BrainError::msg("WinHttpOpen failed"))
+    } else {
+        Ok(ptr)
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -112,11 +146,26 @@ fn parse_url(url: &str) -> Result<ParsedUrl, BrainError> {
     } else {
         "/".to_string()
     };
-    let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+    let default_port = if https { 443 } else { 80 };
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let close = after_open
+            .find(']')
+            .ok_or_else(|| BrainError::msg("unclosed IPv6 host in api_url"))?;
+        let h = &after_open[..close];
+        let rem = &after_open[close + 1..];
+        let p = if rem.is_empty() {
+            default_port
+        } else if let Some(ps) = rem.strip_prefix(':') {
+            ps.parse::<u16>().map_err(|_| BrainError::msg("bad port in api_url"))?
+        } else {
+            return Err(BrainError::msg("bad host/port in api_url"));
+        };
+        (h.to_string(), p)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
         let port_n = p.parse::<u16>().map_err(|_| BrainError::msg("bad port in api_url"))?;
         (h.to_string(), port_n)
     } else {
-        (host_port.to_string(), if https { 443 } else { 80 })
+        (host_port.to_string(), default_port)
     };
     if host.is_empty() {
         return Err(BrainError::msg("api_url missing host"));
@@ -140,28 +189,17 @@ fn http_request(
     timeout_ms: i32,
 ) -> Result<RawResp, BrainError> {
     let parsed = parse_url(url)?;
-    let ua = wide(UA);
+    let session = shared_session()?;
     let host_w = wide(&parsed.host);
     let path_w = wide(&parsed.path);
     let verb_w = wide(method);
     let headers_w = wide(headers);
 
     unsafe {
-        let session = Handle(WinHttpOpen(
-            ua.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            ptr::null(),
-            ptr::null(),
-            0,
-        ));
-        if session.0.is_null() {
-            return Err(BrainError::msg("WinHttpOpen failed"));
-        }
-        WinHttpSetTimeouts(session.0, 10_000, 15_000, timeout_ms, timeout_ms);
-
-        let connect = Handle(WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0));
+        let connect = Handle(WinHttpConnect(session, host_w.as_ptr(), parsed.port, 0));
         if connect.0.is_null() {
-            return Err(BrainError::msg("WinHttpConnect failed"));
+            let err = GetLastError();
+            return Err(BrainError::msg(format!("WinHttpConnect failed (err={err})")));
         }
 
         let flags = if parsed.https { WINHTTP_FLAG_SECURE } else { 0 };
@@ -175,8 +213,11 @@ fn http_request(
             flags,
         ));
         if request.0.is_null() {
-            return Err(BrainError::msg("WinHttpOpenRequest failed"));
+            let err = GetLastError();
+            return Err(BrainError::msg(format!("WinHttpOpenRequest failed (err={err})")));
         }
+
+        WinHttpSetTimeouts(request.0, 10_000, 15_000, timeout_ms, timeout_ms);
 
         let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         WinHttpSetOption(
@@ -189,53 +230,78 @@ fn http_request(
         let (hptr, hlen) = if headers.is_empty() {
             (ptr::null(), 0u32)
         } else {
-            (headers_w.as_ptr(), (headers_w.len() - 1) as u32)
+            (headers_w.as_ptr(), headers_w.len().saturating_sub(1) as u32)
         };
         let (bptr, blen) = match body {
-            Some(b) if !b.is_empty() => (b.as_ptr() as *const c_void, b.len() as u32),
+            Some(b) if !b.is_empty() => {
+                let len_u32 = u32::try_from(b.len())
+                    .map_err(|_| BrainError::msg("request body too large"))?;
+                (b.as_ptr() as *const c_void, len_u32)
+            }
             _ => (ptr::null(), 0u32),
         };
 
         if WinHttpSendRequest(request.0, hptr, hlen, bptr, blen, blen, 0) == 0 {
-            return Err(BrainError::msg(format!("{method} request failed ({url}): WinHttpSendRequest")));
+            let err = GetLastError();
+            return Err(BrainError::msg(format!(
+                "{method} request failed ({url}): WinHttpSendRequest (err={err})"
+            )));
         }
         if WinHttpReceiveResponse(request.0, ptr::null_mut()) == 0 {
-            return Err(BrainError::msg(format!("{method} request failed ({url}): WinHttpReceiveResponse")));
+            let err = GetLastError();
+            return Err(BrainError::msg(format!(
+                "{method} request failed ({url}): WinHttpReceiveResponse (err={err})"
+            )));
         }
 
         let mut status: u32 = 0;
         let mut slen: u32 = 4;
-        WinHttpQueryHeaders(
+        if WinHttpQueryHeaders(
             request.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             ptr::null(),
             &mut status as *mut u32 as *mut c_void,
             &mut slen,
             ptr::null_mut(),
-        );
+        ) == 0
+        {
+            let err = GetLastError();
+            return Err(BrainError::msg(format!("WinHttpQueryHeaders failed (err={err})")));
+        }
 
         let mut out = Vec::new();
         loop {
             let mut avail: u32 = 0;
             if WinHttpQueryDataAvailable(request.0, &mut avail) == 0 {
-                return Err(BrainError::msg("WinHttpQueryDataAvailable failed"));
+                let err = GetLastError();
+                return Err(BrainError::msg(format!(
+                    "WinHttpQueryDataAvailable failed (err={err})"
+                )));
             }
             if avail == 0 {
                 break;
             }
-            if out.len() + avail as usize > MAX_RESPONSE_BYTES {
+            let old_len = out.len();
+            if old_len.checked_add(avail as usize).map_or(true, |n| n > MAX_RESPONSE_BYTES) {
                 return Err(BrainError::msg("response too large"));
             }
-            let mut buf = vec![0u8; avail as usize];
+            let to_read = (avail as usize).min(MAX_READ_CHUNK_BYTES);
+            out.resize(old_len + to_read, 0);
             let mut read: u32 = 0;
-            if WinHttpReadData(request.0, buf.as_mut_ptr() as *mut c_void, avail, &mut read) == 0 {
-                return Err(BrainError::msg("WinHttpReadData failed"));
+            if WinHttpReadData(
+                request.0,
+                out[old_len..].as_mut_ptr() as *mut c_void,
+                to_read as u32,
+                &mut read,
+            ) == 0
+            {
+                let err = GetLastError();
+                return Err(BrainError::msg(format!("WinHttpReadData failed (err={err})")));
             }
+            out.truncate(old_len + read as usize);
             if read == 0 {
                 break;
             }
-            buf.truncate(read as usize);
-            out.extend_from_slice(&buf);
         }
 
         Ok(RawResp {
@@ -297,44 +363,47 @@ fn decode_body_json(raw: &[u8]) -> Result<J, BrainError> {
     Ok(parsed)
 }
 
-fn error_code_from_body(raw: &[u8]) -> Option<String> {
-    let parsed = decode_body_json(raw).ok()?;
+/// Parse both `code` and `detail` in a single gunzip + JSON decode pass.
+fn error_code_and_detail_from_body(raw: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(parsed) = decode_body_json(raw) else {
+        return (None, None);
+    };
+    let mut code = None;
     for key in ["code", "error"] {
         if let Some(val) = parsed.get(key) {
             if let Some(s) = val.as_str() {
                 let t = s.trim();
                 if !t.is_empty() {
-                    return Some(t.to_string());
+                    code = Some(t.to_string());
+                    break;
                 }
             } else if let Some(inner) = val.get("code").and_then(|v| v.as_str()) {
                 let t = inner.trim();
                 if !t.is_empty() {
-                    return Some(t.to_string());
+                    code = Some(t.to_string());
+                    break;
                 }
             }
         }
     }
-    None
-}
-
-fn error_detail_from_body(raw: &[u8]) -> Option<String> {
-    let parsed = decode_body_json(raw).ok()?;
-    let d = parsed.get("detail")?;
-    let s = if let Some(s) = d.as_str() {
-        s
-    } else if let Some(s) = d.get("message").and_then(|v| v.as_str()) {
-        s
-    } else if let Some(s) = d.get("detail").and_then(|v| v.as_str()) {
-        s
-    } else {
-        return None;
-    };
-    let compact = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.is_empty() {
-        None
-    } else {
-        Some(compact.chars().take(200).collect())
-    }
+    let detail = parsed.get("detail").and_then(|d| {
+        let s = if let Some(s) = d.as_str() {
+            s
+        } else if let Some(s) = d.get("message").and_then(|v| v.as_str()) {
+            s
+        } else if let Some(s) = d.get("detail").and_then(|v| v.as_str()) {
+            s
+        } else {
+            return None;
+        };
+        let compact = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if compact.is_empty() {
+            None
+        } else {
+            Some(compact.chars().take(200).collect())
+        }
+    });
+    (code, detail)
 }
 
 fn scenario_seg(scenario_id: i64) -> &'static str {
@@ -371,8 +440,8 @@ pub fn meta(api_url: &str, api_key: &str) -> Result<J, BrainError> {
     let url = format!("{}/v1/meta", api_url.trim_end_matches('/'));
     let resp = http_request("GET", &url, &auth_headers(api_key, ""), None, 15_000)?;
     if resp.status != 200 {
-        let code = error_code_from_body(&resp.body);
-        let detail = error_detail_from_body(&resp.body).unwrap_or_else(|| format!("meta: HTTP {}", resp.status));
+        let (code, detail_opt) = error_code_and_detail_from_body(&resp.body);
+        let detail = detail_opt.unwrap_or_else(|| format!("meta: HTTP {}", resp.status));
         return Err(BrainError::http(detail, resp.status, code));
     }
     let parsed = decode_body_json(&resp.body)?;
@@ -386,8 +455,8 @@ pub fn request_new_key(api_url: &str) -> Result<String, BrainError> {
     let url = format!("{}/v1/keys", api_url.trim_end_matches('/'));
     let resp = http_request("POST", &url, &auth_headers("", ""), Some(&[]), 15_000)?;
     if resp.status != 200 {
-        let code = error_code_from_body(&resp.body);
-        let detail = error_detail_from_body(&resp.body).unwrap_or_else(|| format!("keys: HTTP {}", resp.status));
+        let (code, detail_opt) = error_code_and_detail_from_body(&resp.body);
+        let detail = detail_opt.unwrap_or_else(|| format!("keys: HTTP {}", resp.status));
         return Err(BrainError::http(detail, resp.status, code));
     }
     let parsed = decode_body_json(&resp.body)?;
@@ -414,8 +483,8 @@ pub fn close_career(api_url: &str, api_key: &str, viewer_id_hash: &str, scenario
     let hdr = auth_headers(api_key, "Content-Type: application/json\r\nContent-Encoding: gzip\r\n");
     let resp = http_request("POST", &url, &hdr, Some(&gz), 15_000)?;
     if resp.status != 200 {
-        let code = error_code_from_body(&resp.body);
-        let detail = error_detail_from_body(&resp.body).unwrap_or_else(|| format!("close: HTTP {}", resp.status));
+        let (code, detail_opt) = error_code_and_detail_from_body(&resp.body);
+        let detail = detail_opt.unwrap_or_else(|| format!("close: HTTP {}", resp.status));
         return Err(BrainError::http(detail, resp.status, code));
     }
     decode_body_json(&resp.body)
@@ -470,29 +539,49 @@ where
         "Content-Type: application/json\r\nContent-Encoding: gzip\r\n"
     };
 
-    let mut resp = None;
-    for attempt in 0..2 {
+    let mut refreshed_key = false;
+    let mut transient_retries: u32 = 0;
+    let resp = loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(BrainError::cancelled());
         }
         let hdr = auth_headers(api_key, extra);
-        let r = http_request("POST", &url, &hdr, Some(&gz), timeout_ms).map_err(|e| {
-            BrainError::msg(format!("decide request failed ({url}): {}", e.message))
-        })?;
-        if attempt == 0
-            && r.status == 403
-            && error_code_from_body(&r.body).as_deref() == Some("key_exhausted")
-        {
-            let new_key = request_new_key(base)?;
-            *api_key = new_key.clone();
-            on_key_refresh(&new_key);
-            continue;
+        let r = match http_request("POST", &url, &hdr, Some(&gz), timeout_ms) {
+            Ok(r) => r,
+            Err(e) => {
+                if transient_retries < 2 {
+                    transient_retries += 1;
+                    let backoff = Duration::from_millis(500 * transient_retries as u64);
+                    sleep_cancellable(backoff, cancel)?;
+                    continue;
+                }
+                return Err(BrainError::msg(format!(
+                    "decide request failed ({url}): {}",
+                    e.message
+                )));
+            }
+        };
+        if !refreshed_key && r.status == 403 {
+            let (code, _) = error_code_and_detail_from_body(&r.body);
+            if code.as_deref() == Some("key_exhausted") {
+                refreshed_key = true;
+                let new_key = request_new_key(base)?;
+                *api_key = new_key.clone();
+                on_key_refresh(&new_key);
+                continue;
+            }
         }
-        resp = Some(r);
-        break;
-    }
-
-    let resp = resp.ok_or_else(|| BrainError::msg("decide missing response"))?;
+        if matches!(r.status, 502 | 503 | 504) && transient_retries < 2 {
+            let (code, _) = error_code_and_detail_from_body(&r.body);
+            if !matches!(code.as_deref(), Some("gm_disabled") | Some("scenario_unavailable")) {
+                transient_retries += 1;
+                let backoff = Duration::from_millis(600 * transient_retries as u64);
+                sleep_cancellable(backoff, cancel)?;
+                continue;
+            }
+        }
+        break r;
+    };
 
     if resp.status == 202 && seg == "gm" {
         let queued = decode_body_json(&resp.body)?;
@@ -508,7 +597,7 @@ where
     }
 
     if resp.status != 200 {
-        let code = error_code_from_body(&resp.body);
+        let (code, detail_opt) = error_code_and_detail_from_body(&resp.body);
         if seg == "gm"
             && (resp.status == 404 || (resp.status == 503 && code.as_deref() == Some("gm_disabled")))
         {
@@ -518,7 +607,7 @@ where
                 Some("scenario_unavailable".into()),
             ));
         }
-        let detail = error_detail_from_body(&resp.body).unwrap_or_else(|| format!("decide: HTTP {}", resp.status));
+        let detail = detail_opt.unwrap_or_else(|| format!("decide: HTTP {}", resp.status));
         return Err(BrainError::http(detail, resp.status, code));
     }
 
@@ -591,7 +680,7 @@ where
             return validate_decision(decode_body_json(&resp.body)?);
         }
 
-        let code = error_code_from_body(&resp.body);
+        let (code, detail_opt) = error_code_and_detail_from_body(&resp.body);
         if matches!(resp.status, 502 | 503 | 504)
             && !matches!(code.as_deref(), Some("gm_disabled") | Some("scenario_unavailable"))
         {
@@ -602,7 +691,63 @@ where
                 continue;
             }
         }
-        let detail = error_detail_from_body(&resp.body).unwrap_or_else(|| format!("job poll: HTTP {}", resp.status));
+        let detail = detail_opt.unwrap_or_else(|| format!("job poll: HTTP {}", resp.status));
         return Err(BrainError::http(detail, resp.status, code));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_url_supports_https_loopback_and_ipv6_brackets() {
+        let u1 = parse_url("https://mayano.top/sweepy/v1/meta").unwrap();
+        assert!(u1.https);
+        assert_eq!(u1.host, "mayano.top");
+        assert_eq!(u1.port, 443);
+        assert_eq!(u1.path, "/sweepy/v1/meta");
+
+        let u2 = parse_url("http://127.0.0.1:8787/v1/gm/decide").unwrap();
+        assert!(!u2.https);
+        assert_eq!(u2.host, "127.0.0.1");
+        assert_eq!(u2.port, 8787);
+
+        let u3 = parse_url("http://[::1]:9000/v1/meta").unwrap();
+        assert!(!u3.https);
+        assert_eq!(u3.host, "::1");
+        assert_eq!(u3.port, 9000);
+        assert_eq!(u3.path, "/v1/meta");
+
+        let u4 = parse_url("http://[::1]/v1/meta").unwrap();
+        assert!(!u4.https);
+        assert_eq!(u4.host, "::1");
+        assert_eq!(u4.port, 80);
+
+        // Plain HTTP to non-loopback host must be rejected
+        assert!(parse_url("http://example.com/v1/meta").is_err());
+        assert!(parse_url("http://[2001:db8::1]:80/v1/meta").is_err());
+        assert!(parse_url("http://[::1/v1/meta").is_err());
+    }
+
+    #[test]
+    fn error_code_and_detail_decodes_plain_and_gzip_in_one_pass() {
+        let raw = br#"{"code":"key_exhausted","detail":{"message":"  daily   quota reached  "}}"#;
+        let (code, detail) = error_code_and_detail_from_body(raw);
+        assert_eq!(code.as_deref(), Some("key_exhausted"));
+        assert_eq!(detail.as_deref(), Some("daily quota reached"));
+
+        let gz = gzip_compress(raw).unwrap();
+        let (code2, detail2) = error_code_and_detail_from_body(&gz);
+        assert_eq!(code2.as_deref(), Some("key_exhausted"));
+        assert_eq!(detail2.as_deref(), Some("daily quota reached"));
+    }
+
+    #[test]
+    fn decode_body_json_rejects_oversized_gzip_bomb() {
+        let big = vec![b' '; MAX_RESPONSE_BYTES + 128];
+        let gz = gzip_compress(&big).unwrap();
+        let err = decode_body_json(&gz).unwrap_err();
+        assert!(err.message.contains("too large"));
     }
 }

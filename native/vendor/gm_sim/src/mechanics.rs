@@ -292,6 +292,7 @@ pub struct FacilityBoard {
     pub actual_energy_delta: i32, // Actual post-click energy delta (with passive Darley Red EnRed!)
     pub fail_pct: i32,          // 0..=99
     pub partners_count: u8,
+    pub extra_npc_partners: u8, // Director Akikawa (102) / Reporter Otonashi (103): +5% partner mult each
     pub unbonded_partners: u8,
     pub has_ancestors: bool,
     pub rainbow_count: u8,
@@ -822,10 +823,10 @@ pub fn sample_goals(
 ) -> ([i32; 5], [i32; 5], [i32; 3], bool) {
     if preset == CareerPreset::SatonoDiamondCm24 {
         // Official GM base caps [1500, 1400, 1500, 1300, 1300] (P1-7);
-        // 12★ Power + 6★ Guts initial blue sparks raise ONLY Power & Guts caps (+40..+60 Pow, +20..+30 Gut)!
+        // 15★ Power + 3★ Guts initial blue sparks raise ONLY Power & Guts caps (live +64 Pow, +13 Gut)!
         let mut caps = GM_BASE_CAPS;
-        caps[2] += rng.gen_range(40..=60); // 12★ Power cap boost
-        caps[3] += rng.gen_range(20..=30); // 6★ Guts cap boost
+        caps[2] += rng.gen_range(58..=70); // 15★ Power cap boost (mean +64)
+        caps[3] += rng.gen_range(10..=16); // 3★ Guts cap boost (mean +13)
 
         // 106702 CM24 Long S Ace targets
         let base = [1500, 1200, 1200, 900, 1180];

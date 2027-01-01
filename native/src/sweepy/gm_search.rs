@@ -361,14 +361,38 @@ pub fn reconstruct_live_gm_env(
     env.mood = j_i64_opt(chara.and_then(|c| c.get("motivation")))
         .unwrap_or(3)
         .clamp(1, 5) as i32;
-    env.skill_points = j_i64(chara.and_then(|c| c.get("skill_point"))).max(0) as i32;
+    let raw_sp = j_i64(chara.and_then(|c| c.get("skill_point"))).max(0) as i32;
+    let (total_spent_sp, extra_unmodeled_sp) = nn_ev::estimate_midrun_spent_sp(chara, turn_i64);
+    // Keep `env.skill_points` (obs[7]) in-distribution for v20b while preserving EXACT
+    // `total_earned_sp = env.skill_points + env.ramonu_sp_spent = raw_sp + total_spent_sp`
+    // at T78 terminal!
+    env.skill_points = raw_sp + extra_unmodeled_sp;
+    env.ramonu_sp_spent = (total_spent_sp - extra_unmodeled_sp).max(0);
+    // Reconstruct `hints_collected` & `useful_hint_score` from live `skill_tips_array` so
+    // T62-T78 terminal rollouts don't suffer a -0.9 V cliff or 2x late-game hint-decay inflation!
+    if let Some(tips) = chara
+        .and_then(|c| c.get("skill_tips_array"))
+        .and_then(|v| v.as_array())
+    {
+        let mut hints_cnt = 0i32;
+        let mut hint_score = 0.0f32;
+        for _ in tips {
+            let decay = 1.0 / (1.0 + 0.025 * hints_cnt as f32);
+            hint_score = (hint_score + 24.0 * decay).min(950.0);
+            hints_cnt += 1;
+        }
+        env.hints_collected = hints_cnt;
+        env.useful_hint_score = hint_score;
+    }
     env.fans = j_i64(chara.and_then(|c| c.get("fans"))).max(1) as i32;
     env.consecutive_races = gemini::consecutive_races_before(state, turn_i64) as i32;
     env.g1_wins = count_g1_wins(state) as i32;
+    env.g23_wins = nn_ev::count_g23_wins(state) as i32;
     env.fan_gate_failed = false;
 
-    // 2. Bad conditions (exact `chara_effect_id_array` IDs matching `gemini::extract_bad_conditions`)
+    // 2. Bad & positive training conditions (`chara_effect_id_array`)
     env.practice_poor = false;
+    env.practice_perfect = false;
     env.skin_outbreak = false;
     env.night_owl = false;
     env.other_bad_cond = false;
@@ -381,11 +405,31 @@ pub fn reconstruct_live_gm_env(
                 1 => env.night_owl = true,
                 3 => env.skin_outbreak = true,
                 6 => env.practice_poor = true,
+                10 => env.practice_perfect = true,
                 2 | 4 | 5 | 12 => env.other_bad_cond = true,
                 _ => {}
             }
         }
     }
+
+    // Actual Ramonu (30134) unique TrEff from live `skill_array`:
+    // Official Cygames rule (`type=116, value_0=1`): +4% TrEff per owned positive Velocity
+    // skill (`icon_id` 20011/20012/20013/20016, including Velocity uniques), capped at 5 = +20%.
+    // Excludes greens, recoveries, accels, and purple debuffs!
+    env.ramonu_tr_eff_override = chara
+        .and_then(|c| c.get("skill_array"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            let bought = arr
+                .iter()
+                .filter(|r| {
+                    let sid = j_i64(r.get("skill_id"));
+                    sid > 0 && crate::skill_advisor::is_velocity_skill(sid as i32)
+                })
+                .count()
+                .min(5);
+            (bought as f32) * 0.04
+        });
 
     // 3. Support cards & live bond evaluations
     let mut eval_by_partner: BTreeMap<i64, i64> = BTreeMap::new();
@@ -432,13 +476,21 @@ pub fn reconstruct_live_gm_env(
     if anc_pos.is_none() {
         anc_pos = anc.partner_pos;
     }
-    env.anc_bond = anc_pos
-        .and_then(|p| eval_by_partner.get(&p).copied())
-        .unwrap_or(20)
-        .clamp(0, 100) as i32;
-    env.anc_unlocked = anc.outing_unlocked;
-    env.anc_passion_turns = if anc.passion_active { 2 } else { 0 };
-    env.anc_dates_remaining = anc.dates_remaining.unwrap_or(0).clamp(0, 5) as i32;
+    if let Some(p) = anc_pos {
+        env.anc_bond = eval_by_partner
+            .get(&p)
+            .copied()
+            .unwrap_or(20)
+            .clamp(0, 100) as i32;
+        env.anc_unlocked = anc.outing_unlocked;
+        env.anc_passion_turns = if anc.passion_active { 2 } else { 0 };
+        env.anc_dates_remaining = anc.dates_remaining.unwrap_or(0).clamp(0, 5) as i32;
+    } else {
+        env.anc_bond = 0;
+        env.anc_unlocked = false;
+        env.anc_passion_turns = 0;
+        env.anc_dates_remaining = 0;
+    }
 
     // 5. Stats, caps, facility levels & points, growth rates
     let cur_stats = gemini::current_stats_arr(state);
@@ -515,10 +567,29 @@ pub fn reconstruct_live_gm_env(
         if let Some(tpl) = satono_card_template(sc_id) {
             env.deck[idx] = tpl;
         } else if sc_id > 0 {
-            if let Some(spec) = support_card_specialty(sc_id) {
-                env.deck[idx].specialty = spec;
-            }
-            env.deck[idx].hint_value = card_hint_value(sc_id);
+            // Construct a clean neutral Lv50 support card instead of inheriting random `sample_deck`
+            // fields (e.g. stale `is_ramonu_unique`, `wit_friendship_recov`, or mismatched `stat_bonus`)!
+            let spec = support_card_specialty(sc_id).unwrap_or(idx % 5);
+            let mut stat_bonus = [0.0f32; 5];
+            stat_bonus[spec.min(4)] = 1.0;
+            env.deck[idx] = SupportCard {
+                specialty: spec,
+                bond: 20,
+                friendship_bonus: 0.25,
+                training_eff: 0.10,
+                mood_eff: 0.20,
+                rainbow_mood_eff: 0.0,
+                specialty_priority: 50.0,
+                stat_bonus,
+                sp_bonus: 0.0,
+                hint_rate: 0.08,
+                hint_value: card_hint_value(sc_id),
+                race_bonus: 0.05,
+                energy_cost_red: 0.0,
+                failure_prot: 0.0,
+                wit_friendship_recov: if spec == 4 { 3 } else { 0 },
+                is_ramonu_unique: false,
+            };
         }
         if let Some(&bond) = eval_by_partner.get(&pid) {
             env.deck[idx].bond = bond.clamp(0, 100) as i32;
@@ -600,16 +671,22 @@ pub fn reconstruct_live_gm_env(
                 }
             }
 
-            let support_partners: Vec<i64> = cmd
+            let raw_partners: Vec<i64> = cmd
                 .get("training_partner_array")
                 .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .map(|x| j_i64(Some(x)))
-                        .filter(|&p| (1..=6).contains(&p))
-                        .collect()
-                })
+                .map(|a| a.iter().map(|x| j_i64(Some(x))).collect())
                 .unwrap_or_default();
+            let support_partners: Vec<i64> = raw_partners
+                .iter()
+                .copied()
+                .filter(|&p| (1..=6).contains(&p))
+                .collect();
+            // Director Akikawa (102) & Reporter Otonashi (103) each add +5% partner multiplier
+            // without altering support-card partner count in NN obs.
+            let extra_npc_partners = raw_partners
+                .iter()
+                .filter(|&&p| p == 102 || p == 103)
+                .count() as u8;
 
             let mut partner_mask = 0u8;
             let mut unbonded = 0u8;
@@ -721,6 +798,7 @@ pub fn reconstruct_live_gm_env(
                 actual_energy_delta,
                 fail_pct: j_i64(cmd.get("failure_rate")).clamp(0, 99) as i32,
                 partners_count: support_partners.len() as u8,
+                extra_npc_partners,
                 unbonded_partners: unbonded,
                 has_ancestors,
                 rainbow_count,
@@ -755,16 +833,39 @@ pub fn reconstruct_live_gm_env(
     env.wit_double_roll = env.board[4].shard.is_double;
 
     // 10. Mandatory race schedule & fan gates:
-    //     Keep exact Satono schedule when `card_id == 106702`, or Generalist's schedule otherwise,
-    //     and ALWAYS overwrite `mandatory_races[turn]` & `scheduled_races[turn]` from the live board!
+    //     Always zero random preset schedules first, populate exact trainee goals from
+    //     `sweepy_career_goals.json` (with 106702 Satono fallback), and ALWAYS overwrite
+    //     `mandatory_races[turn]` & `scheduled_races[turn]` from the live board!
     let is_mandatory_race = (any_fac_row && all_fac_disabled)
         || (!any_fac_row && j_i64(chara.and_then(|c| c.get("race_program_id"))) > 0);
-    if card_id == 106702 {
-        env.mandatory_races = [false; 79];
+    env.mandatory_races = [false; 79];
+    env.scheduled_races = [false; 79];
+    env.fan_gates = [0i32; 79];
+    env.mandatory_races[12] = true;
+    env.mandatory_races[78] = true;
+    let goals = cat.career_goals_for_card(card_id);
+    if !goals.is_empty() {
+        for g in goals {
+            if (1..=78).contains(&g.turn) {
+                let t = g.turn as usize;
+                if g.kind == 1 {
+                    env.mandatory_races[t] = true;
+                    let nf = cat.race_info(g.cond_id).need_fans as i32;
+                    if nf > env.fan_gates[t] {
+                        env.fan_gates[t] = nf;
+                    }
+                } else if g.kind == 3 {
+                    let req = g.req1 as i32;
+                    if req > env.fan_gates[t] {
+                        env.fan_gates[t] = req;
+                    }
+                }
+            }
+        }
+    } else if card_id == 106702 {
         for &t in &[12usize, 31, 34, 44, 48, 54, 56, 67, 68, 72, 78] {
             env.mandatory_races[t] = true;
         }
-        env.fan_gates = [0i32; 79];
         env.fan_gates[31] = 4_500;
         env.fan_gates[34] = 6_000;
         env.fan_gates[44] = 7_500;
@@ -773,14 +874,67 @@ pub fn reconstruct_live_gm_env(
         env.fan_gates[56] = 20_000;
         env.fan_gates[68] = 20_000;
         env.fan_gates[72] = 25_000;
-    } else {
-        env.mandatory_races[12] = true;
-        env.mandatory_races[78] = true;
     }
     env.mandatory_races[env.turn as usize] = is_mandatory_race;
     env.scheduled_races[env.turn as usize] = is_scheduled_race;
+    env.live_root_board = true;
 
     env
+}
+
+/// Populate `env.scheduled_races[t] = true` for all eligible future turns `t >= env.turn && t <= 78`
+/// in `cfg.parent_config.race_schedule` (when `parent_farmer` or `force_schedule_in_scoremaxxer`),
+/// applying the exact same aptitude check as `scheduled_race_for_turn` (`Dirt >= 4`, `Turf/Dist >= 5`
+/// in `parent_farmer` / `>= 6` in Ace), while preserving the caller's authoritative root-turn
+/// `is_scheduled_race` flag on `env.turn`.
+pub fn populate_future_scheduled_races(
+    env: &mut GmEnv,
+    state: &J,
+    is_scheduled_race: bool,
+    cfg: &SweepyConfig,
+) {
+    env.strict_schedule =
+        cfg.mode == "parent_farmer" && !cfg.parent_config.race_schedule.is_empty();
+    if cfg.mode == "parent_farmer" || cfg.force_schedule_in_scoremaxxer {
+        let cat = crate::sweepy::catalog::catalog();
+        let chara = state.get("chara_info");
+        let turf_apt = j_i64(chara.and_then(|c| c.get("proper_ground_turf")));
+        let dirt_apt = j_i64(chara.and_then(|c| c.get("proper_ground_dirt")));
+        let has_apt_data = turf_apt > 0 || dirt_apt > 0;
+        let min_dist_apt = if cfg.mode == "parent_farmer" { 5 } else { 6 };
+
+        for (turn_key, &pid) in &cfg.parent_config.race_schedule {
+            if pid <= 0 {
+                continue;
+            }
+            let Ok(t) = turn_key.parse::<usize>() else {
+                continue;
+            };
+            if t < (env.turn as usize) || t > (MAX_TURNS as usize) {
+                continue;
+            }
+            let info = cat.race_info(pid);
+            if has_apt_data && info.distance > 0 {
+                let is_dirt = info.ground.eq_ignore_ascii_case("Dirt");
+                let ground_apt = if is_dirt { dirt_apt } else { turf_apt };
+                let dist_apt = if info.distance <= 1400 {
+                    j_i64(chara.and_then(|c| c.get("proper_distance_short")))
+                } else if info.distance <= 1800 {
+                    j_i64(chara.and_then(|c| c.get("proper_distance_mile")))
+                } else if info.distance <= 2400 {
+                    j_i64(chara.and_then(|c| c.get("proper_distance_middle")))
+                } else {
+                    j_i64(chara.and_then(|c| c.get("proper_distance_long")))
+                };
+                let min_ground_apt = if is_dirt { 4 } else { min_dist_apt };
+                if ground_apt < min_ground_apt || dist_apt < min_dist_apt {
+                    continue;
+                }
+            }
+            env.scheduled_races[t] = true;
+        }
+    }
+    env.scheduled_races[env.turn as usize] = is_scheduled_race;
 }
 
 // ── Live Root Monte Carlo Search Entry Point ─────────────────────────────────
@@ -827,13 +981,42 @@ pub fn run_live_search(
     is_scheduled_race: bool,
     cfg: &SweepyConfig,
 ) -> Option<SearchOutput> {
+    run_live_search_with_context(
+        state,
+        turn,
+        target_stats,
+        target_goddess,
+        prefer_red_anchors,
+        mode_parent_farmer,
+        is_scheduled_race,
+        None,
+        None,
+        cfg,
+    )
+}
+
+/// Run `UmaAi`-style Root Monte Carlo Search with live `best_vol_race_grade` and live root
+/// action-mask intersection so MCTS matches live race availability & disabled/pruned actions 1:1.
+#[allow(clippy::too_many_arguments)]
+pub fn run_live_search_with_context(
+    state: &J,
+    turn: i64,
+    target_stats: [i64; 5],
+    target_goddess: [i64; 3],
+    prefer_red_anchors: bool,
+    mode_parent_farmer: bool,
+    is_scheduled_race: bool,
+    live_vol_race_grade: Option<f32>,
+    live_mask: Option<[u8; gm_sim::mechanics::NUM_ACTIONS]>,
+    cfg: &SweepyConfig,
+) -> Option<SearchOutput> {
     let chara = state.get("chara_info");
     let card_id = j_i64(chara.and_then(|c| c.get("card_id")));
     let want_key = nn_ev::resolve_profile_key(&cfg.nn_model_profile, card_id, mode_parent_farmer);
     let net = resolve_cached_net(want_key)?;
 
     let init_seed = (card_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (turn.max(1) as u64);
-    let live_env = reconstruct_live_gm_env(
+    let mut live_env = reconstruct_live_gm_env(
         state,
         turn,
         target_stats,
@@ -843,15 +1026,24 @@ pub fn run_live_search(
         is_scheduled_race,
         init_seed,
     );
+    populate_future_scheduled_races(&mut live_env, state, is_scheduled_race, cfg);
+    live_env.live_vol_race_grade = live_vol_race_grade;
     let search_seed = deterministic_state_seed(&live_env, card_id);
 
     let rollouts = cfg.search_rollouts.max(32);
+    // P1: In parent_farmer, use a deeper 14-turn lookahead (~55-85ms at 768r/8t, plus exact-to-T78
+    // at T62+ in UmaSearch) so Parent MCTS sees upcoming G1 chains, 600+/1100+ spark cliffs & Date #5!
+    let eff_depth = if mode_parent_farmer {
+        cfg.search_depth.max(14)
+    } else {
+        cfg.search_depth.max(1)
+    };
     let params = SearchParams {
         search_group_size: 32,
         search_single_max: (rollouts / 2).max(64),
         search_total_max: rollouts,
         cpuct: 1.0,
-        max_depth: cfg.search_depth.max(1),
+        max_depth: eff_depth,
         max_radical_factor: if mode_parent_farmer {
             0.0
         } else {
@@ -861,7 +1053,13 @@ pub fn run_live_search(
         rollout_temp: 0.0,
     };
 
-    Some(UmaSearch::run_search(&live_env, &net, &params, search_seed))
+    Some(UmaSearch::run_search_with_mask(
+        &live_env,
+        &net,
+        &params,
+        search_seed,
+        live_mask,
+    ))
 }
 
 #[cfg(test)]
@@ -1240,5 +1438,692 @@ mod tests {
         assert_eq!(dec.decision["params"]["endpoint"], "/single_mode_venus/spirit_use");
         assert!(dec.engine_tag.starts_with("nn_ev_mcts_"));
         assert!(dec.projected_value.is_some());
+    }
+
+    #[test]
+    fn test_non_satono_goals_neutral_cards_g1_g23_and_blue_root_parity() {
+        // Non-Satono trainee (100101 Special Week) with non-Satono support cards and NO 30137 Ancestors,
+        // plus ready Blue Wisdom and Practice Poor on a live board with custom preview gains!
+        let st = json!({
+            "chara_info": {
+                "card_id": 100101,
+                "turn": 28,
+                "scenario_id": 5,
+                "playing_state": 1,
+                "vital": 70,
+                "max_vital": 100,
+                "motivation": 4,
+                "fans": 12_000,
+                "skill_point": 450,
+                "speed": 500, "stamina": 450, "power": 420, "guts": 320, "wiz": 380,
+                "max_speed": 1500, "max_stamina": 1400, "max_power": 1400, "max_guts": 1200, "max_wiz": 1200,
+                "support_card_array": [
+                    {"position": 1, "support_card_id": 30001},
+                    {"position": 2, "support_card_id": 30002},
+                    {"position": 3, "support_card_id": 30003},
+                    {"position": 4, "support_card_id": 30004},
+                    {"position": 5, "support_card_id": 30005}
+                ],
+                "evaluation_info_array": [
+                    {"target_id": 1, "evaluation": 85},
+                    {"target_id": 2, "evaluation": 60},
+                    {"target_id": 3, "evaluation": 70},
+                    {"target_id": 4, "evaluation": 80},
+                    {"target_id": 5, "evaluation": 90}
+                ],
+                "training_level_info_array": [
+                    {"command_id": 101, "level": 3},
+                    {"command_id": 105, "level": 2},
+                    {"command_id": 102, "level": 2},
+                    {"command_id": 103, "level": 1},
+                    {"command_id": 106, "level": 3}
+                ],
+                "chara_effect_id_array": [6] // Practice Poor
+            },
+            "home_info": {
+                "command_info_array": [
+                    {
+                        "command_id": 101, "is_enable": 1, "failure_rate": 4,
+                        "training_partner_array": [1],
+                        "params_inc_dec_info_array": [
+                            {"target_type": 1, "value": 42},
+                            {"target_type": 3, "value": 15},
+                            {"target_type": 30, "value": 11},
+                            {"target_type": 10, "value": -21}
+                        ]
+                    },
+                    {"command_id": 105, "is_enable": 1, "failure_rate": 2, "training_partner_array": [], "params_inc_dec_info_array": []},
+                    {"command_id": 102, "is_enable": 1, "failure_rate": 2, "training_partner_array": [], "params_inc_dec_info_array": []},
+                    {"command_id": 103, "is_enable": 1, "failure_rate": 2, "training_partner_array": [], "params_inc_dec_info_array": []},
+                    {"command_id": 106, "is_enable": 1, "failure_rate": 0, "training_partner_array": [], "params_inc_dec_info_array": []},
+                    {"command_id": 701, "is_enable": 1},
+                    {"command_id": 401, "is_enable": 1}
+                ]
+            },
+            "venus_data_set": {
+                "venus_chara_info_array": [
+                    {"chara_id": 9040, "venus_level": 1},
+                    {"chara_id": 9041, "venus_level": 1},
+                    {"chara_id": 9042, "venus_level": 1}
+                ],
+                "venus_spirit_active_effect_info_array": [],
+                "spirit_info_array": [
+                    {"spirit_num": 1, "spirit_id": 9},  // Blue SPD
+                    {"spirit_num": 2, "spirit_id": 9},
+                    {"spirit_num": 3, "spirit_id": 9},
+                    {"spirit_num": 4, "spirit_id": 9},
+                    {"spirit_num": 5, "spirit_id": 9},
+                    {"spirit_num": 6, "spirit_id": 9},
+                    {"spirit_num": 7, "spirit_id": 9},
+                    {"spirit_num": 8, "spirit_id": 9},
+                    {"spirit_num": 15, "spirit_id": 9041} // Ready Blue
+                ]
+            },
+            "race_history": [
+                {"turn": 24, "program_id": 2801, "result_rank": 1, "grade": "G1"}, // GM scenario race -> EXCLUDED
+                {"turn": 24, "program_id": 1022, "result_rank": 1, "grade": "G1"}, // Real G1 -> counted
+                {"turn": 25, "program_id": 1030, "result_rank": 1, "grade": "G2"}  // Real G2 -> g23_wins
+            ]
+        });
+
+        let mut env = reconstruct_live_gm_env(
+            &st,
+            28,
+            [1400, 1100, 1100, 800, 1000],
+            [4, 4, 3],
+            true,
+            false,
+            false,
+            999,
+        );
+
+        // 1) G1 excludes pid >= 2000; G2/G3 populated cleanly
+        assert_eq!(env.g1_wins, 1);
+        assert_eq!(env.g23_wins, 1);
+
+        // 2) No 30137 Ancestors -> zeroed cleanly
+        assert!(!env.anc_unlocked);
+        assert_eq!(env.anc_dates_remaining, 0);
+        assert_eq!(env.anc_bond, 0);
+
+        // 3) Neutral SupportCard slots never inherit stale Ramonu unique
+        assert!(env.deck.iter().all(|c| !c.is_ramonu_unique));
+
+        // 4) Non-Satono goals come strictly from catalog (deterministic across seeds!)
+        let env2 = reconstruct_live_gm_env(
+            &st,
+            28,
+            [1400, 1100, 1100, 800, 1000],
+            [4, 4, 3],
+            true,
+            false,
+            false,
+            123456789,
+        );
+        assert_eq!(env.mandatory_races, env2.mandatory_races);
+        assert_eq!(env.fan_gates, env2.fan_gates);
+
+        // 5) Popping Blue Wisdom on live root preserves exact live server preview (`gains[0] == 42`),
+        //    increases `actual_gains[0]` (2x slate + +1 Blue Lv), and cures Practice Poor (-2% fail: 4 -> 2)!
+        let before_actual = env.board[0].actual_gains[0];
+        let (_r, done, _info) = env.step(ACT_WISDOM);
+        assert!(!done);
+        assert!(!env.practice_poor);
+        assert_eq!(env.board[0].gains[0], 42, "Live root Blue pop must preserve exact live preview gain!");
+        assert!(
+            env.board[0].actual_gains[0] > before_actual,
+            "Blue pop must strictly increase actual_gains via 2x slate + Blue TrEff ({} -> {})",
+            before_actual,
+            env.board[0].actual_gains[0]
+        );
+        assert_eq!(env.board[0].fail_pct, 2, "Curing Practice Poor on Blue pop lowers fail_pct 4 -> 2");
+    }
+
+    #[test]
+    fn test_live_mcts_t77_two_ply_wisdom_pops_yellow_for_stamina_rainbow_over_0p_wit() {
+        // Exact Run #96 T77 live board where 1-ply Wisdom search previously clicked 0p Wit (+14)
+        // because raw NN argmax ignored Yellow-boosted 2p+Anc Stamina!
+        let mut cfg = SweepyConfig::default();
+        cfg.search_enabled = true;
+        cfg.search_rollouts = 512;
+        cfg.search_depth = 14;
+        cfg.search_threads = 8;
+        cfg.radical_factor = 2.5;
+
+        let st = json!({
+            "chara_info": {
+                "card_id": 106702,
+                "turn": 77,
+                "scenario_id": 5,
+                "playing_state": 1,
+                "vital": 96,
+                "max_vital": 116,
+                "motivation": 5,
+                "fans": 260_000,
+                "skill_point": 1981,
+                "speed": 1500, "stamina": 1109, "power": 1144, "guts": 762, "wiz": 998,
+                "max_speed": 1500, "max_stamina": 1400, "max_power": 1550, "max_guts": 1320, "max_wiz": 1300,
+                "support_card_array": [
+                    {"position": 1, "support_card_id": 30028},
+                    {"position": 2, "support_card_id": 30078},
+                    {"position": 3, "support_card_id": 30016},
+                    {"position": 4, "support_card_id": 30127},
+                    {"position": 5, "support_card_id": 30134},
+                    {"position": 6, "support_card_id": 30137}
+                ],
+                "evaluation_info_array": [
+                    {"target_id": 1, "evaluation": 100},
+                    {"target_id": 2, "evaluation": 100},
+                    {"target_id": 3, "evaluation": 100},
+                    {"target_id": 4, "evaluation": 100},
+                    {"target_id": 5, "evaluation": 100},
+                    {"target_id": 6, "evaluation": 100, "is_outing": 1, "story_step": 5}
+                ],
+                "training_level_info_array": [
+                    {"command_id": 101, "level": 5},
+                    {"command_id": 105, "level": 5},
+                    {"command_id": 102, "level": 3},
+                    {"command_id": 103, "level": 2},
+                    {"command_id": 106, "level": 5}
+                ],
+                "chara_effect_id_array": []
+            },
+            "home_info": {
+                "command_info_array": [
+                    {
+                        "command_id": 101, "is_enable": 1, "failure_rate": 0,
+                        "training_partner_array": [2],
+                        "params_inc_dec_info_array": [
+                            {"target_type": 3, "value": 8},
+                            {"target_type": 30, "value": 8},
+                            {"target_type": 10, "value": -22}
+                        ]
+                    },
+                    {
+                        "command_id": 105, "is_enable": 1, "failure_rate": 0,
+                        "training_partner_array": [1, 5, 6],
+                        "params_inc_dec_info_array": [
+                            {"target_type": 2, "value": 27},
+                            {"target_type": 4, "value": 13},
+                            {"target_type": 30, "value": 10},
+                            {"target_type": 10, "value": -26}
+                        ]
+                    },
+                    {
+                        "command_id": 102, "is_enable": 1, "failure_rate": 0,
+                        "training_partner_array": [3, 4],
+                        "params_inc_dec_info_array": [
+                            {"target_type": 2, "value": 9},
+                            {"target_type": 3, "value": 17},
+                            {"target_type": 30, "value": 9},
+                            {"target_type": 10, "value": -24}
+                        ]
+                    },
+                    {
+                        "command_id": 103, "is_enable": 1, "failure_rate": 0,
+                        "training_partner_array": [4],
+                        "params_inc_dec_info_array": [
+                            {"target_type": 4, "value": 19},
+                            {"target_type": 30, "value": 7},
+                            {"target_type": 10, "value": -22}
+                        ]
+                    },
+                    {
+                        "command_id": 106, "is_enable": 1, "failure_rate": 0,
+                        "training_partner_array": [],
+                        "params_inc_dec_info_array": [
+                            {"target_type": 5, "value": 14},
+                            {"target_type": 30, "value": 6},
+                            {"target_type": 10, "value": 5}
+                        ]
+                    },
+                    {"command_id": 701, "is_enable": 1},
+                    {"command_id": 301, "is_enable": 1}
+                ]
+            },
+            "venus_data_set": {
+                "venus_chara_info_array": [
+                    {"chara_id": 9040, "venus_level": 4},
+                    {"chara_id": 9041, "venus_level": 4},
+                    {"chara_id": 9042, "venus_level": 3}
+                ],
+                "venus_spirit_active_effect_info_array": [],
+                "spirit_info_array": [
+                    {"spirit_num": 1, "spirit_id": 17},
+                    {"spirit_num": 2, "spirit_id": 17},
+                    {"spirit_num": 3, "spirit_id": 1},
+                    {"spirit_num": 4, "spirit_id": 17},
+                    {"spirit_num": 5, "spirit_id": 1},
+                    {"spirit_num": 6, "spirit_id": 17},
+                    {"spirit_num": 7, "spirit_id": 17},
+                    {"spirit_num": 8, "spirit_id": 17},
+                    {"spirit_num": 15, "spirit_id": 9042}
+                ]
+            }
+        });
+
+        let out = run_live_search(
+            &st,
+            77,
+            [1500, 1200, 1200, 900, 1180],
+            [5, 4, 3],
+            true,
+            false,
+            false,
+            &cfg,
+        )
+        .expect("GMEV weights must load for Run 96 T77 2-ply Wisdom test");
+
+        let w = out.action_stats[ACT_WISDOM as usize];
+        let wit = out.action_stats[4];
+        println!(
+            "[RUN 96 T77 2-PLY] best={} | WISDOM tail={:.3} vs WIT(0p) tail={:.3} | {}r {:.2}ms",
+            out.best_action, w.tail_value, wit.tail_value, out.total_rollouts, out.elapsed_ms
+        );
+        assert_eq!(
+            out.best_action, ACT_WISDOM,
+            "With 2-ply Wisdom search, T77 rdy=Yellow MUST pop Wisdom for 2p+Anc Stamina over 0p Wit! (wis={:.3} vs wit={:.3})",
+            w.tail_value, wit.tail_value
+        );
+        assert!(w.tail_value > wit.tail_value);
+    }
+
+    #[test]
+    fn run97_live_root_parity_tracks_npc_practice_perfect_ramonu_and_yellow_zero_drift() {
+        let st = json!({
+            "chara_info": {
+                "turn": 37,
+                "scenario_id": 5,
+                "card_id": 106702,
+                "playing_state": 1,
+                "vital": 60, "max_vital": 104, "motivation": 5,
+                "skill_point": 490, "fans": 60000,
+                "speed": 700, "stamina": 520, "power": 500, "guts": 360, "wiz": 460,
+                "max_speed": 1500, "max_stamina": 1200, "max_power": 1200, "max_guts": 1200, "max_wiz": 1200,
+                "chara_effect_id_array": [10],
+                "skill_array": [
+                    {"skill_id": 110671, "level": 4},
+                    {"skill_id": 200492, "level": 1},
+                    {"skill_id": 201661, "level": 1},
+                    {"skill_id": 210262, "level": 1}
+                ],
+                "support_card_array": [
+                    {"position": 1, "support_card_id": 30028},
+                    {"position": 2, "support_card_id": 30101},
+                    {"position": 3, "support_card_id": 30127},
+                    {"position": 4, "support_card_id": 30016},
+                    {"position": 5, "support_card_id": 30134},
+                    {"position": 6, "support_card_id": 30137}
+                ],
+                "evaluation_info_array": [
+                    {"target_id": 1, "evaluation": 100},
+                    {"target_id": 2, "evaluation": 100},
+                    {"target_id": 3, "evaluation": 100},
+                    {"target_id": 4, "evaluation": 100},
+                    {"target_id": 5, "evaluation": 100},
+                    {"target_id": 6, "evaluation": 100}
+                ]
+            },
+            "home_info": {
+                "command_info_array": [
+                    {
+                        "command_id": 601, "is_enable": 1, "failure_rate": 0,
+                        "training_partner_array": [1, 102],
+                        "params_inc_dec_info_array": [
+                            {"target_type": 1, "value": 43},
+                            {"target_type": 3, "value": 15},
+                            {"target_type": 30, "value": 10},
+                            {"target_type": 10, "value": -22}
+                        ]
+                    },
+                    {
+                        "command_id": 602, "is_enable": 1, "failure_rate": 0,
+                        "training_partner_array": [2],
+                        "params_inc_dec_info_array": [
+                            {"target_type": 2, "value": 24},
+                            {"target_type": 4, "value": 10},
+                            {"target_type": 30, "value": 8},
+                            {"target_type": 10, "value": -20}
+                        ]
+                    },
+                    {"command_id": 603, "is_enable": 1, "failure_rate": 0, "training_partner_array": [], "params_inc_dec_info_array": [{"target_type": 3, "value": 10}]},
+                    {"command_id": 604, "is_enable": 1, "failure_rate": 0, "training_partner_array": [], "params_inc_dec_info_array": [{"target_type": 4, "value": 10}]},
+                    {"command_id": 605, "is_enable": 1, "failure_rate": 0, "training_partner_array": [], "params_inc_dec_info_array": [{"target_type": 5, "value": 10}]}
+                ]
+            },
+            "venus_data_set": {
+                "venus_chara_info_array": [
+                    {"chara_id": 9040, "venus_level": 2},
+                    {"chara_id": 9041, "venus_level": 2},
+                    {"chara_id": 9042, "venus_level": 1}
+                ],
+                "venus_spirit_active_effect_info_array": [],
+                "spirit_info_array": [
+                    {"spirit_num": 1, "spirit_id": 17},
+                    {"spirit_num": 2, "spirit_id": 17},
+                    {"spirit_num": 3, "spirit_id": 17},
+                    {"spirit_num": 4, "spirit_id": 17},
+                    {"spirit_num": 5, "spirit_id": 17},
+                    {"spirit_num": 6, "spirit_id": 17},
+                    {"spirit_num": 7, "spirit_id": 17},
+                    {"spirit_num": 8, "spirit_id": 17},
+                    {"spirit_num": 15, "spirit_id": 9042}
+                ]
+            }
+        });
+
+        let mut env = reconstruct_live_gm_env(
+            &st, 37, [1500, 1200, 1200, 900, 1180], [5, 4, 3], true, false, false, 42,
+        );
+        assert!(env.practice_perfect, "chara_effect_id 10 must set practice_perfect");
+        assert_eq!(env.board[0].partners_count, 1, "support partners_count excludes Director 102");
+        assert_eq!(env.board[0].extra_npc_partners, 1, "Director 102 tracked in extra_npc_partners");
+        // 110671 (Rain Cloud Bolt, unique velocity 20013) + 201661 (Playtime's Over!, white velocity 20011) = 2 -> +8%;
+        // 200492 (Nimble Navigator, accel 20041) & 210262 (Sun's Blessing, 20191) are NOT velocity skills!
+        assert!(
+            (env.ramonu_tr_eff_override.unwrap() - 0.08).abs() < 1e-6,
+            "2 velocity skills (110671 + 201661) -> +8% Ramonu, got {:?}",
+            env.ramonu_tr_eff_override
+        );
+
+        // Popping Yellow on T37 when SPD is ALREADY a rainbow must preserve live preview (43 SPD, zero drift!)
+        let _ = env.step(ACT_WISDOM);
+        assert_eq!(env.board[0].gains[0], 43, "Already-rainbow SPD preview must stay exact 43 after Yellow pop");
+    }
+
+    #[test]
+    fn test_populate_future_scheduled_races_and_t48_red_wisdom_race_parity() {
+        let mut st = json!({
+            "chara_info": {
+                "card_id": 100401, // Maruzensky (non-mandatory T48!)
+                "turn": 48,
+                "scenario_id": 5,
+                "playing_state": 1,
+                "vital": 45,
+                "max_vital": 100,
+                "motivation": 4,
+                "fans": 120_000,
+                "skill_point": 800,
+                "speed": 740,
+                "stamina": 610,
+                "power": 660,
+                "guts": 440,
+                "wiz": 580,
+                "max_speed": 1500,
+                "max_stamina": 1300,
+                "max_power": 1400,
+                "max_guts": 1200,
+                "max_wiz": 1200,
+                "proper_ground_turf": 7,
+                "proper_ground_dirt": 4,       // Dirt D (4): allowed!
+                "proper_distance_short": 4,    // Short D (4): blocked (<5)!
+                "proper_distance_mile": 7,     // Mile A (7)
+                "proper_distance_middle": 7,   // Med A (7)
+                "proper_distance_long": 5      // Long C (5): allowed in parent_farmer, blocked in Ace!
+            },
+            "home_info": {
+                "command_info_array": [
+                    {"command_id": 101, "is_enable": 1, "failure_rate": 0, "training_partner_array": [1],
+                     "params_inc_dec_info_array": [{"target_type": 1, "value": 24}, {"target_type": 10, "value": -20}]},
+                    {"command_id": 105, "is_enable": 1, "failure_rate": 0, "training_partner_array": [],
+                     "params_inc_dec_info_array": [{"target_type": 2, "value": 16}, {"target_type": 10, "value": -19}]},
+                    {"command_id": 106, "is_enable": 1, "failure_rate": 0, "training_partner_array": [],
+                     "params_inc_dec_info_array": [{"target_type": 5, "value": 14}, {"target_type": 10, "value": 5}]},
+                    {"command_id": 401, "is_enable": 1}
+                ]
+            },
+            "venus_data_set": {
+                "venus_chara_info_array": [
+                    {"chara_id": 9040, "venus_level": 2},
+                    {"chara_id": 9041, "venus_level": 2},
+                    {"chara_id": 9042, "venus_level": 2}
+                ],
+                "venus_spirit_active_effect_info_array": [],
+                "spirit_info_array": [
+                    {"spirit_num": 1, "spirit_id": 1}, {"spirit_num": 2, "spirit_id": 1},
+                    {"spirit_num": 3, "spirit_id": 1}, {"spirit_num": 4, "spirit_id": 1},
+                    {"spirit_num": 5, "spirit_id": 1}, {"spirit_num": 6, "spirit_id": 1},
+                    {"spirit_num": 7, "spirit_id": 1}, {"spirit_num": 8, "spirit_id": 1},
+                    {"spirit_num": 15, "spirit_id": 9040}
+                ]
+            }
+        });
+
+        let mut cfg = SweepyConfig::default();
+        cfg.mode = "parent_farmer".into();
+        cfg.parent_config.race_schedule.clear();
+        cfg.parent_config.race_schedule.insert("34".into(), 1081); // Past turn (<48): ignored
+        cfg.parent_config.race_schedule.insert("52".into(), 1);    // February Stakes (Dirt 1600m): Dirt D(4)+Mile A(7) -> PASS
+        cfg.parent_config.race_schedule.insert("56".into(), 4);    // Tenno Sho Spring (Turf 3200m): Turf A(7)+Long C(5) -> PASS in parent_farmer
+        cfg.parent_config.race_schedule.insert("54".into(), 1095); // Osaka Hai / G1 Med/Short check below
+
+        // Pick a real Short race from catalog if present, else verify with Dirt E (3) below
+        let mut env = reconstruct_live_gm_env(
+            &st,
+            48,
+            [1150, 800, 1150, 650, 950],
+            [4, 4, 4],
+            true,
+            true,
+            false,
+            123,
+        );
+        env.live_vol_race_grade = Some(1.0);
+        populate_future_scheduled_races(&mut env, &st, false, &cfg);
+
+        assert!(!env.scheduled_races[34], "Past turns (< env.turn) must stay false");
+        assert!(!env.scheduled_races[48], "Root turn must preserve caller is_scheduled_race=false");
+        assert!(env.scheduled_races[52], "Dirt G1 at Dirt D(4) + Mile A(7) must be populated");
+        assert!(env.scheduled_races[56], "Long G1 at Long C(5) must be populated in parent_farmer");
+
+        // Verify Dirt E (3) blocks February Stakes (pid=1)
+        st["chara_info"]["proper_ground_dirt"] = json!(3);
+        let mut env_dirt_e = reconstruct_live_gm_env(
+            &st,
+            48,
+            [1150, 800, 1150, 650, 950],
+            [4, 4, 4],
+            true,
+            true,
+            false,
+            123,
+        );
+        populate_future_scheduled_races(&mut env_dirt_e, &st, false, &cfg);
+        assert!(!env_dirt_e.scheduled_races[52], "Dirt E(3) must NOT pass Dirt >= 4 aptitude guard");
+        assert!(env_dirt_e.scheduled_races[56], "Turf Long C(5) still passes");
+
+        // Verify Ace mode with force_schedule_in_scoremaxxer requires dist >= 6 (blocks Long C=5)
+        // while still allowing Dirt D (4) + Mile A (7)!
+        st["chara_info"]["proper_ground_dirt"] = json!(4);
+        cfg.mode = "scoremaxxer".into();
+        cfg.force_schedule_in_scoremaxxer = false;
+        let mut env_ace_off = reconstruct_live_gm_env(
+            &st,
+            48,
+            [1500, 1200, 1200, 900, 1180],
+            [5, 4, 3],
+            true,
+            false,
+            false,
+            123,
+        );
+        populate_future_scheduled_races(&mut env_ace_off, &st, false, &cfg);
+        assert!(!env_ace_off.scheduled_races[52] && !env_ace_off.scheduled_races[56]);
+
+        cfg.force_schedule_in_scoremaxxer = true;
+        let mut env_ace_on = reconstruct_live_gm_env(
+            &st,
+            48,
+            [1500, 1200, 1200, 900, 1180],
+            [5, 4, 3],
+            true,
+            false,
+            false,
+            123,
+        );
+        populate_future_scheduled_races(&mut env_ace_on, &st, false, &cfg);
+        assert!(env_ace_on.scheduled_races[52], "Ace force_schedule allows Dirt D(4) + Mile A(7)");
+        assert!(!env_ace_on.scheduled_races[56], "Ace force_schedule blocks Long C(5) (<6)");
+
+        // Verify 2-ply ACT_WISDOM -> ACT_RACE parity on T48 with ready Red + G1 voluntary race
+        // (Free-Train mode, strict_schedule = false, where unscheduled G1s are allowed).
+        env.strict_schedule = false;
+        let m_pre = env.action_mask();
+        assert_eq!(m_pre[ACT_WISDOM as usize], 1);
+        assert_eq!(m_pre[ACT_RACE as usize], 1);
+        let mut post_red = env.clone();
+        let (_r, done, _) = post_red.step(ACT_WISDOM);
+        assert!(!done);
+        assert_eq!(post_red.pyramid.active_goddess, Color::Red);
+        assert_eq!(
+            post_red.action_mask()[ACT_RACE as usize],
+            1,
+            "gm_sim 2-ply ACT_WISDOM (Red) -> ACT_RACE must be legal on T48 G1"
+        );
+        // Mirror post-pop state in nn_ev::extract_obs_and_mask
+        let mut st_post_red = st.clone();
+        st_post_red["venus_data_set"]["venus_spirit_active_effect_info_array"] =
+            json!([{"chara_id": 9040}]);
+        let (_obs_post, mask_post) = nn_ev::extract_obs_and_mask(
+            &st_post_red,
+            48,
+            [1150, 800, 1150, 650, 950],
+            [4, 4, 4],
+            true,
+            true,
+            false,
+            1.0,
+        );
+        assert!(
+            mask_post[ACT_RACE as usize],
+            "nn_ev live mask must ALSO allow ACT_RACE under Active Red on T48 G1"
+        );
+    }
+
+    #[test]
+    fn test_ramonu_velocity_only_skill_counting() {
+        let make_state = |skill_ids: &[i64]| {
+            let skills: Vec<J> = skill_ids
+                .iter()
+                .map(|&id| json!({"skill_id": id, "level": 1}))
+                .collect();
+            json!({
+                "chara_info": {
+                    "card_id": 106702,
+                    "turn": 35,
+                    "scenario_id": 5,
+                    "playing_state": 1,
+                    "vital": 80, "max_vital": 100, "motivation": 4,
+                    "fans": 50_000, "skill_point": 500,
+                    "speed": 600, "stamina": 500, "power": 500, "guts": 400, "wiz": 500,
+                    "max_speed": 1500, "max_stamina": 1400, "max_power": 1564, "max_guts": 1313, "max_wiz": 1300,
+                    "skill_array": skills
+                }
+            })
+        };
+
+        // 1) Non-velocity skills (green 200012, recovery 200352, accel 200492 & 200642, debuff 200333, 210262)
+        //    must NEVER be counted toward Ramonu's +4%/skill unique!
+        let st_non_vel = make_state(&[200012, 200352, 200492, 200642, 200333, 210262]);
+        let env_non_vel = reconstruct_live_gm_env(
+            &st_non_vel, 35, [1500, 1200, 1200, 900, 1180], [5, 4, 3], true, false, false, 1,
+        );
+        assert!(
+            (env_non_vel.ramonu_tr_eff_override.unwrap() - 0.0).abs() < 1e-6,
+            "Green/recovery/accel/debuff skills must yield 0.0 Ramonu TrEff, got {:?}",
+            env_non_vel.ramonu_tr_eff_override
+        );
+
+        // 2) Mixed array: 3 Velocity skills (unique 110671 + white 200332 + gold 200331) + 3 non-velocity -> +12%!
+        let st_mixed = make_state(&[110671, 200012, 200352, 200332, 200492, 200331]);
+        let env_mixed = reconstruct_live_gm_env(
+            &st_mixed, 35, [1500, 1200, 1200, 900, 1180], [5, 4, 3], true, false, false, 1,
+        );
+        assert!(
+            (env_mixed.ramonu_tr_eff_override.unwrap() - 0.12).abs() < 1e-6,
+            "3 Velocity skills must yield +12% Ramonu TrEff, got {:?}",
+            env_mixed.ramonu_tr_eff_override
+        );
+
+        // 3) 6 Velocity skills cap cleanly at 5 = +20%!
+        let st_cap = make_state(&[110671, 200331, 200332, 200362, 200462, 200512]);
+        let env_cap = reconstruct_live_gm_env(
+            &st_cap, 35, [1500, 1200, 1200, 900, 1180], [5, 4, 3], true, false, false, 1,
+        );
+        assert!(
+            (env_cap.ramonu_tr_eff_override.unwrap() - 0.20).abs() < 1e-6,
+            "6 Velocity skills must cap at 5 = +20% Ramonu TrEff, got {:?}",
+            env_cap.ramonu_tr_eff_override
+        );
+    }
+
+    #[test]
+    fn parent_strict_schedule_blocks_unscheduled_g1_detours_including_under_red_wisdom() {
+        let mut st = json!({
+            "chara_info": {
+                "card_id": 100401,
+                "turn": 42,
+                "scenario_id": 5,
+                "playing_state": 1,
+                "vital": 70, "max_vital": 104, "motivation": 5,
+                "fans": 120_000, "skill_point": 450,
+                "proper_ground_turf": 7, "proper_ground_dirt": 4,
+                "proper_distance_short": 7, "proper_distance_mile": 7,
+                "proper_distance_middle": 7, "proper_distance_long": 7,
+                "speed": 545, "stamina": 352, "power": 667, "guts": 338, "wiz": 293,
+                "max_speed": 1400, "max_stamina": 1400, "max_power": 1400, "max_guts": 1400, "max_wiz": 1400
+            }
+        });
+        let mut cfg = SweepyConfig::default();
+        cfg.mode = "parent_farmer".into();
+        cfg.parent_config.race_schedule.insert("44".into(), 168); // Kikuka Sho scheduled on T44, NOT T42!
+
+        let mut env = reconstruct_live_gm_env(
+            &st,
+            42,
+            [1100, 1120, 1120, 620, 800],
+            [5, 3, 3],
+            true,
+            true,
+            false,
+            7,
+        );
+        env.live_vol_race_grade = Some(1.0); // G1 Sprinters Stakes available on T42
+        populate_future_scheduled_races(&mut env, &st, false, &cfg);
+
+        assert!(env.strict_schedule);
+        assert_eq!(
+            env.action_mask()[ACT_RACE as usize],
+            0,
+            "Unscheduled G1 on T42 must be blocked when user has an active Parent Race Schedule"
+        );
+
+        // Even under active Red Wisdom, do NOT throw Red burst away on unscheduled T42 G1!
+        env.pyramid.active_goddess = Color::Red;
+        assert_eq!(
+            env.action_mask()[ACT_RACE as usize],
+            0,
+            "Active Red must NOT enter unscheduled G1 under strict_schedule"
+        );
+
+        // Scheduled turn (T44) remains legal both normally and under active Red Wisdom!
+        env.turn = 44;
+        assert_eq!(env.action_mask()[ACT_RACE as usize], 1);
+        env.pyramid.active_goddess = Color::None;
+        assert_eq!(env.action_mask()[ACT_RACE as usize], 1);
+
+        // Fan-gate emergency on unscheduled turn STILL remains legal so we never fail a fan gate!
+        env.turn = 42;
+        env.fans = 1_000;
+        env.fan_gates[44] = 10_000;
+        assert_eq!(env.action_mask()[ACT_RACE as usize], 1);
+
+        // Empty schedule ("Free Train") disables strict_schedule and allows voluntary G1s as before.
+        cfg.parent_config.race_schedule.clear();
+        env.fans = 120_000;
+        st["chara_info"]["turn"] = json!(42);
+        populate_future_scheduled_races(&mut env, &st, false, &cfg);
+        assert!(!env.strict_schedule);
+        assert_eq!(env.action_mask()[ACT_RACE as usize], 1);
     }
 }

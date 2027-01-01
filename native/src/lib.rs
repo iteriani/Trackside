@@ -88,6 +88,7 @@ mod seh;
 mod settings;
 mod skill_advisor;
 mod sweepy;
+mod umaladder;
 mod ttplay;
 mod horseact;
 mod race_summary;

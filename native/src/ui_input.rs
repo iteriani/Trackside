@@ -134,31 +134,71 @@ pub(crate) unsafe fn make_pointer_event() -> *mut c_void {
     obj
 }
 
-/// Raw click on a ButtonCommon (no whitelist/dedup) — reuses the race-result click primitives to
-/// auto-press the shop "BackButton" after a buy. Returns true once it actually clicked.
-pub(crate) unsafe fn click_now(this: *mut c_void) -> bool {
-    if this.is_null() || BUSY.load(Ordering::Relaxed) {
+static CACHED_PTR_OFF: OnceLock<usize> = OnceLock::new();
+
+/// True iff `obj` is a plausible live `UnityEngine.Object` whose native C++ backing pointer
+/// (`m_CachedPtr`) is still non-null (not destroyed by Unity).
+pub(crate) unsafe fn is_unity_alive(obj: *mut c_void) -> bool {
+    let p = obj as usize;
+    if p < 0x10000 || (p & 7) != 0 {
         return false;
     }
-    let il = ISLOCK_C.load(Ordering::Relaxed);
-    if il != 0 {
-        let f: RetBool = std::mem::transmute(il);
-        if f(this, ISLOCK_MI.load(Ordering::Relaxed) as *mut c_void) {
+    let k = il2cpp::object_class(obj as il2cpp::Object);
+    let kp = k as usize;
+    if kp < 0x10000 || (kp & 7) != 0 {
+        return false;
+    }
+    let k_obj = il2cpp::class("UnityEngine.Object");
+    if !k_obj.is_null() && !il2cpp::object_is(obj, k_obj) {
+        return false;
+    }
+    let off = *CACHED_PTR_OFF.get_or_init(|| {
+        if k_obj.is_null() {
+            0x10
+        } else {
+            il2cpp::field_offset(k_obj, "m_CachedPtr").unwrap_or(0x10)
+        }
+    });
+    let native_ptr = *((p + off) as *const usize);
+    native_ptr >= 0x10000
+}
+
+/// Raw click on a ButtonCommon (no whitelist/dedup) — reuses the race-result click primitives to
+/// auto-press buttons safely via `il2cpp::runtime_invoke_exc` so managed C# exceptions on
+/// transitioning dialogs are caught cleanly instead of unwinding across Rust FFI (`0xc0000409`).
+pub(crate) unsafe fn click_now(this: *mut c_void) -> bool {
+    if this.is_null() || BUSY.load(Ordering::Relaxed) || !is_unity_alive(this) {
+        return false;
+    }
+    let il_mi = ISLOCK_MI.load(Ordering::Relaxed) as il2cpp::Method;
+    if !il_mi.is_null() {
+        let (res, exc) = il2cpp::runtime_invoke_exc(il_mi, this as il2cpp::Object, &mut []);
+        if !exc.is_null() {
+            return false;
+        }
+        if !res.is_null() && *((res as usize + 0x10) as *const u8) != 0 {
             return false; // locked → retry next frame
         }
     }
-    let opc = OPC_C.load(Ordering::Relaxed);
-    if opc == 0 {
+    let opc_mi = OPC_MI.load(Ordering::Relaxed) as il2cpp::Method;
+    if opc_mi.is_null() {
         return false;
     }
     let ped = make_pointer_event();
     if ped.is_null() {
         return false;
     }
-    BUSY.store(true, Ordering::Relaxed);
-    let f: Click = std::mem::transmute(opc);
-    f(this, ped, OPC_MI.load(Ordering::Relaxed) as *mut c_void);
-    BUSY.store(false, Ordering::Relaxed);
+    BUSY.store(true, Ordering::SeqCst);
+    let mut args = [ped];
+    let (_, exc) = il2cpp::runtime_invoke_exc(opc_mi, this as il2cpp::Object, &mut args);
+    BUSY.store(false, Ordering::SeqCst);
+    if !exc.is_null() {
+        crate::tools::warn(&format!(
+            "[ui_input] click_now OnPointerClick threw {}",
+            il2cpp::object_class_name(exc)
+        ));
+        return false;
+    }
     true
 }
 
@@ -214,18 +254,28 @@ pub(crate) fn auto_press(this: *mut c_void) {
                 return;
             }
         }
-        let opc = OPC_C.load(Ordering::Relaxed);
-        if opc == 0 {
+        if !is_unity_alive(this) {
+            return;
+        }
+        let opc_mi = OPC_MI.load(Ordering::Relaxed) as il2cpp::Method;
+        if opc_mi.is_null() {
             return;
         }
         let ped = make_pointer_event();
         if ped.is_null() {
             return;
         }
-        BUSY.store(true, Ordering::Relaxed);
-        let f: Click = std::mem::transmute(opc);
-        f(this, ped, OPC_MI.load(Ordering::Relaxed) as *mut c_void);
-        BUSY.store(false, Ordering::Relaxed);
+        BUSY.store(true, Ordering::SeqCst);
+        let mut args = [ped];
+        let (_, exc) = il2cpp::runtime_invoke_exc(opc_mi, this as il2cpp::Object, &mut args);
+        BUSY.store(false, Ordering::SeqCst);
+        if !exc.is_null() {
+            crate::tools::warn(&format!(
+                "[ui_input] auto_press({name}) threw {}",
+                il2cpp::object_class_name(exc)
+            ));
+            return;
+        }
     }
     // Click succeeded → now consume the attempt + stamp the time.
     if let Ok(mut st) = press_state().lock() {
@@ -254,14 +304,22 @@ pub(crate) fn auto_close(dlg: *mut c_void) {
             return;
         }
     }
-    let code = CLOSE_C.load(Ordering::Relaxed);
-    if code == 0 {
+    let close_mi = CLOSE_MI.load(Ordering::Relaxed) as il2cpp::Method;
+    if close_mi.is_null() {
         return;
     }
     unsafe {
-        BUSY.store(true, Ordering::Relaxed);
-        let f: Void2 = std::mem::transmute(code);
-        f(dlg, CLOSE_MI.load(Ordering::Relaxed) as *mut c_void);
-        BUSY.store(false, Ordering::Relaxed);
+        if !is_unity_alive(dlg) {
+            return;
+        }
+        BUSY.store(true, Ordering::SeqCst);
+        let (_, exc) = il2cpp::runtime_invoke_exc(close_mi, dlg as il2cpp::Object, &mut []);
+        BUSY.store(false, Ordering::SeqCst);
+        if !exc.is_null() {
+            crate::tools::warn(&format!(
+                "[ui_input] auto_close threw {}",
+                il2cpp::object_class_name(exc)
+            ));
+        }
     }
 }

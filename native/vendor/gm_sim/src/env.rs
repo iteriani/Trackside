@@ -22,8 +22,9 @@ pub struct GmEnv {
     pub fans: i32,
     pub consecutive_races: i32,
 
-    // Bad conditions
+    // Bad / positive training conditions
     pub practice_poor: bool,
+    pub practice_perfect: bool, // chara_effect_id == 10 (-2% fail rate)
     pub skin_outbreak: bool,
     pub night_owl: bool,
     pub other_bad_cond: bool,
@@ -53,6 +54,9 @@ pub struct GmEnv {
     // Schedules (1..=78)
     pub mandatory_races: [bool; 79],
     pub scheduled_races: [bool; 79],
+    /// When true (user configured an explicit non-empty Parent Race Schedule), do NOT inject
+    /// unscheduled voluntary G1 races on top of their schedule (except mandatory / fan emergencies).
+    pub strict_schedule: bool,
     pub fan_gates: [i32; 79],
     pub fan_gate_failed: bool,
 
@@ -65,6 +69,12 @@ pub struct GmEnv {
     pub outing_shard: Shard,
     pub race_shard: Shard,
     pub wit_double_roll: bool, // 50% coin flip for Wit rainbow 2x shard on this turn
+    /// Live MCTS root overrides (always `false`/`None` in standard RL/selfplay; cleared when `turn` advances).
+    pub live_root_board: bool,
+    pub live_vol_race_grade: Option<f32>,
+    /// Live Ramonu (30134) unique TrEff override from actual bought Velocity skills (`min(5, skills) * 0.04`);
+    /// `None` uses standard RL assumption (`0.20` for `turn >= 32`).
+    pub ramonu_tr_eff_override: Option<f32>,
 
     // Episode telemetry
     pub g1_wins: i32,
@@ -98,6 +108,7 @@ impl GmEnv {
             fans: 1,
             consecutive_races: 0,
             practice_poor: false,
+            practice_perfect: false,
             skin_outbreak: false,
             night_owl: false,
             other_bad_cond: false,
@@ -117,6 +128,7 @@ impl GmEnv {
             deck: SATONO_106702_DECK,
             mandatory_races: [false; 79],
             scheduled_races: [false; 79],
+            strict_schedule: false,
             fan_gates: [0; 79],
             fan_gate_failed: false,
             pyramid: Pyramid::default(),
@@ -125,6 +137,9 @@ impl GmEnv {
             outing_shard: Shard::default(),
             race_shard: Shard::default(),
             wit_double_roll: false,
+            live_root_board: false,
+            live_vol_race_grade: None,
+            ramonu_tr_eff_override: None,
             g1_wins: 0,
             g23_wins: 0,
             red_anchors_hit: 0,
@@ -179,6 +194,7 @@ impl GmEnv {
         self.consecutive_races = 0;
 
         self.practice_poor = false;
+        self.practice_perfect = false;
         self.skin_outbreak = false;
         self.night_owl = false;
         self.other_bad_cond = false;
@@ -234,6 +250,9 @@ impl GmEnv {
         self.fac_points = [0; 5];
         self.fac_frag_total = [0; 5];
         self.pyramid = Pyramid::default();
+        self.live_root_board = false;
+        self.live_vol_race_grade = None;
+        self.ramonu_tr_eff_override = None;
 
         self.g1_wins = 0;
         self.g23_wins = 0;
@@ -281,6 +300,9 @@ impl GmEnv {
 
     #[inline]
     pub fn best_vol_race_grade(&self) -> f32 {
+        if let Some(g) = self.live_vol_race_grade {
+            return g;
+        }
         if self.preset == CareerPreset::SatonoDiamondCm24 {
             satono_vol_race_grade(self.turn)
         } else {
@@ -532,7 +554,7 @@ impl GmEnv {
             let base = FAC_BASE_GAINS[f][lv_idx];
             let mask = self.board[f].partner_mask;
             let has_anc = self.board[f].has_ancestors;
-            let n_partners = self.board[f].partners_count as f32;
+            let n_partners = (self.board[f].partners_count + self.board[f].extra_npc_partners) as f32;
 
             let mut friendship_mult = 1.0f32;
             let mut sum_tr_eff = 0.0f32;
@@ -547,10 +569,14 @@ impl GmEnv {
             for (idx, card) in self.deck.iter().enumerate() {
                 if (mask & (1u8 << idx)) != 0 {
                     let mut tr_eff = card.training_eff;
-                    if card.is_ramonu_unique && self.turn >= 31 {
-                        // 30134 Mejiro Ramonu: player buys 5 Speed skills right after First Inspiration (T31)
-                        // -> 0% TrEff for turn <= 30, +20% TrEff for turn >= 31!
-                        tr_eff += 0.20;
+                    if card.is_ramonu_unique {
+                        if let Some(ov) = self.ramonu_tr_eff_override {
+                            tr_eff += ov;
+                        } else if self.turn >= 32 {
+                            // 30134 Mejiro Ramonu: player buys 5 Velocity skills right after First Inspiration (T31->T32)
+                            // -> 0% TrEff for turn <= 31, +20% TrEff for turn >= 32!
+                            tr_eff += 0.20;
+                        }
                     }
                     sum_tr_eff += tr_eff;
                     sum_mood_eff += card.mood_eff;
@@ -658,14 +684,17 @@ impl GmEnv {
                 )
             };
 
-            // P0-6: Exact Failure Protection (Fukukitaru 10%, Progenitors 0%!)
-            let fail_pct = calc_fail_pct_v3(
+            // P0-6: Exact Failure Protection (Fukukitaru 10%, Progenitors 0%!) + Practice Perfect (-2%)
+            let mut fail_pct = calc_fail_pct_v3(
                 f,
                 self.vital,
                 self.max_vital,
                 self.practice_poor,
                 card_fail_mult,
             );
+            if self.practice_perfect && fail_pct > 0 {
+                fail_pct = (fail_pct - 2).max(0);
+            }
 
             // P1-1 & P0-1: Causal 2x double shards on Rainbow Training (T3+):
             // Non-Wit rainbow = 100% 2x; Wit rainbow = 50% 2x; non-rainbow = 1x!
@@ -709,29 +738,53 @@ impl GmEnv {
             mask[f] = 1;
         }
 
-        // v7: Active Goddess Wisdom (Red Lv6 / Blue 2x crystal / Yellow forced rainbows) ONLY
-        // boosts Training on non-mandatory turns — never waste an active burst on Rest, Outing,
-        // Infirmary, or a non-emergency voluntary Race! (Mandatory Red Anchors T48/T72/T78 are
-        // already handled in `if self.is_mandatory_race()` above.)
+        let summer = self.is_summer();
+        let sched = self.is_scheduled_race();
+        let grade = self.best_vol_race_grade();
         let fan_emergency = self
             .next_unmet_fan_gate()
             .map(|(tl, _, backups)| backups == 0 || tl <= 3)
             .unwrap_or(false);
-        let training_only_burst = self.pyramid.active_goddess != Color::None;
-        if training_only_burst {
-            if fan_emergency && self.turn >= 13 && !self.is_summer() && self.best_vol_race_grade() > 0.0 {
-                mask[ACT_RACE as usize] = 1;
+        // v6+P0: Block 3rd+ consecutive optional races (Skin Outbreak / Mood -1 fatigue trap!)
+        // unless it's a last-chance fan-gate survival turn or a scheduled Parent G1.
+        let consec_ok =
+            self.consecutive_races < 2 || fan_emergency || (self.mode_parent && sched);
+
+        // Active Goddess Wisdom bursts on non-mandatory turns:
+        // - Blue (2x crystal) & Yellow (forced rainbows) are training-only bursts (except
+        //   last-chance fan-gate survival).
+        // - Red (+35% Race Bonus, +50 EN, Mood -> Great, Lv6 Training) boosts BOTH Training AND
+        //   G1/Scheduled/Fan-Emergency Races! Still mask out Rest/Outing/Infirmary/Wisdom so Red
+        //   is never wasted on non-action turns.
+        match self.pyramid.active_goddess {
+            Color::Blue | Color::Yellow => {
+                if fan_emergency && self.turn >= 13 && !summer && grade > 0.0 {
+                    mask[ACT_RACE as usize] = 1;
+                }
+                return mask;
             }
-            return mask;
+            Color::Red => {
+                let allow_unsched_g1 = !self.strict_schedule && grade >= 0.99;
+                if self.turn >= 13
+                    && consec_ok
+                    && (sched
+                        || (!summer
+                            && self.turn <= 72
+                            && (allow_unsched_g1 || (fan_emergency && grade > 0.0))))
+                {
+                    mask[ACT_RACE as usize] = 1;
+                }
+                return mask;
+            }
+            Color::None => {}
         }
 
         // v19: Cap `ACT_REST` legality at `< 68%` energy (except Summer with bad cond), stopping
         // wasteful `70-71 HP` Rest clicks over `1-2p` Blue/Ancestors Wit!
-        if self.vital * 100 < self.max_vital.max(100) * 68 || (self.is_summer() && self.has_bad_cond()) {
+        if self.vital * 100 < self.max_vital.max(100) * 68 || (summer && self.has_bad_cond()) {
             mask[ACT_REST as usize] = 1;
         }
 
-        let summer = self.is_summer();
         if !summer {
             if self.anc_unlocked && self.anc_dates_remaining > 0 {
                 mask[ACT_OUTING_PAL as usize] = 1;
@@ -742,17 +795,17 @@ impl GmEnv {
             }
         }
 
-        if self.turn >= 13 {
-            let sched = self.is_scheduled_race();
-            let grade = self.best_vol_race_grade();
-            let fan_emergency = self
-                .next_unmet_fan_gate()
-                .map(|(tl, _, backups)| backups == 0 || tl <= 3)
-                .unwrap_or(false);
-            // v6: Block 3rd+ consecutive optional races (Skin Outbreak / Mood -1 fatigue trap!)
-            // unless it's a last-chance fan-gate survival turn.
-            let consec_ok = self.consecutive_races < 2 || fan_emergency;
-            if consec_ok && (sched || (!summer && grade > 0.0)) {
+        if self.turn >= 13 && consec_ok {
+            let need_fans = self.needs_fan_race_now() || fan_emergency;
+            let vol_ok = if self.mode_parent && !sched && !need_fans {
+                // P1: In parent_farmer, never detour to unscheduled G2/G3 once fans are met (G1 only!).
+                // When the user set an explicit race schedule (`strict_schedule`), respect it and
+                // do not inject unscheduled voluntary G1s on top of their schedule.
+                !self.strict_schedule && !summer && self.turn <= 72 && grade >= 0.99
+            } else {
+                !summer && grade > 0.0
+            };
+            if sched || vol_ok {
                 mask[ACT_RACE as usize] = 1;
             }
         }
@@ -830,6 +883,13 @@ impl GmEnv {
         }
 
         self.turn += 1;
+        self.live_root_board = false;
+        self.live_vol_race_grade = None;
+        if self.turn == 32 {
+            // Crossing T31->T32 First Inspiration in a pre-T32 rollout unlocks standard post-T32 Ramonu skills.
+            // Never wipes out a live `turn >= 32` Ramonu override (stepping from >=32 never lands on 32).
+            self.ramonu_tr_eff_override = None;
+        }
 
         // v4 Real Umamusume Fan-Gate Check: entering a mandatory race / fan-goal turn with
         // fewer fans than `need_fan_count` IMMEDIATELY fails & ends the career!
@@ -918,6 +978,53 @@ impl GmEnv {
         (reward, false, [0.0; INFO_DIM])
     }
 
+    /// Recompute ONLY `actual_gains`, `actual_sp_gain`, and `fail_pct` after popping Blue Wisdom
+    /// on a live reconstructed root turn, preserving exact live server preview `gains`/`sp_gain`
+    /// (Director/Reporter +5%, Practice Perfect, exact non-Satono cards) so `ACT_WISDOM` vs
+    /// non-wisdom root MCTS branches have zero synthetic preview drift.
+    fn recompute_live_root_after_blue(&mut self, was_practice_poor: bool) {
+        let red_lv = self.pyramid.goddess_levels[0].clamp(0, 5) as usize;
+        let blue_lv = self.pyramid.goddess_levels[1].clamp(0, 5) as usize;
+        let yellow_lv = self.pyramid.goddess_levels[2].clamp(0, 5) as usize;
+        let goddess_tr_eff_mult = 1.0
+            + GODDESS_TR_EFF[red_lv]
+            + GODDESS_TR_EFF[blue_lv]
+            + GODDESS_TR_EFF[yellow_lv];
+        let frag_mult = 2.0f32;
+        for f in 0..5 {
+            let mut fb = self.board[f];
+            for s in 0..5 {
+                if fb.gains[s] > 0 {
+                    let cur = self.stats[s];
+                    let raw_preview = if cur >= 1200 {
+                        (fb.gains[s] * 2).min(100)
+                    } else if cur + fb.gains[s] <= 1200 {
+                        fb.gains[s]
+                    } else {
+                        let below = 1200 - cur;
+                        let above = fb.gains[s] - below;
+                        (below + above * 2).min(100)
+                    };
+                    let frag_flat = self.pyramid.stat_fragment_bonus(s) as f32 * frag_mult;
+                    let actual_raw = (((raw_preview as f32) + frag_flat) * goddess_tr_eff_mult)
+                        .floor() as i32;
+                    fb.actual_gains[s] =
+                        halved_over_1200(cur, actual_raw.clamp(0, 150), self.caps[s]);
+                }
+            }
+            let sp_frag = self.pyramid.sp_fragment_bonus() as f32 * frag_mult;
+            if fb.sp_gain > 0 {
+                fb.actual_sp_gain = (((fb.sp_gain as f32) + sp_frag) * goddess_tr_eff_mult)
+                    .floor()
+                    .clamp(1.0, 100.0) as i32;
+            }
+            if was_practice_poor && fb.fail_pct > 0 {
+                fb.fail_pct = (fb.fail_pct - 2).max(0);
+            }
+            self.board[f] = fb;
+        }
+    }
+
     /// Exact GameTora Goddess Wisdom activation (0-turn free action, v18 Pure Physics = 0.0 shaping!):
     /// - Red (Darley Arabian): +50 Energy, Mood -> Great (5), pushes all 5 facilities to Lv6, +35% Race Bonus!
     /// - Blue (Godolphin Barb): doubles fragment bonuses, triggers +20..25 SP / +5 Bond / Hint per card on training!
@@ -932,14 +1039,72 @@ impl GmEnv {
             }
             Color::Blue => {
                 // Real Godolphin Barb: cures all negative status conditions on activation!
+                let was_pp = self.practice_poor;
                 self.practice_poor = false;
                 self.skin_outbreak = false;
                 self.night_owl = false;
                 self.other_bad_cond = false;
-                self.recompute_board_numbers();
+                if self.live_root_board {
+                    self.recompute_live_root_after_blue(was_pp);
+                } else {
+                    self.recompute_board_numbers();
+                }
             }
             Color::Yellow => {
-                self.recompute_board_numbers();
+                if self.live_root_board {
+                    let old_board = self.board;
+                    self.recompute_board_numbers();
+                    // Preserve exact live server preview on any facility where Yellow added ZERO
+                    // new rainbows (e.g. empty 0p or already-rainbow/Passion facility), updating
+                    // only actual Goddess TrEff & 2x shard so zero synthetic drift biases MCTS!
+                    let red_lv = self.pyramid.goddess_levels[0].clamp(0, 5) as usize;
+                    let blue_lv = self.pyramid.goddess_levels[1].clamp(0, 5) as usize;
+                    let yellow_lv = self.pyramid.goddess_levels[2].clamp(0, 5) as usize;
+                    let goddess_tr_eff_mult = 1.0
+                        + GODDESS_TR_EFF[red_lv]
+                        + GODDESS_TR_EFF[blue_lv]
+                        + GODDESS_TR_EFF[yellow_lv];
+                    for f in 0..5 {
+                        if self.board[f].rainbow_count == old_board[f].rainbow_count {
+                            let new_double = self.board[f].shard.is_double;
+                            let mut fb = old_board[f];
+                            fb.shard.is_double = new_double;
+                            for s in 0..5 {
+                                if fb.gains[s] > 0 {
+                                    let cur = self.stats[s];
+                                    let raw_preview = if cur >= 1200 {
+                                        (fb.gains[s] * 2).min(100)
+                                    } else if cur + fb.gains[s] <= 1200 {
+                                        fb.gains[s]
+                                    } else {
+                                        let below = 1200 - cur;
+                                        let above = fb.gains[s] - below;
+                                        (below + above * 2).min(100)
+                                    };
+                                    let frag_flat = self.pyramid.stat_fragment_bonus(s) as f32;
+                                    let actual_raw = (((raw_preview as f32) + frag_flat)
+                                        * goddess_tr_eff_mult)
+                                        .floor() as i32;
+                                    fb.actual_gains[s] = halved_over_1200(
+                                        cur,
+                                        actual_raw.clamp(0, 150),
+                                        self.caps[s],
+                                    );
+                                }
+                            }
+                            if fb.sp_gain > 0 {
+                                let sp_frag = self.pyramid.sp_fragment_bonus() as f32;
+                                fb.actual_sp_gain = (((fb.sp_gain as f32) + sp_frag)
+                                    * goddess_tr_eff_mult)
+                                    .floor()
+                                    .clamp(1.0, 100.0) as i32;
+                            }
+                            self.board[f] = fb;
+                        }
+                    }
+                } else {
+                    self.recompute_board_numbers();
+                }
             }
             Color::None => {}
         }
@@ -949,6 +1114,13 @@ impl GmEnv {
     fn execute_training(&mut self, f: usize) -> f32 {
         self.consecutive_races = 0;
         let fb = self.board[f];
+
+        // Real Umamusume Slacker / Severe Bad-Condition physics: `other_bad_cond` (Slacker,
+        // Slow Metabolism, Migraine) has a ~20% chance to skip training completely (0 stats,
+        // 0 SP, 0 shards, 0 bond) so MCTS accurately values curing it at the Infirmary.
+        if self.other_bad_cond && self.rng.gen_bool(0.20) {
+            return 0.0;
+        }
 
         // Fail check (v13 Pure-Physics Failure: ZERO artificial extra shaping penalties!
         // Real in-game failure consequences — lost turn, lost stats/mood/Practice Poor, lost shard/bond —
@@ -961,9 +1133,12 @@ impl GmEnv {
                 return 0.0;
             }
             if fb.fail_pct < 20 {
-                // Low fail (<20%, "Get Well Soon!" safe option): -5 stat, -1 mood, 0% Practice Poor
+                // Low fail (<20%, "Get Well Soon!" safe option): -5 stat, -1 mood, ~20% Practice Poor
                 self.stats[f] = (self.stats[f] - 5).max(50);
                 self.mood = (self.mood - 1).max(1);
+                if self.rng.gen_bool(0.20) {
+                    self.practice_poor = true;
+                }
                 return 0.0;
             } else {
                 // High fail (>=20%, "Don't Overdo It!" / heavy fail): -10 to 3 stats, -2 mood, Practice Poor risk
@@ -1132,16 +1307,15 @@ impl GmEnv {
         if self.pyramid.goddess_levels[1] == 0 && self.turn <= 16 {
             prio[1] += 4.0;
         }
-        // Red Anchor boost near T48 / T72 / T78
+        // Red Anchor boost on the specific pyramid targeting T48 / T72 / T78
         if self.prefer_red_anchors
-            && ((41..=48).contains(&self.turn) || (64..=78).contains(&self.turn))
+            && ((43..=48).contains(&self.turn) || (67..=78).contains(&self.turn))
         {
             prio[0] += 8.0;
         }
-        // Avoid over-leveling Yellow past 3 when Red/Blue still need levels
+        // Only hold Yellow back past 3 while FCM 3/3/3 is still incomplete
         if self.pyramid.goddess_levels[2] >= 3
-            && (self.pyramid.goddess_levels[0] < self.target_goddess[0]
-                || self.pyramid.goddess_levels[1] < 3)
+            && (self.pyramid.goddess_levels[0] < 3 || self.pyramid.goddess_levels[1] < 3)
         {
             prio[2] -= 2.5;
         }
@@ -1371,21 +1545,16 @@ impl GmEnv {
             if red_active {
                 self.red_anchors_hit += 1;
             }
-            let epilogue_stat = 42;
-            let epilogue_sp = 155;
+            let epilogue_stat = 37;
+            let epilogue_sp = 100;
             let race_stat = scale_race_reward(20.0, deck_rb, red_active);
             for s in 0..5 {
                 self.add_stat_halved(s, race_stat + epilogue_stat);
             }
             self.skill_points += scale_race_reward(80.0, deck_rb, red_active) + epilogue_sp;
             self.fans += 30_000;
-
-            // T78 Goddess Lv4 / Total>=12 Gold Wisdom skill hint value
-            let g_sum: i32 = self.pyramid.goddess_levels.iter().sum();
-            let any_lv4 = self.pyramid.goddess_levels.iter().any(|&lv| lv >= 4);
-            if any_lv4 {
-                self.skill_points += if g_sum >= 12 { 70 } else { 35 };
-            }
+            // T78 Goddess Lv4 / Total>=12 gives a Gold Wisdom skill hint (NOT raw SP) and is
+            // already rewarded directly in `reward.rs` (+0.25).
             return 0.0;
         }
 
@@ -1398,7 +1567,12 @@ impl GmEnv {
             self.best_vol_race_grade()
         };
 
-        let en_cost = if grade >= 0.60 {
+        // Mandatory career goal races (Debut, Satsuki, Derby, Kikuka, Arima, Osaka Hai,
+        // Tenno Sho Spring/Autumn, Kyoto Daishoten) cost 0 net Energy in live career!
+        // Only voluntary/optional races trigger post-race Victory! energy loss (-5..-18 EN).
+        let en_cost = if mandatory {
+            0
+        } else if grade >= 0.60 {
             if self.rng.gen_bool(0.55) { 5 } else { 15 }
         } else {
             18
@@ -1488,46 +1662,47 @@ impl GmEnv {
         // Verified to the exact integer across 146 live 106702 careers:
         // - Yellow Lv milestone stats (+10 × y_cnt) scale by BOTH deck RB and Red active (10 -> 13 -> 17)
         // - Red Lv milestone SP (+20/+30/+45) scales by BOTH deck RB and Red active (T48 30->40->54, T72 45->60->81)
-        // - Yellow/Blue hint-equivalent SP proxies remain unscaled (hints don't scale with Race Bonus)
+        // - Yellow/Blue milestones grant skill hints (NOT raw SP!) -> route through `add_hint_value()`
         if self.pyramid.goddess_levels[2] >= milestone_lv {
             let start = self.rng.gen_range(0..5);
             let y_stat = scale_race_reward(10.0, deck_rb, red_active);
             for k in 0..y_cnt {
                 self.add_stat_halved((start + k) % 5, y_stat);
             }
-            self.skill_points += bonus_sp;
+            self.add_hint_value(bonus_sp as f32);
         }
         if self.pyramid.goddess_levels[0] >= milestone_lv {
             self.skill_points += scale_race_reward(bonus_sp as f32, deck_rb, red_active);
         }
         if self.pyramid.goddess_levels[1] >= milestone_lv {
-            self.skill_points += bonus_sp / 2;
+            self.add_hint_value((bonus_sp / 2) as f32);
         }
         0.0
     }
 
     fn apply_turn_start_events(&mut self) {
-        // Classic & Senior April Inspiration (T31, T55)
+        // Classic & Senior April Inspiration (T31->T32, T55->T56; verified across all live JSONL runs!)
         // P1-3: ALL inspiration stat gains apply `add_stat_halved`!
         // P1-7: Blue sparks raise ONLY their matching stat's cap (leaving 106702 Speed cap at 1500!).
-        if self.turn == 31 || self.turn == 55 {
+        if self.turn == 32 || self.turn == 56 {
             if self.preset == CareerPreset::SatonoDiamondCm24 {
-                // Exact 106702 parents: 12★ Power (4x 3★) + 6★ Guts (2x 3★) + 5x GM (Spd+Pow) + 35 G1 race sparks
-                // 1) 4x 3★ Power blue sparks
-                for _ in 0..4 {
-                    let g = if self.rng.gen_bool(0.75) {
-                        self.rng.gen_range(12..=28)
+                // Exact 106702 parents: 15★ Power (5x 3★) + 3★ Guts (1x 3★) + 5x GM (Spd+Pow) + 35 G1 race sparks
+                // Live empirical per inspiration: ~+95 POW / +19 GUTS (~19/spark per 3★ blue spark).
+                // 1) 5x 3★ Power blue sparks
+                for _ in 0..5 {
+                    let g = if self.rng.gen_bool(0.80) {
+                        self.rng.gen_range(14..=28)
                     } else {
-                        self.rng.gen_range(4..=12)
+                        self.rng.gen_range(6..=14)
                     };
                     self.add_stat_halved(2, g);
                 }
-                // 2) 2x 3★ Guts blue sparks
-                for _ in 0..2 {
-                    let g = if self.rng.gen_bool(0.75) {
-                        self.rng.gen_range(12..=28)
+                // 2) 1x 3★ Guts blue spark
+                for _ in 0..1 {
+                    let g = if self.rng.gen_bool(0.80) {
+                        self.rng.gen_range(14..=28)
                     } else {
-                        self.rng.gen_range(4..=12)
+                        self.rng.gen_range(6..=14)
                     };
                     self.add_stat_halved(3, g);
                 }
@@ -1558,9 +1733,9 @@ impl GmEnv {
                 }
                 self.skill_points += self.rng.gen_range(20..=40);
 
-                // P1-7: Blue sparks raise ONLY Power (12★) & Guts (6★) caps (Speed cap stays 1500!)
-                self.caps[2] = (self.caps[2] + self.rng.gen_range(12..=28)).min(1650);
-                self.caps[3] = (self.caps[3] + self.rng.gen_range(6..=16)).min(1650);
+                // P1-7: Blue sparks raise ONLY Power (15★) & Guts (3★) caps (Speed cap stays 1500!)
+                self.caps[2] = (self.caps[2] + self.rng.gen_range(15..=35)).min(1650);
+                self.caps[3] = (self.caps[3] + self.rng.gen_range(3..=8)).min(1650);
             } else {
                 let total_insp = self.rng.gen_range(65..=145);
                 self.add_target_weighted_stats(total_insp);
@@ -1571,10 +1746,10 @@ impl GmEnv {
                 self.caps[s1] = (self.caps[s1] + self.rng.gen_range(10..=24)).min(1650);
                 self.caps[s2] = (self.caps[s2] + self.rng.gen_range(8..=18)).min(1650);
             }
-            // v16: Exact T31 Ramonu 5-skill SP spend (~350-440 SP, live median 398 SP across 23 runs!).
+            // v16: Exact T32 (post-First-Inspiration) Ramonu 5-skill SP spend (~350-440 SP, live median 398 SP!).
             // Deducted from live `self.skill_points` (obs[7]) and credited back at terminal so Policy &
-            // Critic V(s) see exact real post-T31 SP (~611 @ T36, ~913 @ T48) without SP-starvation shock!
-            if self.turn == 31 && self.deck.iter().any(|c| c.is_ramonu_unique) {
+            // Critic V(s) see exact real post-Inspiration SP (~611 @ T36, ~913 @ T48) without SP-starvation shock!
+            if self.turn == 32 && self.deck.iter().any(|c| c.is_ramonu_unique) {
                 let spend = self
                     .rng
                     .gen_range(350..=440)
@@ -1746,7 +1921,7 @@ fn crn_splitmix64(mut x: u64) -> u64 {
 }
 
 /// Phase-seeded per-turn Common Random Numbers (CRN) generator using `splitmix64`.
-/// Guarantees identical future turn-start events (T31/T55 Inspiration, support events) and
+/// Guarantees identical future turn-start events (T32/T56 Inspiration, support events) and
 /// future boards (partner placements, hints, shards) across candidate root actions regardless
 /// of how many RNG draws each candidate action consumed on earlier turns.
 #[inline]
@@ -1754,4 +1929,328 @@ pub fn seed_phase(seed: u64, turn: i32, phase: u64) -> Xoshiro256PlusPlus {
     let h1 = crn_splitmix64(seed ^ (turn as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let h2 = crn_splitmix64(h1 ^ phase.wrapping_mul(0xBF58_476D_1CE4_E5B9));
     Xoshiro256PlusPlus::seed_from_u64(h2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mechanics::{ACT_INFIRMARY, ACT_OUTING_PAL, ACT_OUTING_SOLO, ACT_RACE, ACT_REST, ACT_WISDOM};
+
+    #[test]
+    fn test_active_red_wisdom_allows_g1_and_scheduled_race_while_blue_yellow_mask() {
+        // Non-mandatory T48 with ready Red burst & G1 voluntary race (e.g. Arima Kinen)
+        let mut env = GmEnv::new_with_preset(42, true, CareerPreset::Generalist);
+        env.turn = 48;
+        env.mandatory_races = [false; 79];
+        env.scheduled_races = [false; 79];
+        env.fan_gates = [0; 79];
+        env.fans = 120_000;
+        env.vital = 40;
+        env.consecutive_races = 0;
+        env.pyramid.ready_burst = Color::Red;
+        env.pyramid.active_goddess = Color::None;
+        env.live_vol_race_grade = Some(1.0);
+        env.generate_board();
+
+        // Pre-pop: both ACT_WISDOM and ACT_RACE are legal
+        let m0 = env.action_mask();
+        assert_eq!(m0[ACT_WISDOM as usize], 1);
+        assert_eq!(m0[ACT_RACE as usize], 1);
+
+        // 2-ply: Pop Red Wisdom (0-turn) -> active_goddess == Color::Red, ACT_RACE stays legal on G1!
+        let mut post_red = env.clone();
+        let (_r, done, _) = post_red.step(ACT_WISDOM);
+        assert!(!done);
+        assert_eq!(post_red.turn, 48);
+        assert_eq!(post_red.pyramid.active_goddess, Color::Red);
+        let m_red = post_red.action_mask();
+        assert_eq!(m_red[ACT_RACE as usize], 1, "Active Red must allow G1 voluntary race!");
+        assert!(m_red[0..5].iter().all(|&x| x == 1), "Active Red must allow all 5 trainings");
+        assert_eq!(m_red[ACT_REST as usize], 0, "Active Red must mask Rest");
+        assert_eq!(m_red[ACT_OUTING_PAL as usize], 0, "Active Red must mask Pal Outing");
+        assert_eq!(m_red[ACT_OUTING_SOLO as usize], 0, "Active Red must mask Solo Outing");
+        assert_eq!(m_red[ACT_INFIRMARY as usize], 0, "Active Red must mask Infirmary");
+        assert_eq!(m_red[ACT_WISDOM as usize], 0, "Active Red must mask Wisdom");
+
+        // Unscheduled G2 under Active Red (fans met) -> masked out (don't waste Red on G2!)
+        let mut red_g2 = post_red.clone();
+        red_g2.live_vol_race_grade = Some(0.66);
+        assert_eq!(red_g2.action_mask()[ACT_RACE as usize], 0);
+
+        // Scheduled race under Active Red -> legal even if G2
+        red_g2.scheduled_races[48] = true;
+        assert_eq!(red_g2.action_mask()[ACT_RACE as usize], 1);
+
+        // Blue & Yellow bursts remain training-only on non-emergency G1 turns!
+        for col in [Color::Blue, Color::Yellow] {
+            let mut e_tr = post_red.clone();
+            e_tr.pyramid.active_goddess = col;
+            e_tr.scheduled_races[48] = true;
+            e_tr.live_vol_race_grade = Some(1.0);
+            let m_tr = e_tr.action_mask();
+            assert_eq!(m_tr[ACT_RACE as usize], 0, "{col:?} must mask non-emergency ACT_RACE");
+            assert!(m_tr[0..5].iter().all(|&x| x == 1));
+            assert_eq!(m_tr[ACT_REST as usize], 0);
+
+            // Fan emergency still overrides Blue/Yellow mask
+            e_tr.fans = 1_000;
+            e_tr.fan_gates[49] = 20_000;
+            assert_eq!(e_tr.action_mask()[ACT_RACE as usize], 1);
+        }
+    }
+
+    #[test]
+    fn test_parent_farmer_consec_races_and_g23_detour_mask() {
+        let mut env = GmEnv::new_with_preset(99, true, CareerPreset::Generalist);
+        env.mandatory_races = [false; 79];
+        env.scheduled_races = [false; 79];
+        env.fan_gates = [0; 79];
+        env.fans = 200_000;
+        env.vital = 60;
+        env.pyramid.active_goddess = Color::None;
+        env.pyramid.ready_burst = Color::None;
+
+        // 1) consec >= 2: allowed in mode_parent ONLY when scheduled (or fan emergency)
+        env.turn = 57; // G1 turn
+        env.consecutive_races = 2;
+        env.scheduled_races[57] = false;
+        assert_eq!(env.action_mask()[ACT_RACE as usize], 0, "Unscheduled 3rd consecutive race blocked");
+
+        env.scheduled_races[57] = true;
+        assert_eq!(
+            env.action_mask()[ACT_RACE as usize],
+            1,
+            "Scheduled 3rd consecutive Parent race must be legal"
+        );
+
+        // Same turn in Ace mode (mode_parent = false): still blocked at consec >= 2
+        env.mode_parent = false;
+        assert_eq!(env.action_mask()[ACT_RACE as usize], 0);
+        env.mode_parent = true;
+
+        // 2) Unscheduled G2/G3 detour blocked in mode_parent once fans are met
+        env.consecutive_races = 0;
+        env.scheduled_races = [false; 79];
+        env.turn = 53; // G2 turn (grade = 0.66)
+        assert_eq!(env.action_mask()[ACT_RACE as usize], 0, "Unscheduled G2 blocked in parent_farmer");
+
+        env.turn = 49; // G3 turn (grade = 0.33)
+        assert_eq!(env.action_mask()[ACT_RACE as usize], 0, "Unscheduled G3 blocked in parent_farmer");
+
+        // Unscheduled G1 remains legal in mode_parent!
+        env.turn = 54; // G1 turn (grade = 1.0)
+        assert_eq!(env.action_mask()[ACT_RACE as usize], 1, "Unscheduled G1 legal in parent_farmer");
+
+        // Scheduled G2 remains legal in mode_parent!
+        env.turn = 53;
+        env.scheduled_races[53] = true;
+        assert_eq!(env.action_mask()[ACT_RACE as usize], 1, "Scheduled G2 legal in parent_farmer");
+
+        // Fan-deficit G2 remains legal in mode_parent!
+        env.scheduled_races[53] = false;
+        env.fans = 1_000;
+        env.fan_gates[54] = 20_000;
+        assert_eq!(env.action_mask()[ACT_RACE as usize], 1, "Fan-deficit G2 legal in parent_farmer");
+
+        // Ace mode (mode_parent = false) still allows G2 when fans are met
+        env.fans = 200_000;
+        env.mode_parent = false;
+        assert_eq!(env.action_mask()[ACT_RACE as usize], 1, "Ace mode still allows voluntary G2");
+    }
+
+    #[test]
+    fn test_red_team_phantom_sp_and_t78_epilogue_parity() {
+        // 1) T48 post-turn GM race: Yellow/Blue milestones route through hint value, NOT raw SP;
+        //    Red milestone still grants scaled raw SP.
+        let mut base = GmEnv::new_with_preset(42, false, CareerPreset::SatonoDiamondCm24);
+        base.turn = 48;
+        base.stats = [500; 5];
+        base.skill_points = 500;
+        base.hints_collected = 0;
+        base.useful_hint_score = 0.0;
+        base.pyramid.active_goddess = Color::None;
+
+        let mut no_ms = base.clone();
+        no_ms.pyramid.goddess_levels = [1, 1, 1]; // below T48 milestone_lv (2)
+        no_ms.execute_post_turn_gm_race();
+
+        let mut yb_ms = base.clone();
+        yb_ms.pyramid.goddess_levels = [1, 2, 2]; // Blue & Yellow milestones hit, Red below
+        yb_ms.execute_post_turn_gm_race();
+
+        assert_eq!(
+            yb_ms.skill_points, no_ms.skill_points,
+            "Yellow/Blue GM milestones must NOT add phantom raw SP ({} vs {})",
+            yb_ms.skill_points, no_ms.skill_points
+        );
+        assert_eq!(yb_ms.hints_collected, no_ms.hints_collected + 2);
+        assert!(yb_ms.useful_hint_score > no_ms.useful_hint_score + 40.0);
+
+        let mut r_ms = base.clone();
+        r_ms.pyramid.goddess_levels = [2, 1, 1]; // Red milestone hit
+        r_ms.execute_post_turn_gm_race();
+        assert_eq!(
+            r_ms.skill_points - no_ms.skill_points,
+            scale_race_reward(30.0, base.total_deck_race_bonus(), false),
+            "Red GM milestone must still grant exact scaled raw SP"
+        );
+
+        // 2) T78 epilogue: exact +37 epilogue_stat, +100 epilogue_sp, ZERO phantom +70 SP at g_sum>=12!
+        let mut t78_lo = GmEnv::new_with_preset(42, false, CareerPreset::SatonoDiamondCm24);
+        t78_lo.turn = MAX_TURNS;
+        t78_lo.stats = [500; 5];
+        t78_lo.skill_points = 500;
+        t78_lo.pyramid.active_goddess = Color::None;
+        t78_lo.pyramid.goddess_levels = [3, 3, 3]; // g_sum = 9, no lv4
+        t78_lo.execute_race();
+
+        let mut t78_hi = GmEnv::new_with_preset(42, false, CareerPreset::SatonoDiamondCm24);
+        t78_hi.turn = MAX_TURNS;
+        t78_hi.stats = [500; 5];
+        t78_hi.skill_points = 500;
+        t78_hi.pyramid.active_goddess = Color::None;
+        t78_hi.pyramid.goddess_levels = [5, 4, 3]; // g_sum = 12, any_lv4 = true
+        t78_hi.execute_race();
+
+        let exp_stat = scale_race_reward(20.0, t78_lo.total_deck_race_bonus(), false) + 37;
+        let exp_sp = scale_race_reward(80.0, t78_lo.total_deck_race_bonus(), false) + 100;
+        assert_eq!(t78_lo.stats, [500 + exp_stat; 5], "T78 must apply exact +37 epilogue_stat");
+        assert_eq!(t78_lo.skill_points, 500 + exp_sp, "T78 must apply exact +100 epilogue_sp");
+        assert_eq!(
+            t78_hi.skill_points, t78_lo.skill_points,
+            "T78 g_sum>=12 && any_lv4 must NOT add phantom +70 raw SP"
+        );
+    }
+
+    #[test]
+    fn test_red_team_inspiration_t32_t56_ramonu_override_and_satono_15pow_3gut() {
+        // 1) T30->T31 does NOT fire Inspiration, does NOT spend Ramonu SP, and does NOT clear override
+        let mut env = GmEnv::new_with_preset(77, false, CareerPreset::SatonoDiamondCm24);
+        env.turn = 30;
+        env.vital = 100;
+        env.fans = 50_000;
+        env.skill_points = 800;
+        env.ramonu_tr_eff_override = Some(0.04);
+        env.caps = [1500, 1400, 1564, 1313, 1300];
+        env.board[4].fail_pct = 0;
+        let pow_cap_t30 = env.caps[2];
+        env.step(4); // T30 -> T31
+        assert_eq!(env.turn, 31);
+        assert_eq!(env.caps[2], pow_cap_t30, "Inspiration must NOT fire at T30->T31");
+        assert_eq!(env.ramonu_sp_spent, 0, "Ramonu SP spend must NOT fire at T30->T31");
+        assert_eq!(env.ramonu_tr_eff_override, Some(0.04), "Override must remain intact at T31");
+
+        // 2) T31->T32 DOES fire Inspiration, spends Ramonu SP, and clears pre-T32 override!
+        env.step(ACT_RACE); // T31 mandatory Satsuki Sho -> T32
+        assert_eq!(env.turn, 32);
+        assert!(env.caps[2] > pow_cap_t30, "First Inspiration must fire at T31->T32");
+        assert!(env.ramonu_sp_spent >= 350, "Ramonu SP spend must fire at T31->T32");
+        assert_eq!(env.ramonu_tr_eff_override, None, "Crossing T31->T32 must clear pre-T32 override");
+
+        // 3) Stepping from live turn >= 32 (e.g. T32->T33 or T37->T38) NEVER wipes live Ramonu override!
+        env.ramonu_tr_eff_override = Some(0.08);
+        env.vital = 100;
+        env.board[4].fail_pct = 0;
+        env.step(4); // T32 -> T33
+        assert_eq!(env.turn, 33);
+        assert_eq!(
+            env.ramonu_tr_eff_override,
+            Some(0.08),
+            "Live turn>=32 Ramonu override must NEVER be cleared!"
+        );
+
+        // 4) Senior Inspiration fires at T55->T56, NOT T54->T55!
+        let mut e54 = GmEnv::new_with_preset(88, false, CareerPreset::SatonoDiamondCm24);
+        e54.turn = 54;
+        e54.fans = 150_000;
+        e54.caps = [1500, 1400, 1564, 1313, 1300];
+        let cap54 = e54.caps[2];
+        e54.step(ACT_RACE); // T54 mandatory -> T55
+        assert_eq!(e54.turn, 55);
+        assert_eq!(e54.caps[2], cap54, "Senior Inspiration must NOT fire at T54->T55");
+        e54.vital = 100;
+        e54.board[4].fail_pct = 0;
+        e54.step(4); // T55 -> T56
+        assert_eq!(e54.turn, 56);
+        assert!(e54.caps[2] > cap54, "Senior Inspiration MUST fire at T55->T56");
+
+        // 5) Monte Carlo check: Satono 15★ POW + 3★ GUT yields ~+95 POW / +19 GUTS blue sparks per inspo!
+        let mut sum_pow = 0i64;
+        let mut sum_gut = 0i64;
+        let trials = 400i64;
+        for s in 0..trials {
+            let mut e = GmEnv::new_with_preset(1000 + s as u64, false, CareerPreset::SatonoDiamondCm24);
+            e.turn = 32;
+            e.stats = [400; 5];
+            e.apply_turn_start_events();
+            sum_pow += (e.stats[2] - 400) as i64;
+            sum_gut += (e.stats[3] - 400) as i64;
+        }
+        let mean_pow = sum_pow as f64 / trials as f64;
+        let mean_gut = sum_gut as f64 / trials as f64;
+        assert!(
+            (85.0..=125.0).contains(&mean_pow),
+            "15★ POW + GM sparks should average ~95-110 POW per inspo, got {mean_pow:.1}"
+        );
+        assert!(
+            (15.0..=28.0).contains(&mean_gut),
+            "3★ GUT (+ minor G1 white sparks) should average ~19-24 GUT per inspo, got {mean_gut:.1}"
+        );
+    }
+
+    #[test]
+    fn test_red_team_low_fail_practice_poor_and_parent_g23_reward() {
+        // 1) <20% non-Wit training fails apply ~20% Practice Poor probability (never 0%!)
+        let mut pp_hits = 0usize;
+        let mut total_fails = 0usize;
+        for s in 0..10_000u64 {
+            let mut env = GmEnv::new_with_preset(50_000 + s, false, CareerPreset::SatonoDiamondCm24);
+            env.turn = 10;
+            env.vital = 40;
+            env.practice_poor = false;
+            env.board[0].fail_pct = 15;
+            env.execute_training(0);
+            if env.train_fails > 0 {
+                total_fails += 1;
+                if env.practice_poor {
+                    pp_hits += 1;
+                }
+            }
+        }
+        assert!(total_fails > 1200, "Expected ~1500 fails out of 10000 at 15%, got {total_fails}");
+        let pp_rate = pp_hits as f64 / total_fails as f64;
+        assert!(
+            (0.16..=0.24).contains(&pp_rate),
+            "<20% fail Practice Poor rate should be ~0.20, got {pp_rate:.3} ({pp_hits}/{total_fails})"
+        );
+
+        // Wit fail still gives 0% Practice Poor
+        for s in 0..500u64 {
+            let mut env = GmEnv::new_with_preset(90_000 + s, false, CareerPreset::SatonoDiamondCm24);
+            env.turn = 10;
+            env.practice_poor = false;
+            env.board[4].fail_pct = 99;
+            env.execute_training(4);
+            assert!(!env.practice_poor, "Wit fail must never inflict Practice Poor");
+        }
+
+        // 2) Parent terminal reward: g23_wins dropped from +0.25 to +0.02 while G1 stays +0.55!
+        let stats = [1150, 800, 1150, 650, 900];
+        let targets = [1150, 800, 1150, 650, 900];
+        let caps = [1500, 1400, 1500, 1300, 1300];
+        let g = [4, 4, 4];
+        let r0 = compute_terminal_reward(true, &stats, &targets, &caps, 1500, 200.0, &g, &g, 10, 0);
+        let r_g23 = compute_terminal_reward(true, &stats, &targets, &caps, 1500, 200.0, &g, &g, 10, 1);
+        let r_g1 = compute_terminal_reward(true, &stats, &targets, &caps, 1500, 200.0, &g, &g, 11, 0);
+        assert!(
+            ((r_g23 - r0) - 0.02).abs() < 1e-5,
+            "1 G2/G3 win in parent_farmer must add +0.02, got {}",
+            r_g23 - r0
+        );
+        assert!(
+            ((r_g1 - r0) - 0.55).abs() < 1e-5,
+            "1 G1 win in parent_farmer must remain +0.55, got {}",
+            r_g1 - r0
+        );
+    }
 }

@@ -270,9 +270,16 @@ struct SchemaCache {
     items: Vec<PluginSchema>,
 }
 
+struct CfgCacheEntry {
+    last_checked: Instant,
+    mtime: Option<SystemTime>,
+    entries: Vec<(String, String)>,
+}
+
 static SCHEMA_CACHE: OnceLock<Mutex<SchemaCache>> = OnceLock::new();
-type CfgCacheMap = HashMap<String, (Option<SystemTime>, Vec<(String, String)>)>;
-static CFG_CACHE: OnceLock<Mutex<CfgCacheMap>> = OnceLock::new();
+static CFG_CACHE: OnceLock<Mutex<HashMap<String, CfgCacheEntry>>> = OnceLock::new();
+static DLL_EXISTS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+const RENDER_DISK_POLL_INTERVAL: Duration = Duration::from_millis(750);
 
 pub fn schemas() -> Vec<PluginSchema> {
     let slot = SCHEMA_CACHE.get_or_init(|| {
@@ -325,36 +332,82 @@ fn scan_schemas() -> Vec<PluginSchema> {
 }
 
 pub fn is_dll_installed(dll: &str) -> bool {
+    let slot = DLL_EXISTS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut map) = slot.lock() {
+        if let Some((checked, exists)) = map.get(dll) {
+            if checked.elapsed() < RENDER_DISK_POLL_INTERVAL {
+                return *exists;
+            }
+        }
+        let exists = crate::paths::local_file(&format!("trackside_plugins\\{dll}")).exists();
+        map.insert(dll.to_string(), (Instant::now(), exists));
+        return exists;
+    }
     crate::paths::local_file(&format!("trackside_plugins\\{dll}")).exists()
 }
 
 pub fn load_cfg(config_name: &str) -> Vec<(String, String)> {
-    let path = crate::paths::local_file(config_name);
-    let mt = file_mtime(&path);
     let slot = CFG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut map) = slot.lock() {
-        let stale = map.get(config_name).map(|(m, _)| *m != mt).unwrap_or(true);
-        if stale {
+        if let Some(entry) = map.get(config_name) {
+            if entry.last_checked.elapsed() < RENDER_DISK_POLL_INTERVAL {
+                return entry.entries.clone();
+            }
+        }
+        let path = crate::paths::local_file(config_name);
+        let mt = file_mtime(&path);
+        let need_read = map
+            .get(config_name)
+            .map(|e| e.mtime != mt)
+            .unwrap_or(true);
+        if need_read {
             let entries = std::fs::read_to_string(&path)
                 .map(|t| parse_kv(&t))
                 .unwrap_or_default();
-            map.insert(config_name.to_string(), (mt, entries));
+            map.insert(
+                config_name.to_string(),
+                CfgCacheEntry {
+                    last_checked: Instant::now(),
+                    mtime: mt,
+                    entries: entries.clone(),
+                },
+            );
+            return entries;
+        } else if let Some(entry) = map.get_mut(config_name) {
+            entry.last_checked = Instant::now();
+            return entry.entries.clone();
         }
-        return map
-            .get(config_name)
-            .map(|(_, e)| e.clone())
-            .unwrap_or_default();
     }
     Vec::new()
 }
 
+/// Atomic file write so external plugins polling their `.cfg` (e.g. `uma_portrait.dll` every
+/// 320ms) never observe a truncated or 0-byte file mid-save. On Windows, `std::fs::rename` uses
+/// `MoveFileExW`/`SetFileInformationByHandle` with `ReplaceIfExists = TRUE`.
+fn write_file_atomic(path: &PathBuf, content: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("cfg.tmp");
+    std::fs::write(&tmp, content)?;
+    if std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, content)
+}
+
 pub fn save_cfg(config_name: &str, title: &str, entries: Vec<(String, String)>) {
     let path = crate::paths::local_file(config_name);
-    let _ = std::fs::write(&path, serialize_kv(title, &entries));
+    let _ = write_file_atomic(&path, &serialize_kv(title, &entries));
     let mt = file_mtime(&path);
     let slot = CFG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut map) = slot.lock() {
-        map.insert(config_name.to_string(), (mt, entries));
+        map.insert(
+            config_name.to_string(),
+            CfgCacheEntry {
+                last_checked: Instant::now(),
+                mtime: mt,
+                entries,
+            },
+        );
     }
 }
 

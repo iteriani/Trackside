@@ -166,6 +166,7 @@ pub fn spawn() {
         // runtime is ready, handing them a Heaven-backed compatible vtable. Self-contained mods
         // (no such export) are left untouched (already started by the early loader).
         log(&format!("plugins(sdk): {}", crate::hachimi_compat::init_plugins()));
+        crate::hachimi_compat::spawn_deferred_local_plugins();
         crate::horseact::note_boot();
         // If an external SDK plugin (e.g. a companion feed) loaded from trackside_plugins/, it may
         // own the overlay UDP channel — stand our native feed down so the two don't double-send.
@@ -325,6 +326,13 @@ pub fn spawn() {
             let r = crate::energy_counter::install();
             log(&format!("energy counter: {r}"));
             crate::diag::record_install("energy counter", &r);
+        }
+        // Native Uma Ladder Independent Training capture & auto-upload (training.umaladder.moe).
+        // Resolves IL2CPP GC liveness + metadata exports and the 8 IT target classes while attached.
+        {
+            let r = crate::umaladder::install();
+            log(&format!("uma ladder: {r}"));
+            crate::diag::record_install("uma ladder", &r);
         }
 
         // Soft reset (GameSystem.SoftwareReset) — reload to title without killing the process.

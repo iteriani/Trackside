@@ -39,7 +39,7 @@ mod services;
 mod vtable;
 
 // Public API the app calls.
-pub use init::{init_plugins, other_plugin_active, plugin_active};
+pub use init::{init_plugins, other_plugin_active, plugin_active, spawn_deferred_local_plugins};
 
 // ── shared opaque pointer aliases ────────────────────────────────────────────
 // Every concrete il2cpp/host pointer is a machine pointer, so c_void pointers are

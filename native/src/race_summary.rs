@@ -26,7 +26,7 @@
 //! Everything here is plain data: the parse runs on the exporter's worker thread, the overlay
 //! reads a clone of a small struct. No IL2CPP is touched.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use serde_json::Value;
@@ -94,8 +94,24 @@ pub struct Summary {
 static CURRENT: Mutex<Option<Summary>> = Mutex::new(None);
 static PENDING: AtomicBool = AtomicBool::new(false);
 static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+/// True when an auto-revealed summary on an active `RaceResultList` panel is currently suppressed
+/// by the global in-game UI hide toggle (so unhiding while still on results can restore it).
+static SUPPRESSED_BY_HIDE: AtomicBool = AtomicBool::new(false);
+/// True when the user manually reopened the window ("Show last race" / preview mock), false when
+/// auto-revealed on the post-race result panel.
+static MANUAL_OPEN: AtomicBool = AtomicBool::new(false);
+/// True while the live `RaceResultList` advance button that triggered `reveal` is still ticking.
+static RESULT_PANEL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Raw pointer key of the live `RaceResultList` button we observed during `reveal`.
+static RESULT_BUTTON_PTR: AtomicUsize = AtomicUsize::new(0);
+/// Most recent `now_ms()` timestamp when `RESULT_BUTTON_PTR` ticked `ButtonCommon.Update`.
+static RESULT_LAST_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 static REVEALED_AT: AtomicU64 = AtomicU64::new(0);
 static LAST_LOG_PATH: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Grace period before declaring the `RaceResultList` panel closed once its advance button stops
+/// ticking (well above any single-frame hitch, well below leaving results and toggling hide later).
+const RESULT_LEAVE_GRACE_MS: u64 = 1_000;
 
 fn now_ms() -> u64 {
     crate::tools::clock().elapsed().as_millis() as u64
@@ -105,13 +121,26 @@ pub fn enabled() -> bool {
     crate::settings::race_summary()
 }
 
+fn window_open_with_hidden(all_hidden: bool) -> bool {
+    // Gate visual display on the global in-game UI hide toggle without clearing `CURRENT` or
+    // affecting race data ingestion / autoplay / result auto-advance.
+    !all_hidden
+        && WINDOW_OPEN.load(Ordering::Relaxed)
+        && enabled()
+        && CURRENT.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
 pub fn window_open() -> bool {
     // enabled(): switching the toggle off also stops a summary that was already built or showing.
-    WINDOW_OPEN.load(Ordering::Relaxed) && enabled() && CURRENT.lock().map(|g| g.is_some()).unwrap_or(false)
+    window_open_with_hidden(crate::overlay::is_all_ingame_ui_hidden())
 }
 
 pub fn set_window_open(open: bool) {
     WINDOW_OPEN.store(open, Ordering::Relaxed);
+    MANUAL_OPEN.store(open, Ordering::Relaxed);
+    if !open {
+        SUPPRESSED_BY_HIDE.store(false, Ordering::Relaxed);
+    }
 }
 
 /// The summary the overlay draws (a clone; the struct is a few kilobytes).
@@ -129,10 +158,19 @@ pub fn pending() -> bool {
 /// the path walk below runs for a handful of buttons, not every one on screen.
 const RESULT_BUTTONS: &[&str] = &["ButtonM00", "NextButton", "ButtonNext", "Next", "RaceResultNextButton"];
 
-/// Called from the ButtonCommon.Update detour for every live button. One atomic load when
-/// nothing is pending. When the race-result list is on screen, reveal the pending summary.
+/// Called from the ButtonCommon.Update detour for every live button. Two relaxed atomic loads
+/// when idle. Reveals the pending summary when the race-result list appears, and tracks when
+/// the result panel is dismissed so a hidden race does not flash a stale summary turns later.
 pub fn on_button_update(this: *mut std::ffi::c_void) {
-    if !PENDING.load(Ordering::Relaxed) || this.is_null() {
+    if this.is_null() {
+        return;
+    }
+    let key = this as usize;
+    if RESULT_PANEL_ACTIVE.load(Ordering::Relaxed) {
+        observe_active_result_button(key, now_ms(), crate::overlay::is_all_ingame_ui_hidden());
+        return;
+    }
+    if !PENDING.load(Ordering::Relaxed) {
         return;
     }
     let name = crate::ui_input::button_name(this);
@@ -140,7 +178,6 @@ pub fn on_button_update(this: *mut std::ffi::c_void) {
         return;
     }
     // Each distinct button's path is computed once: the same pointer ticks every frame.
-    let key = this as usize;
     if LAST_LOG_PATH.lock().map(|g| *g == Some(key)).unwrap_or(false) {
         return;
     }
@@ -149,22 +186,109 @@ pub fn on_button_update(this: *mut std::ffi::c_void) {
     }
     let path = unsafe { crate::roomwatch::bridge::object_path(this) };
     if path.contains("RaceResultList") {
-        reveal();
+        reveal_with_button(key, now_ms(), crate::overlay::is_all_ingame_ui_hidden());
     }
 }
 
-fn reveal() {
+/// Lock-free liveness tracker for the active `RaceResultList` advance button.
+/// While `btn_key == RESULT_BUTTON_PTR`, refreshes `RESULT_LAST_SEEN_MS`. Once another button
+/// ticks after `RESULT_LEAVE_GRACE_MS` without the result button ticking, marks the panel left.
+fn observe_active_result_button(btn_key: usize, now: u64, all_hidden: bool) {
+    let expected = RESULT_BUTTON_PTR.load(Ordering::Relaxed);
+    if expected != 0 && btn_key == expected {
+        RESULT_LAST_SEEN_MS.store(now, Ordering::Relaxed);
+        return;
+    }
+    let last = RESULT_LAST_SEEN_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) > RESULT_LEAVE_GRACE_MS {
+        on_result_panel_left(all_hidden);
+    }
+}
+
+/// Called when the game leaves the `RaceResultList` panel. If in-game UI is hidden at that point
+/// (and the user did not manually open the summary from the menu), dismiss `WINDOW_OPEN` and
+/// `SUPPRESSED_BY_HIDE` so turning hide OFF turns later never pops up a stale old race summary.
+/// `CURRENT` stays intact.
+fn on_result_panel_left(all_hidden: bool) {
+    RESULT_PANEL_ACTIVE.store(false, Ordering::Relaxed);
+    RESULT_BUTTON_PTR.store(0, Ordering::Relaxed);
+    if all_hidden && !MANUAL_OPEN.load(Ordering::Relaxed) {
+        let was_open = WINDOW_OPEN.swap(false, Ordering::Relaxed);
+        let was_suppressed = SUPPRESSED_BY_HIDE.swap(false, Ordering::Relaxed);
+        if was_open || was_suppressed {
+            log("left result panel while in-game UI was hidden - dismissing summary");
+        }
+    }
+}
+
+/// Called by `overlay::set_all_ingame_ui_hidden(true)` when hiding all in-game UI.
+/// Immediately closes any auto-revealed summary while remembering if the live result panel
+/// is still active so unhiding while still on results restores it cleanly.
+pub(crate) fn on_hide_ingame_ui() {
+    if MANUAL_OPEN.load(Ordering::Relaxed) {
+        return;
+    }
+    if WINDOW_OPEN.swap(false, Ordering::Relaxed) {
+        if RESULT_PANEL_ACTIVE.load(Ordering::Relaxed) {
+            SUPPRESSED_BY_HIDE.store(true, Ordering::Relaxed);
+            log("in-game UI hidden while on result panel - hiding summary");
+        } else {
+            SUPPRESSED_BY_HIDE.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Called by `overlay::set_all_ingame_ui_hidden(false)` right before restoring visibility.
+/// Handles transitions (e.g. cutscenes or loading screens with no live buttons) where the
+/// result panel closed while hidden before any other button ticked, and restores a suppressed
+/// summary if the user unhides while still on the active result panel.
+pub(crate) fn on_unhide_ingame_ui() {
+    on_unhide_at(now_ms());
+}
+
+fn on_unhide_at(now: u64) {
+    if !RESULT_PANEL_ACTIVE.load(Ordering::Relaxed) {
+        SUPPRESSED_BY_HIDE.store(false, Ordering::Relaxed);
+        return;
+    }
+    let last = RESULT_LAST_SEEN_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) > RESULT_LEAVE_GRACE_MS {
+        on_result_panel_left(true);
+    } else if SUPPRESSED_BY_HIDE.swap(false, Ordering::Relaxed) && enabled() {
+        WINDOW_OPEN.store(true, Ordering::Relaxed);
+        log("in-game UI restored while on result panel - showing the summary");
+    }
+}
+
+fn reveal_with_button(btn_key: usize, now: u64, all_hidden: bool) {
     if !PENDING.swap(false, Ordering::Relaxed) || !enabled() {
         return;
     }
-    REVEALED_AT.store(now_ms(), Ordering::Relaxed);
-    WINDOW_OPEN.store(true, Ordering::Relaxed);
-    log("result panel is up - showing the summary");
+    REVEALED_AT.store(now, Ordering::Relaxed);
+    MANUAL_OPEN.store(false, Ordering::Relaxed);
+    RESULT_BUTTON_PTR.store(btn_key, Ordering::Relaxed);
+    RESULT_LAST_SEEN_MS.store(now, Ordering::Relaxed);
+    RESULT_PANEL_ACTIVE.store(btn_key != 0, Ordering::Relaxed);
+    if all_hidden {
+        WINDOW_OPEN.store(false, Ordering::Relaxed);
+        SUPPRESSED_BY_HIDE.store(true, Ordering::Relaxed);
+        log("result panel is up - hidden by In-Game UI toggle");
+    } else {
+        WINDOW_OPEN.store(true, Ordering::Relaxed);
+        SUPPRESSED_BY_HIDE.store(false, Ordering::Relaxed);
+        log("result panel is up - showing the summary");
+    }
 }
 
-/// A new race started (sim imported): anything still pending from the last one is stale.
+/// A new race started (sim imported): anything pending or still open from the last one is stale.
 pub fn on_new_race() {
     PENDING.store(false, Ordering::Relaxed);
+    WINDOW_OPEN.store(false, Ordering::Relaxed);
+    SUPPRESSED_BY_HIDE.store(false, Ordering::Relaxed);
+    MANUAL_OPEN.store(false, Ordering::Relaxed);
+    RESULT_PANEL_ACTIVE.store(false, Ordering::Relaxed);
+    RESULT_BUTTON_PTR.store(0, Ordering::Relaxed);
+    RESULT_LAST_SEEN_MS.store(0, Ordering::Relaxed);
     if let Ok(mut g) = LAST_LOG_PATH.lock() {
         *g = None;
     }
@@ -197,6 +321,11 @@ pub fn ingest(ri: &Value) {
         *g = Some(summary);
     }
     WINDOW_OPEN.store(false, Ordering::Relaxed);
+    SUPPRESSED_BY_HIDE.store(false, Ordering::Relaxed);
+    MANUAL_OPEN.store(false, Ordering::Relaxed);
+    RESULT_PANEL_ACTIVE.store(false, Ordering::Relaxed);
+    RESULT_BUTTON_PTR.store(0, Ordering::Relaxed);
+    RESULT_LAST_SEEN_MS.store(0, Ordering::Relaxed);
     PENDING.store(true, Ordering::Relaxed);
     if let Ok(mut g) = LAST_LOG_PATH.lock() {
         *g = None;
@@ -410,5 +539,250 @@ pub fn mock_for_preview() {
             built_at_ms: 0,
         });
     }
+    RESULT_PANEL_ACTIVE.store(false, Ordering::Relaxed);
+    RESULT_BUTTON_PTR.store(0, Ordering::Relaxed);
+    RESULT_LAST_SEEN_MS.store(0, Ordering::Relaxed);
+    SUPPRESSED_BY_HIDE.store(false, Ordering::Relaxed);
+    MANUAL_OPEN.store(true, Ordering::Relaxed);
     WINDOW_OPEN.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lock_test() -> std::sync::MutexGuard<'static, ()> {
+        crate::settings::HIDE_UI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct HideRestoreGuard;
+    impl Drop for HideRestoreGuard {
+        fn drop(&mut self) {
+            crate::overlay::set_all_ingame_ui_hidden(false);
+            reset_state_for_test();
+        }
+    }
+
+    fn reset_state_for_test() {
+        on_new_race();
+        if let Ok(mut g) = CURRENT.lock() {
+            *g = None;
+        }
+    }
+
+    fn seed_pending_summary(track: &str) {
+        if let Ok(mut g) = CURRENT.lock() {
+            *g = Some(Summary {
+                race_type: "Single".into(),
+                track: track.into(),
+                distance_m: 2000,
+                ground: "Turf".into(),
+                runners: vec![Runner {
+                    horse_index: 0,
+                    name: "Oguri Cap".into(),
+                    place: 1,
+                    is_player: true,
+                    ..Default::default()
+                }],
+                player_index: Some(0),
+                built_at_ms: 1234,
+                ..Default::default()
+            });
+        }
+        WINDOW_OPEN.store(false, Ordering::Relaxed);
+        SUPPRESSED_BY_HIDE.store(false, Ordering::Relaxed);
+        MANUAL_OPEN.store(false, Ordering::Relaxed);
+        RESULT_PANEL_ACTIVE.store(false, Ordering::Relaxed);
+        RESULT_BUTTON_PTR.store(0, Ordering::Relaxed);
+        RESULT_LAST_SEEN_MS.store(0, Ordering::Relaxed);
+        PENDING.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn hide_while_results_on_screen_hides_window_but_preserves_data_and_restores_on_unhide() {
+        let _lock = lock_test();
+        let _guard = HideRestoreGuard;
+        reset_state_for_test();
+        crate::overlay::set_all_ingame_ui_hidden(false);
+
+        seed_pending_summary("Kyoto");
+        let btn_ptr = 0x1000usize;
+        let t0 = now_ms();
+        reveal_with_button(btn_ptr, t0, false);
+
+        // Visible initially while hide is OFF.
+        assert!(window_open());
+        assert_eq!(current().as_ref().map(|s| s.track.as_str()), Some("Kyoto"));
+
+        // Case 1: Turn hide ON while after-race results are ALREADY on screen.
+        crate::overlay::set_all_ingame_ui_hidden(true);
+        assert!(!window_open(), "after-race summary must hide immediately when in-game UI is hidden");
+        assert!(
+            !WINDOW_OPEN.load(Ordering::Relaxed),
+            "hiding in-game UI must close WINDOW_OPEN immediately"
+        );
+        assert!(
+            SUPPRESSED_BY_HIDE.load(Ordering::Relaxed),
+            "live result panel summary must be marked suppressed so unhiding restores it"
+        );
+        assert_eq!(
+            current().as_ref().map(|s| s.track.as_str()),
+            Some("Kyoto"),
+            "hiding UI must not wipe race summary data"
+        );
+
+        // Result button keeps ticking while still on the result panel.
+        observe_active_result_button(btn_ptr, now_ms(), true);
+
+        // Case 2: Turn hide back OFF while results are STILL on screen -> restores cleanly!
+        crate::overlay::set_all_ingame_ui_hidden(false);
+        assert!(
+            window_open(),
+            "after-race summary must reappear when unhidden while still on the result screen"
+        );
+    }
+
+    #[test]
+    fn race_finishes_while_hidden_and_bot_advances_does_not_flash_stale_summary() {
+        let _lock = lock_test();
+        let _guard = HideRestoreGuard;
+        reset_state_for_test();
+
+        // Hide is ON before the race finishes.
+        seed_pending_summary("Hanshin");
+        let result_btn = 0x2000usize;
+        let home_btn = 0x3000usize;
+        reveal_with_button(result_btn, 10_000, true);
+
+        // While hidden, reveal_with_button must NOT even flip WINDOW_OPEN to true, yet CURRENT stays populated.
+        assert!(!WINDOW_OPEN.load(Ordering::Relaxed));
+        assert!(SUPPRESSED_BY_HIDE.load(Ordering::Relaxed));
+        assert!(!window_open_with_hidden(true));
+        assert!(current().is_some());
+
+        // Result button ticks briefly while bot reads the results and clicks Next.
+        observe_active_result_button(result_btn, 10_200, true);
+        observe_active_result_button(home_btn, 10_400, true);
+        // Still inside grace window -> suppressed state still live.
+        assert!(SUPPRESSED_BY_HIDE.load(Ordering::Relaxed));
+
+        // Bot advances past results; other buttons tick past RESULT_LEAVE_GRACE_MS while hidden.
+        observe_active_result_button(home_btn, 10_200 + RESULT_LEAVE_GRACE_MS + 100, true);
+        assert!(!RESULT_PANEL_ACTIVE.load(Ordering::Relaxed));
+        assert!(
+            !WINDOW_OPEN.load(Ordering::Relaxed) && !SUPPRESSED_BY_HIDE.load(Ordering::Relaxed),
+            "auto-revealed summary must dismiss once game leaves result panel while hidden"
+        );
+
+        // 5 turns later, user turns hide back OFF -> must NOT flash the stale old summary!
+        on_unhide_at(10_200 + RESULT_LEAVE_GRACE_MS + 5_000);
+        assert!(!window_open_with_hidden(false));
+        // Yet CURRENT is still intact if the user later clicks "Show last race" in the menu.
+        assert_eq!(current().as_ref().map(|s| s.track.as_str()), Some("Hanshin"));
+    }
+
+    #[test]
+    fn race_finishes_while_hidden_and_stays_on_results_shows_on_unhide() {
+        let _lock = lock_test();
+        let _guard = HideRestoreGuard;
+        reset_state_for_test();
+
+        seed_pending_summary("Tokyo");
+        let result_btn = 0x4000usize;
+        reveal_with_button(result_btn, 20_000, true);
+        assert!(!WINDOW_OPEN.load(Ordering::Relaxed));
+        assert!(!window_open_with_hidden(true));
+
+        // Still on the result screen (result button keeps ticking every frame).
+        observe_active_result_button(result_btn, 20_500, true);
+        observe_active_result_button(result_btn, 21_500, true);
+        observe_active_result_button(result_btn, 22_000, true);
+
+        // User turns hide OFF while still on the result panel -> summary appears immediately.
+        on_unhide_at(22_200);
+        assert!(window_open_with_hidden(false));
+    }
+
+    #[test]
+    fn unhide_after_cutscene_without_buttons_dismisses_stale_result() {
+        let _lock = lock_test();
+        let _guard = HideRestoreGuard;
+        reset_state_for_test();
+
+        seed_pending_summary("Nakayama");
+        let result_btn = 0x5000usize;
+        reveal_with_button(result_btn, 30_000, true);
+
+        // Result button stopped ticking (e.g. entered cutscene/loading with no other buttons).
+        on_unhide_at(30_000 + RESULT_LEAVE_GRACE_MS + 500);
+        assert!(!RESULT_PANEL_ACTIVE.load(Ordering::Relaxed));
+        assert!(
+            !window_open_with_hidden(false),
+            "unhiding after result panel has gone stale must not flash old summary"
+        );
+    }
+
+    #[test]
+    fn hide_while_viewing_then_bot_advances_does_not_reopen_later() {
+        let _lock = lock_test();
+        let _guard = HideRestoreGuard;
+        reset_state_for_test();
+
+        // User was viewing results with hide OFF.
+        seed_pending_summary("Chukyo");
+        let result_btn = 0x6000usize;
+        let training_btn = 0x7000usize;
+        reveal_with_button(result_btn, 40_000, false);
+        assert!(window_open_with_hidden(false));
+
+        // User turns hide ON while on results, then bot advances past results.
+        on_hide_ingame_ui();
+        assert!(!window_open_with_hidden(true));
+        observe_active_result_button(training_btn, 40_000 + RESULT_LEAVE_GRACE_MS + 200, true);
+
+        // Turning hide OFF later must not reopen the dismissed result window.
+        on_unhide_at(40_000 + RESULT_LEAVE_GRACE_MS + 500);
+        assert!(!window_open_with_hidden(false));
+    }
+
+    #[test]
+    fn manually_closed_summary_is_not_resurrected_by_hide_then_unhide() {
+        let _lock = lock_test();
+        let _guard = HideRestoreGuard;
+        reset_state_for_test();
+
+        seed_pending_summary("Niigata");
+        let result_btn = 0x8000usize;
+        reveal_with_button(result_btn, 50_000, false);
+        assert!(window_open_with_hidden(false));
+
+        // User explicitly clicks the close button on Race summary.
+        set_window_open(false);
+        assert!(!window_open_with_hidden(false));
+
+        // Hiding and unhiding while still on the result panel must NOT reopen it.
+        on_hide_ingame_ui();
+        observe_active_result_button(result_btn, 50_200, true);
+        on_unhide_at(50_300);
+        assert!(!window_open_with_hidden(false));
+    }
+
+    #[test]
+    fn new_race_clears_stale_open_window_and_manual_open_respects_hide() {
+        let _lock = lock_test();
+        let _guard = HideRestoreGuard;
+        reset_state_for_test();
+
+        seed_pending_summary("Sapporo");
+        set_window_open(true);
+        assert!(window_open_with_hidden(false));
+        assert!(!window_open_with_hidden(true));
+
+        // Starting a new race clears WINDOW_OPEN so stale summary cannot linger.
+        on_new_race();
+        assert!(!window_open_with_hidden(false));
+        assert!(!pending());
+    }
 }

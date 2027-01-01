@@ -157,6 +157,35 @@ static RESET_ARMED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 static VERSION_SEL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 // True while listening to capture a new soft-reset hotkey combo (Esc cancels).
 static SOFT_RESET_BINDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Pop-out / Sweepy "Hide all in-game UI" toggle: hides ALL ambient Trackside + Sweepy UI
+// (Sweepy HUD, Race summary, Skill Optimizer, energy counter, affinity badges, freecam HUD)
+// without disabling skips, UI tempo, or autoplay. Persisted in `trackside-settings.json`.
+pub(crate) fn is_all_ingame_ui_hidden() -> bool {
+    crate::settings::hide_all_ingame_ui()
+}
+
+pub(crate) fn set_all_ingame_ui_hidden(hide: bool) {
+    let prev = is_all_ingame_ui_hidden();
+    if hide {
+        // Flip the atomic FIRST so the render thread immediately stops drawing on the next frame.
+        crate::settings::set_hide_all_ingame_ui(true);
+        if !prev {
+            crate::race_summary::on_hide_ingame_ui();
+        }
+    } else {
+        if prev {
+            // Before restoring visibility, dismiss any auto-revealed after-race summary whose
+            // result panel already closed while hidden (or restore it if still live on results).
+            crate::race_summary::on_unhide_ingame_ui();
+        }
+        crate::settings::set_hide_all_ingame_ui(false);
+    }
+    if prev != hide {
+        crate::tools::log(&format!(
+            "[overlay] All in-game UI (Sweepy + Trackside) hidden={hide} (persisted)"
+        ));
+    }
+}
 
 /// Render a soft-reset combo (VK + mods bitmask 1=Ctrl 2=Shift 4=Alt) as e.g. "Ctrl+Shift+R".
 fn hotkey_name(vk: u32, mods: u32) -> String {
@@ -450,11 +479,13 @@ pub(crate) fn val(ui: &Ui, col: [f32; 4], text: &str) {
 pub struct HeavenOverlay {
     show: bool,
     toggle_was_down: bool, // edge-detect the menu key so holding it doesn't toggle repeatedly
+    last_all_hidden: bool, // tracks hide-all transitions so toggling hide ON closes an open menu
     tab: usize, // selected sidebar category
     prev_tab: usize, // last frame's tab — detects switches to trigger the content fade-in
     preview_tab: Option<String>, // preview host only: tab to select on the first frame (by name)
     rail_right: bool,
     relayout: bool,
+    last_menu_portrait: bool,
     fps_on: bool,
     fps_val: i32,
     ui_tempo_val: f32,
@@ -578,11 +609,13 @@ impl HeavenOverlay {
         Self {
             show: preview_open.is_some(),
             toggle_was_down: false,
+            last_all_hidden: is_all_ingame_ui_hidden(),
             tab: 0,
             prev_tab: 0,
             preview_tab: preview_open,
             rail_right: crate::settings::rail_right(),
             relayout: true, // snap to the rail on first frame
+            last_menu_portrait: false,
             fps_on: cur > 0,
             fps_val: if cur > 0 { cur } else { 60 },
             ui_tempo_val: crate::ui_tempo::tempo(),
@@ -853,22 +886,18 @@ impl ImguiRenderLoop for HeavenOverlay {
     /// With the menu closed we never block, so the game is always clickable. (HUD/panels render with
     /// the menu closed but are passive — not worth eating game input for.)
     fn should_block_messages(&self, io: &imgui::Io) -> bool {
-        // While dragging affinity badges (edit mode) the menu may be closed, but we still need the
-        // mouse so clicks move the badge instead of the game UI underneath. Same for the Skill
-        // Optimizer window: it floats over the game's skill screen, and a click on APPLY must not
-        // fall through to the shop list underneath.
-        let over_ui = self.show
-            || crate::affinity::edit_mode()
-            || crate::energy_counter::edit_mode()
-            || crate::skill_advisor::window_open();
-        let mouse = over_ui && io.want_capture_mouse;
-        // Keyboard capture is deliberately NOT ORed in for every floating window. hudhook's
-        // WndProc blocks ALL messages on this one flag, so a focused text field made the game deaf
-        // to MOUSE CLICKS while the overlay stayed responsive — the optimizer window floats over
-        // live gameplay, and the must-buy search box is the first text field ever placed in it.
-        // Block on keyboard only where typing is genuinely expected: the menu, or that field.
-        let keys = (self.show || crate::skill_advisor::search_active()) && io.want_capture_keyboard;
-        mouse || keys
+        // While all in-game UI is hidden, no overlay is drawn and none may ever swallow
+        // mouse or keyboard input from reaching the game.
+        should_block_messages_eval(
+            is_all_ingame_ui_hidden(),
+            self.show,
+            crate::affinity::edit_mode(),
+            crate::energy_counter::edit_mode(),
+            crate::skill_advisor::window_open(),
+            crate::skill_advisor::search_active(),
+            io.want_capture_mouse,
+            io.want_capture_keyboard,
+        )
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -1026,6 +1055,8 @@ impl HeavenOverlay {
             imgui::Key::MouseLeft | imgui::Key::MouseRight | imgui::Key::MouseMiddle
         );
         let key_down = ui.is_key_down(toggle_key) && !(is_mouse_bind && ui.io().want_capture_mouse);
+        let all_hidden = is_all_ingame_ui_hidden();
+        let mut menu_key_pressed = false;
         if SUPPRESS_TOGGLE.load(std::sync::atomic::Ordering::Relaxed) {
             // A key was just bound and is still physically held — swallow toggles until it's
             // released, so the press that bound it doesn't also close the menu.
@@ -1033,17 +1064,33 @@ impl HeavenOverlay {
                 SUPPRESS_TOGGLE.store(false, std::sync::atomic::Ordering::Relaxed);
             }
         } else if key_down && !self.toggle_was_down {
-            self.show = !self.show;
-            if self.show {
-                // Re-roll the silk theme on open when "randomize on open" is set.
-                crate::theme::on_menu_opened();
-            }
+            menu_key_pressed = true;
+        }
+        self.toggle_was_down = key_down;
+
+        let (next_show, draw_ambient) =
+            step_hide_and_menu_state(self.show, self.last_all_hidden, all_hidden, menu_key_pressed);
+        self.last_all_hidden = all_hidden;
+        self.show = next_show;
+        if menu_key_pressed && self.show {
+            // Re-roll the silk theme on open when "randomize on open" is set.
+            crate::theme::on_menu_opened();
             // Opening the menu once dismisses the first-launch hint forever.
-            if self.show && !crate::settings::seen_hint() {
+            if !crate::settings::seen_hint() {
                 crate::settings::set_seen_hint(true);
             }
         }
-        self.toggle_was_down = key_down;
+
+        // Pop-out / Sweepy "Hide all in-game UI" toggle: hides EVERY ambient Trackside + Sweepy
+        // overlay (Sweepy HUD, Race summary, Skill Optimizer, energy counter, affinity badges,
+        // freecam telemetry, update/hunter alerts, first-launch hint) without affecting skips,
+        // UI tempo, capture, or autoplay. Pressing Insert opens ONLY the settings menu without
+        // clearing the persisted hide-all state, so closing the menu keeps everything hidden.
+        if !draw_ambient && !self.show {
+            #[cfg(feature = "freecam")]
+            crate::freecam::set_ui_capture(false);
+            return;
+        }
 
         // STREAMER MODE. Everything below this point is a visible sign of Trackside - ambient
         // windows (skill optimizer, race summary), the hunter alert, affinity badges, the
@@ -1061,56 +1108,60 @@ impl HeavenOverlay {
             return;
         }
 
-        // Opponent-hunter "TARGET FOUND" alert — drawn over everything, menu open or not.
-        draw_hunter_alert(ui);
+        if draw_ambient {
+            // Opponent-hunter "TARGET FOUND" alert — drawn over everything, menu open or not.
+            draw_hunter_alert(ui);
 
-        // Self-update prompt — shown over everything when a new release is pending, menu or not.
-        crate::selfupdate::draw_dialog(ui);
+            // Self-update prompt — shown over everything when a new release is pending, menu or not.
+            crate::selfupdate::draw_dialog(ui);
 
-        // Legacy Select affinity numbers — anchored on the game UI, menu open or not.
-        crate::affinity::draw_badges_panel(ui);
+            // Legacy Select affinity numbers — anchored on the game UI, menu open or not.
+            crate::affinity::draw_badges_panel(ui);
 
-        // JP-style career energy counter — anchored over Global's energy bar, menu open or not.
-        crate::energy_counter::draw_overlay(ui);
+            // JP-style career energy counter — anchored over Global's energy bar, menu open or not.
+            crate::energy_counter::draw_overlay(ui);
 
-
-        // Freecam mouse zoom — works even with the panel hidden (drag/keys are polled in
-        // freecam's own input thread). Wheel → zoom, when not over the Heaven panel.
-        #[cfg(feature = "freecam")]
-        if crate::freecam::is_enabled() {
-            let io = ui.io();
-            // Tell freecam when the cursor is over a Heaven window, so dragging the telemetry
-            // box / panels moves the box and does NOT orbit the race camera.
-            crate::freecam::set_ui_capture(io.want_capture_mouse);
-            if !io.want_capture_mouse && io.mouse_wheel != 0.0 {
-                crate::freecam::mouse_zoom(io.mouse_wheel);
+            // Freecam mouse zoom — works even with the panel hidden (drag/keys are polled in
+            // freecam's own input thread). Wheel → zoom, when not over the Heaven panel.
+            #[cfg(feature = "freecam")]
+            if crate::freecam::is_enabled() {
+                let io = ui.io();
+                // Tell freecam when the cursor is over a Heaven window, so dragging the telemetry
+                // box / panels moves the box and does NOT orbit the race camera.
+                crate::freecam::set_ui_capture(io.want_capture_mouse);
+                if !io.want_capture_mouse && io.mouse_wheel != 0.0 {
+                    crate::freecam::mouse_zoom(io.mouse_wheel);
+                }
             }
-        }
 
-        // Freecam live telemetry HUD — drawn BEFORE the menu-visibility return, so it stays
-        // on screen during the race whether or not the Heaven menu is open (it's a HUD, not a
-        // menu panel). Only while the freecam is following a Uma. panel_style is self-sufficient.
-        #[cfg(feature = "freecam")]
-        if crate::race_director::race_active() {
-            let [dw, _dh] = ui.io().display_size;
-            let tx = if self.rail_right { (dw - 300.0 - 14.0).max(0.0) } else { 14.0 };
-            // Main followed-Uma panel — its own toggle, so tower-only setups can hide just this.
-            if crate::settings::tele_main() {
-                draw_freecam_telemetry(ui, tx, 150.0, Condition::FirstUseEver);
+            // Freecam live telemetry HUD — drawn BEFORE the menu-visibility return, so it stays
+            // on screen during the race whether or not the Heaven menu is open (it's a HUD, not a
+            // menu panel). Only while the freecam is following a Uma. panel_style is self-sufficient.
+            #[cfg(feature = "freecam")]
+            if crate::race_director::race_active() {
+                let [dw, _dh] = ui.io().display_size;
+                let tx = if self.rail_right { (dw - 300.0 - 14.0).max(0.0) } else { 14.0 };
+                // Main followed-Uma panel — its own toggle, so tower-only setups can hide just this.
+                if crate::settings::tele_main() {
+                    draw_freecam_telemetry(ui, tx, 150.0, Condition::FirstUseEver);
+                }
+                // Broadcast timing tower (whole field) — opposite rail so it never overlaps the HUD.
+                if crate::settings::tele_tower() {
+                    let twx = if self.rail_right { 14.0 } else { (dw - 300.0 - 14.0).max(0.0) };
+                    draw_timing_tower(ui, twx, 150.0);
+                }
+                // On-screen marker over the followed Uma's head (world-projected).
+                if crate::settings::tele_marker() {
+                    draw_follow_marker(ui);
+                }
+                // Auto battle lower-third (only shows during a duel / photo finish).
+                if crate::settings::tele_battle() {
+                    draw_battle_callout(ui);
+                }
             }
-            // Broadcast timing tower (whole field) — opposite rail so it never overlaps the HUD.
-            if crate::settings::tele_tower() {
-                let twx = if self.rail_right { 14.0 } else { (dw - 300.0 - 14.0).max(0.0) };
-                draw_timing_tower(ui, twx, 150.0);
-            }
-            // On-screen marker over the followed Uma's head (world-projected).
-            if crate::settings::tele_marker() {
-                draw_follow_marker(ui);
-            }
-            // Auto battle lower-third (only shows during a duel / photo finish).
-            if crate::settings::tele_battle() {
-                draw_battle_callout(ui);
-            }
+        } else {
+            #[cfg(feature = "freecam")]
+            crate::freecam::set_ui_capture(ui.io().want_capture_mouse);
         }
 
         // Icon-ripper readback: staging copies MUST run on this (render) thread — the
@@ -1118,24 +1169,26 @@ impl HeavenOverlay {
         #[cfg(feature = "banner")]
         crate::icon_dump::render_pump();
 
-        // Skill Optimizer window — like the telemetry HUD it lives OUTSIDE the menu gate,
-        // so it stays up (and interactive) while the player works the game's skill screen.
-        if crate::skill_advisor::window_open() {
-            draw_skill_optimizer(ui);
-        }
-        // Race summary — floating, auto-shown when the result panel comes up after a race.
-        if crate::race_summary::window_open() {
-            draw_race_summary_window(ui);
-        }
-        // Native Sweepy Advisor floating HUD — stays visible outside the Insert menu.
-        if crate::sweepy::is_hud_open() {
-            crate::sweepy::ui::draw_hud_window(ui);
-        }
+        if draw_ambient {
+            // Skill Optimizer window — like the telemetry HUD it lives OUTSIDE the menu gate,
+            // so it stays up (and interactive) while the player works the game's skill screen.
+            if crate::skill_advisor::window_open() {
+                draw_skill_optimizer(ui);
+            }
+            // Race summary — floating, auto-shown when the result panel comes up after a race.
+            if !is_all_ingame_ui_hidden() && crate::race_summary::window_open() {
+                draw_race_summary_window(ui);
+            }
+            // Native Sweepy Advisor floating HUD — stays visible outside the Insert menu.
+            if crate::sweepy::is_hud_open() {
+                crate::sweepy::ui::draw_hud_window(ui);
+            }
 
-        // First-launch hint: until the user opens the menu once, show which key opens it
-        // (otherwise a closed menu with an unknown key leaves them stuck).
-        if !self.show && !crate::settings::seen_hint() {
-            draw_first_launch_hint(ui);
+            // First-launch hint: until the user opens the menu once, show which key opens it
+            // (otherwise a closed menu with an unknown key leaves them stuck).
+            if !self.show && !crate::settings::seen_hint() {
+                draw_first_launch_hint(ui);
+            }
         }
         // With the menu closed there is nothing left to draw in this build, so bail early.
         if !self.show {
@@ -1221,19 +1274,34 @@ impl HeavenOverlay {
         let fps_now = self.fps_display.round() as i32; // true FPS = frames/sec (see render)
         let [dw, dh] = ui.io().display_size;
         let centered = crate::settings::menu_centered();
+        let portrait_menu = dh > dw * 1.05 && dw < 700.0;
+        let orient_changed = portrait_menu != self.last_menu_portrait;
+        self.last_menu_portrait = portrait_menu;
+        let menu_key = if portrait_menu { "menu_portrait" } else { "menu" };
         // Restore the user's saved menu size/position if they've moved/resized it before.
-        let saved = crate::settings::win_rect("menu");
-        let (w, h) = match saved {
-            Some(r) => (r[2].clamp(280.0, dw - 28.0), r[3].clamp(200.0, dh - 28.0)),
-            None => {
-                // First-open size scales to the display so the menu isn't tiny on 4K/high-DPI.
-                // The uniform-zoom `s` (= width / MENU_W) then scales text+layout to match.
-                let dpi = (dh / 1080.0).clamp(1.0, 3.0);
-                ((MENU_W * dpi).min(dw - 28.0), (MENU_H * dpi).min(dh - 28.0))
+        let saved = crate::settings::win_rect(menu_key);
+        let (w, h) = if portrait_menu {
+            let max_w = (dw - 16.0).max(260.0).min((dw - 8.0).max(160.0));
+            let max_h = (dh - 28.0).max(220.0);
+            match saved {
+                Some(r) => (r[2].clamp(260.0_f32.min(max_w), max_w), r[3].clamp(240.0_f32.min(max_h), max_h)),
+                None => (max_w, (dh * 0.72).clamp(320.0_f32.min(max_h), max_h)),
+            }
+        } else {
+            match saved {
+                Some(r) => (r[2].clamp(280.0, (dw - 28.0).max(280.0)), r[3].clamp(200.0, (dh - 28.0).max(200.0))),
+                None => {
+                    // First-open size scales to the display so the menu isn't tiny on 4K/high-DPI.
+                    // The uniform-zoom `s` (= width / MENU_W) then scales text+layout to match.
+                    let dpi = (dh / 1080.0).clamp(1.0, 3.0);
+                    ((MENU_W * dpi).min(dw - 28.0), (MENU_H * dpi).min(dh - 28.0))
+                }
             }
         };
         // Default position from the centered/rail layout (used on first open or a relayout toggle).
-        let default_pos = if centered {
+        let default_pos = if portrait_menu {
+            [((dw - w) * 0.5).max(4.0), ((dh - h) * 0.5).max(8.0)]
+        } else if centered {
             [((dw - w) * 0.5).max(0.0), ((dh - h) * 0.5).max(0.0)]
         } else {
             let m = 14.0;
@@ -1244,10 +1312,17 @@ impl HeavenOverlay {
         // user's saved position if they've moved it (so the menu stays where they put it).
         let pos = if self.relayout {
             default_pos
+        } else if portrait_menu {
+            let raw = saved.map(|r| [r[0], r[1]]).unwrap_or(default_pos);
+            [
+                raw[0].clamp(4.0, (dw - w - 4.0).max(4.0)),
+                raw[1].clamp(4.0, (dh - h - 4.0).max(4.0)),
+            ]
         } else {
             saved.map(|r| [r[0], r[1]]).unwrap_or(default_pos)
         };
-        let cond = if self.relayout { Condition::Always } else { Condition::FirstUseEver };
+        let cond = if self.relayout || orient_changed { Condition::Always } else { Condition::FirstUseEver };
+        let size_cond = if orient_changed { Condition::Always } else { Condition::FirstUseEver };
 
         // Category list + content come from the single-source menu model, so the premium and
         // classic menus can't drift. `self.tab` indexes `tabs`; the content loop keys off name.
@@ -1302,7 +1377,7 @@ impl HeavenOverlay {
         let intro_force = &mut self.intro_force;
 
         ui.window("Trackside")
-            .size([w, h], Condition::FirstUseEver) // initial size; user can drag-resize
+            .size([w, h], size_cond) // initial size; user can drag-resize
             .position(pos, cond)
             .title_bar(false)
             .collapsible(false)
@@ -1941,6 +2016,9 @@ impl HeavenOverlay {
                                         Ctrl::Custom(Custom::HorseAct) => {
                                             draw_horseact(ui, cw);
                                         }
+                                        Ctrl::Custom(Custom::UmaLadder) => {
+                                            crate::umaladder::ui::draw_menu_panel(ui, cw);
+                                        }
                                         Ctrl::Custom(Custom::LocalPlugins) => {
                                             draw_local_plugins(ui, cw);
                                         }
@@ -1984,7 +2062,7 @@ impl HeavenOverlay {
                     }
                 }
                 ui.columns(1, "##end", false);
-                persist_window(ui, "menu"); // remember a user-resized menu size forever
+                persist_window(ui, menu_key); // remember a user-resized menu size forever
             });
     }
 }
@@ -2299,6 +2377,10 @@ impl HeavenOverlay {
                                         let w = ui.content_region_avail()[0].max(180.0);
                                         draw_horseact(ui, w);
                                     }
+                                    Ctrl::Custom(Custom::UmaLadder) => {
+                                        let w = ui.content_region_avail()[0].max(180.0);
+                                        crate::umaladder::ui::draw_menu_panel(ui, w);
+                                    }
                                     Ctrl::Custom(Custom::LocalPlugins) => {
                                         let w = ui.content_region_avail()[0].max(180.0);
                                         draw_local_plugins(ui, w);
@@ -2581,7 +2663,7 @@ fn section(ui: &Ui, icon_font: Option<imgui::FontId>, glyph: &str, title: &str, 
 }
 
 /// Flat pill toggle: dark graphite track (OFF) cross-fading to accent (ON), clean white knob.
-fn pill_toggle(ui: &Ui, id: &str, on: bool) -> bool {
+pub(crate) fn pill_toggle(ui: &Ui, id: &str, on: bool) -> bool {
     let k = zk(ui);
     let (w, h, rad) = (44.0 * k, 24.0 * k, 12.0 * k);
     let p = ui.cursor_screen_pos();
@@ -4487,6 +4569,9 @@ fn draw_uma_extract(ui: &Ui) {
 /// Post-race summary window. Finish order down the left, stats across, skill triggers under any
 /// runner you click. Floating, remembered position, no title bar, plated close.
 fn draw_race_summary_window(ui: &Ui) {
+    if is_all_ingame_ui_hidden() {
+        return;
+    }
     use crate::race_summary as rs;
     let Some(sum) = rs::current() else {
         rs::set_window_open(false);
@@ -4795,7 +4880,12 @@ fn draw_race_summary_panel(ui: &Ui, _w: f32) {
             };
             status_dot(ui, GOOD, &line);
             ui.dummy([0.0, 4.0]);
-            if !rs::window_open() && btn(ui, "##rsum_open", "Show last race") {
+            if is_all_ingame_ui_hidden() {
+                ui.text_colored(
+                    WARN,
+                    "Hidden while In-Game UI is OFF (restore in Pop-Out or Gameplay -> Sweepy)",
+                );
+            } else if !rs::window_open() && btn(ui, "##rsum_open", "Show last race") {
                 rs::set_window_open(true);
             }
             if rs::pending() {
@@ -5989,6 +6079,126 @@ fn draw_freecam_telemetry(ui: &Ui, x: f32, y: f32, cond: Condition) {
             }
             persist_window(ui, "telemetry");
         });
+}
+
+/// Pure state transition for one overlay frame given `all_hidden` and menu-key edge press.
+///
+/// - Transitioning `all_hidden` from `false -> true` closes an open Insert menu immediately so
+///   enabling "Hide all in-game UI" yields a clean screen right away.
+/// - Pressing the menu toggle key (`Insert`) toggles ONLY `menu_show` and NEVER clears
+///   `all_hidden`, so opening Trackside's menu briefly to adjust a setting keeps `Race summary`,
+///   Sweepy HUD, and all other ambient overlays hidden both while open and after closing.
+/// - Returns `(next_menu_show, draw_ambient_overlays)`.
+pub(crate) fn step_hide_and_menu_state(
+    menu_show: bool,
+    last_all_hidden: bool,
+    all_hidden: bool,
+    menu_key_pressed: bool,
+) -> (bool, bool) {
+    let mut show = menu_show;
+    if all_hidden && !last_all_hidden {
+        show = false;
+    }
+    if menu_key_pressed {
+        show = !show;
+    }
+    (show, !all_hidden)
+}
+
+/// Pure input-blocking predicate for `HeavenOverlay::should_block_messages`.
+/// When `all_hidden` is true, hidden ambient overlays (`affinity::edit_mode`,
+/// `energy_counter::edit_mode`, `skill_advisor`, `race_summary`) never draw and never swallow
+/// game clicks or keystrokes; only an explicitly opened Insert menu (`menu_show == true`) may
+/// capture input while imgui wants it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_block_messages_eval(
+    all_hidden: bool,
+    menu_show: bool,
+    affinity_edit: bool,
+    energy_edit: bool,
+    skill_opt_open: bool,
+    skill_search_active: bool,
+    want_capture_mouse: bool,
+    want_capture_keyboard: bool,
+) -> bool {
+    if all_hidden {
+        return menu_show && (want_capture_mouse || want_capture_keyboard);
+    }
+    // While dragging affinity/energy badges (edit mode) the menu may be closed, but we still need
+    // the mouse so clicks move the badge instead of the game UI underneath. Same for the Skill
+    // Optimizer window: it floats over the game's skill screen, and a click on APPLY must not
+    // fall through to the shop list underneath.
+    let over_ui = menu_show || affinity_edit || energy_edit || skill_opt_open;
+    let mouse = over_ui && want_capture_mouse;
+    // Keyboard capture is deliberately NOT ORed in for every floating window. hudhook's
+    // WndProc blocks ALL messages on this one flag, so a focused text field made the game deaf
+    // to MOUSE CLICKS while the overlay stayed responsive — the optimizer window floats over
+    // live gameplay, and the must-buy search box is the first text field ever placed in it.
+    // Block on keyboard only where typing is genuinely expected: the menu, or that field.
+    let keys = (menu_show || skill_search_active) && want_capture_keyboard;
+    mouse || keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_menu_toggle_never_clobbers_hide_all_ingame_ui() {
+        let _lock = crate::settings::HIDE_UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = is_all_ingame_ui_hidden();
+        set_all_ingame_ui_hidden(true);
+
+        // Starting with hidden=true and menu closed, pressing Insert opens ONLY the menu.
+        let (show1, ambient1) = step_hide_and_menu_state(false, true, is_all_ingame_ui_hidden(), true);
+        assert!(show1, "Insert should still open the settings menu while in-game UI is hidden");
+        assert!(!ambient1, "ambient overlays (Race summary, Sweepy HUD) must stay hidden even while menu is open");
+        assert!(is_all_ingame_ui_hidden(), "Insert must NEVER clear hide_all_ingame_ui");
+
+        // Pressing Insert again closes the menu; hidden=true remains intact.
+        let (show2, ambient2) = step_hide_and_menu_state(show1, true, is_all_ingame_ui_hidden(), true);
+        assert!(!show2);
+        assert!(!ambient2);
+        assert!(is_all_ingame_ui_hidden(), "closing Insert menu must keep hide_all_ingame_ui=true");
+
+        // Transitioning hide_all from false -> true while the Insert menu is open closes the menu.
+        let (show3, ambient3) = step_hide_and_menu_state(true, false, true, false);
+        assert!(!show3, "turning hide_all ON should close an open Insert menu immediately");
+        assert!(!ambient3);
+
+        set_all_ingame_ui_hidden(prev);
+    }
+
+    #[test]
+    fn should_block_messages_never_blocks_ambient_overlays_when_all_ingame_ui_hidden() {
+        // With menu closed and all_hidden=true, even with every hidden ambient overlay flag +
+        // imgui capture flags active, hidden UI must never swallow mouse or keyboard input.
+        assert!(!should_block_messages_eval(true, false, true, true, true, true, true, true));
+        assert!(!should_block_messages_eval(true, false, true, false, false, false, true, false));
+        assert!(!should_block_messages_eval(true, false, false, true, false, false, true, false));
+        assert!(!should_block_messages_eval(true, false, false, false, true, true, true, true));
+        // When the user explicitly opens the Insert menu while hidden, the menu itself captures
+        // mouse/keyboard when imgui wants them, and never otherwise.
+        assert!(should_block_messages_eval(true, true, false, false, false, false, true, false));
+        assert!(should_block_messages_eval(true, true, false, false, false, false, false, true));
+        assert!(!should_block_messages_eval(true, true, true, true, true, true, false, false));
+    }
+
+    #[test]
+    fn should_block_messages_preserves_blocking_when_visible() {
+        // Visible menu captures mouse and keyboard when imgui wants them.
+        assert!(should_block_messages_eval(false, true, false, false, false, false, true, false));
+        assert!(should_block_messages_eval(false, true, false, false, false, false, false, true));
+        // Visible edit modes / skill optimizer capture mouse only when hovered.
+        assert!(should_block_messages_eval(false, false, true, false, false, false, true, false));
+        assert!(should_block_messages_eval(false, false, false, true, false, false, true, false));
+        assert!(should_block_messages_eval(false, false, false, false, true, false, true, false));
+        assert!(!should_block_messages_eval(false, false, false, false, true, false, false, true));
+        // Skill search box captures keyboard when active.
+        assert!(should_block_messages_eval(false, false, false, false, true, true, false, true));
+        // Passive overlays with menu closed never block.
+        assert!(!should_block_messages_eval(false, false, false, false, false, false, true, true));
+    }
 }
 
 

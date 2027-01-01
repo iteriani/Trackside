@@ -135,6 +135,8 @@ pub fn note_response(bytes: &[u8]) {
         *l = Some(summary.clone());
     }
     crate::tools::log(&format!("[idle] captured {summary}"));
+    // Trigger native Uma Ladder auto-capture (training.umaladder.moe) once Training Log hydrates.
+    crate::umaladder::note_idle_result();
 }
 
 /// Called on every REQUEST (plaintext, before compression/encryption). Persists idle setups (those

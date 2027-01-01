@@ -130,6 +130,10 @@ pub struct Settings {
     /// Streamer mode: hide every on-screen sign of Trackside (see overlay::render).
     #[serde(default)]
     pub streamer_mode: bool,
+    /// Hide all in-game Trackside + Sweepy UI (Sweepy HUD, Race summary, ambient overlays).
+    /// Unlike Streamer mode, skips, UI tempo, and autoplay stay active. Persisted across restarts.
+    #[serde(default)]
+    pub hide_all_ingame_ui: bool,
     // Race freecam enabled.
     #[serde(default)]
     pub freecam: bool,
@@ -290,6 +294,7 @@ impl Default for Settings {
             classic_menu: false,
             career_log: true,
             streamer_mode: false,
+            hide_all_ingame_ui: false,
             freecam: false,
             telemetry: true,
             tele_main: true,
@@ -372,13 +377,53 @@ pub fn apply_on_boot() {
     crate::race_export::apply(&s);
     crate::friendlyplugins::apply(&s);
     crate::umas::apply(&s);
-    // Read before the move, and seed the lock-free mirror WITHOUT taking the lock a second time.
+    // Read before the move, and seed the lock-free mirrors WITHOUT taking the lock a second time.
     let streamer = s.streamer_mode;
+    let hide_all = s.hide_all_ingame_ui;
     if let Ok(mut c) = cache().lock() {
         *c = s;
     }
     STREAMER.store(streamer, Ordering::Relaxed);
+    HIDE_ALL_INGAME_UI.store(hide_all, Ordering::Relaxed);
+    if hide_all {
+        slog("[overlay] Restored persisted hide_all_ingame_ui=true (all in-game UI hidden)");
+    }
     APPLIED.store(true, Ordering::Relaxed);
+}
+
+/// Lock-free mirror of `hide_all_ingame_ui`. Keeps all in-game Trackside + Sweepy overlays hidden
+/// across sessions while allowing skips, UI tempo, capture, and autoplay to run normally.
+static HIDE_ALL_INGAME_UI: AtomicBool = AtomicBool::new(false);
+
+pub fn hide_all_ingame_ui() -> bool {
+    HIDE_ALL_INGAME_UI.load(Ordering::Relaxed)
+}
+
+pub fn set_hide_all_ingame_ui(on: bool) {
+    // Update the atomic mirror FIRST so the render thread & race_summary see it immediately.
+    HIDE_ALL_INGAME_UI.store(on, Ordering::Relaxed);
+    #[cfg(not(test))]
+    if let Ok(mut c) = cache().lock() {
+        if c.hide_all_ingame_ui != on {
+            c.hide_all_ingame_ui = on;
+            write_file(&c);
+        }
+    }
+    #[cfg(test)]
+    if let Ok(mut c) = cache().lock() {
+        c.hide_all_ingame_ui = on;
+    }
+}
+
+#[cfg(test)]
+pub(crate) static HIDE_UI_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+fn apply_hide_all_from_settings(s: &Settings) {
+    HIDE_ALL_INGAME_UI.store(s.hide_all_ingame_ui, Ordering::Relaxed);
+    if let Ok(mut c) = cache().lock() {
+        c.hide_all_ingame_ui = s.hide_all_ingame_ui;
+    }
 }
 
 /// Streamer mode - hide every on-screen sign of Trackside without uninstalling it.
@@ -1081,5 +1126,33 @@ mod tests {
         let json = serde_json::to_string(&s2).expect("serialize");
         let back: Settings = serde_json::from_str(&json).expect("deserialize");
         assert!(back.dev_mode);
+    }
+
+    #[test]
+    fn hide_all_ingame_ui_defaults_false_persists_and_restores_across_restart() {
+        let _lock = HIDE_UI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = hide_all_ingame_ui();
+        // Legacy trackside-settings.json without `hide_all_ingame_ui` defaults to false.
+        let legacy: Settings = serde_json::from_str("{}").expect("empty JSON deserializes");
+        assert!(!legacy.hide_all_ingame_ui);
+
+        // Saving hidden=true serializes cleanly and survives a simulated restart.
+        let mut saved = legacy;
+        saved.hide_all_ingame_ui = true;
+        let json = serde_json::to_string_pretty(&saved).expect("serialize");
+        assert!(json.contains("\"hide_all_ingame_ui\": true"));
+
+        // Simulate fresh boot loading persisted JSON from disk.
+        HIDE_ALL_INGAME_UI.store(false, Ordering::Relaxed);
+        let reloaded: Settings = serde_json::from_str(&json).expect("deserialize");
+        assert!(reloaded.hide_all_ingame_ui);
+        apply_hide_all_from_settings(&reloaded);
+        assert!(
+            hide_all_ingame_ui(),
+            "hide_all_ingame_ui=true must be restored on boot across game restarts"
+        );
+
+        // Restore prior test state cleanly.
+        set_hide_all_ingame_ui(prev);
     }
 }

@@ -431,6 +431,25 @@ fn resolve_gemini_api_key(cfg: &StrategyCoachConfig) -> Option<String> {
 }
 
 pub fn find_agy_binary() -> Option<PathBuf> {
+    static CACHED_BIN: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    let cache = CACHED_BIN.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some(ref p) = *g {
+            if p.is_file() {
+                return Some(p.clone());
+            }
+        }
+    }
+    let found = find_agy_binary_uncached();
+    if let Some(ref p) = found {
+        if let Ok(mut g) = cache.lock() {
+            *g = Some(p.clone());
+        }
+    }
+    found
+}
+
+fn find_agy_binary_uncached() -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             for name in ["agy.exe", "agy"] {
@@ -466,6 +485,13 @@ struct AgySession {
     stdin: ChildStdin,
     rx: Receiver<Option<J>>,
     turns: usize,
+    closed: bool,
+}
+
+impl Drop for AgySession {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl AgySession {
@@ -486,11 +512,19 @@ impl AgySession {
         .creation_flags(CREATE_NO_WINDOW);
 
         let mut child = cmd.spawn().map_err(|e| format!("agy spawn failed: {e}"))?;
-        let stdin = child.stdin.take().ok_or_else(|| "agy stdin unavailable".to_string())?;
-        let stdout = child.stdout.take().ok_or_else(|| "agy stdout unavailable".to_string())?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("agy stdin unavailable".to_string());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("agy stdout unavailable".to_string());
+        };
 
         let (tx, rx) = mpsc::channel::<Option<J>>();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("trackside-agy-stdout".into())
             .spawn(move || {
                 let reader = BufReader::new(stdout);
@@ -500,15 +534,25 @@ impl AgySession {
                     if trimmed.is_empty() {
                         continue;
                     }
+                    // Pre-filter before full JSON DOM allocation: `ask()` only consumes `"result"`
+                    // and `"error"` events, so skip intermediate streaming delta frames cheaply.
+                    if !trimmed.contains("\"result\"") && !trimmed.contains("\"error\"") {
+                        continue;
+                    }
                     if let Ok(ev) = serde_json::from_str::<J>(trimmed) {
-                        if ev.is_object() && tx.send(Some(ev)).is_err() {
+                        let etype = ev.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                        if matches!(etype, "result" | "error") && tx.send(Some(ev)).is_err() {
                             break;
                         }
                     }
                 }
                 let _ = tx.send(None);
-            })
-            .map_err(|e| format!("agy reader thread: {e}"))?;
+            });
+        if let Err(e) = spawned {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("agy reader thread: {e}"));
+        }
 
         Ok(Self {
             model: model.to_string(),
@@ -516,6 +560,7 @@ impl AgySession {
             stdin,
             rx,
             turns: 0,
+            closed: false,
         })
     }
 
@@ -589,6 +634,10 @@ impl AgySession {
     }
 
     fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -1001,7 +1050,8 @@ fn is_mandatory_race_board(orig: &AdviceSnap, facs: &[FacilityRow]) -> bool {
 
 pub fn extract_facility_table(state: &J, shards: &BTreeMap<i64, ShardInfo>) -> Vec<FacilityRow> {
     let anc_pos = detect_ancestors_state(state).partner_pos;
-    let mut eval_by_partner: BTreeMap<i64, i64> = BTreeMap::new();
+    // Umamusume careers have <= ~12 evaluation targets; a flat Vec avoids BTreeMap node allocs.
+    let mut eval_by_partner: Vec<(i64, i64)> = Vec::with_capacity(12);
     if let Some(arr) = state
         .get("chara_info")
         .and_then(|c| c.get("evaluation_info_array"))
@@ -1010,7 +1060,12 @@ pub fn extract_facility_table(state: &J, shards: &BTreeMap<i64, ShardInfo>) -> V
         for row in arr {
             let pid = j_i64(row.get("target_id")).max(j_i64(row.get("training_partner_id")));
             if pid > 0 {
-                eval_by_partner.insert(pid, j_i64(row.get("evaluation")));
+                let ev = j_i64(row.get("evaluation"));
+                if let Some(slot) = eval_by_partner.iter_mut().find(|(k, _)| *k == pid) {
+                    slot.1 = ev;
+                } else {
+                    eval_by_partner.push((pid, ev));
+                }
             }
         }
     }
@@ -1035,7 +1090,7 @@ pub fn extract_facility_table(state: &J, shards: &BTreeMap<i64, ShardInfo>) -> V
         return Vec::new();
     };
 
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(5);
     for cmd in cmd_arr {
         let cid = j_i64(cmd.get("command_id"));
         let (fac_name, fac_idx) = match cid {
@@ -1061,16 +1116,23 @@ pub fn extract_facility_table(state: &J, shards: &BTreeMap<i64, ShardInfo>) -> V
                 }
             }
         }
-        let partners_vec: Vec<i64> = cmd
-            .get("training_partner_array")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().map(|x| j_i64(Some(x))).filter(|&p| p > 0).collect())
-            .unwrap_or_default();
-        let partner_bonds: Vec<i64> = partners_vec
-            .iter()
-            .filter_map(|p| eval_by_partner.get(p).copied())
-            .collect();
-        let has_ancestors = anc_pos.map(|ap| partners_vec.contains(&ap)).unwrap_or(false);
+        let mut partners: usize = 0;
+        let mut partner_bonds: Vec<i64> = Vec::new();
+        let mut has_ancestors = false;
+        if let Some(arr) = cmd.get("training_partner_array").and_then(|v| v.as_array()) {
+            for x in arr {
+                let p = j_i64(Some(x));
+                if p > 0 {
+                    partners += 1;
+                    if anc_pos == Some(p) {
+                        has_ancestors = true;
+                    }
+                    if let Some((_, ev)) = eval_by_partner.iter().find(|(k, _)| *k == p) {
+                        partner_bonds.push(*ev);
+                    }
+                }
+            }
+        }
         let enabled = cmd
             .get("is_enable")
             .and_then(|v| v.as_i64())
@@ -1087,7 +1149,7 @@ pub fn extract_facility_table(state: &J, shards: &BTreeMap<i64, ShardInfo>) -> V
             sp,
             energy,
             fail_pct: j_i64(cmd.get("failure_rate")),
-            partners: partners_vec.len(),
+            partners,
             partner_bonds,
             has_ancestors,
             shard: shards.get(&cid).cloned(),
@@ -1165,7 +1227,8 @@ pub fn consecutive_races_before(state: &J, turn: i64) -> usize {
     let Some(arr) = state.get("race_history").and_then(|v| v.as_array()) else {
         return 0;
     };
-    let mut ran_turns: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    // Stack bitmask for career turns 1..=127 (zero heap allocations).
+    let mut ran_mask: u128 = 0;
     for row in arr {
         // Exclude Grand Masters / scenario races (`program_id >= 2000`, e.g. T24 Growth / T48 WBC /
         // T72 GM Finals) matching `needs_maiden_win` below — they happen after the turn action and
@@ -1175,13 +1238,13 @@ pub fn consecutive_races_before(state: &J, turn: i64) -> usize {
             continue;
         }
         let t = j_i64(row.get("turn"));
-        if t > 0 {
-            ran_turns.insert(t);
+        if (1..=127).contains(&t) {
+            ran_mask |= 1u128 << (t as u32);
         }
     }
     let mut count = 0usize;
     let mut cur = turn - 1;
-    while cur >= 1 && ran_turns.contains(&cur) {
+    while (1..=127).contains(&cur) && (ran_mask & (1u128 << (cur as u32))) != 0 {
         count += 1;
         cur -= 1;
     }
@@ -1306,11 +1369,8 @@ fn available_voluntary_races_inner(state: &J, turn: i64, include_op: bool, min_a
                 continue;
             }
         }
-        let ground_apt = if info.ground.eq_ignore_ascii_case("Dirt") {
-            dirt_apt
-        } else {
-            turf_apt
-        };
+        let is_dirt = info.ground.eq_ignore_ascii_case("Dirt");
+        let ground_apt = if is_dirt { dirt_apt } else { turf_apt };
         let dist_apt = if info.distance <= 1400 {
             short_apt
         } else if info.distance <= 1800 {
@@ -1320,7 +1380,10 @@ fn available_voluntary_races_inner(state: &J, turn: i64, include_op: bool, min_a
         } else {
             long_apt
         };
-        if has_apt_data && (ground_apt < min_apt || dist_apt < min_apt) {
+        // Dirt aptitude penalty is much milder on Career AI G1s: allow Dirt >= D (4)
+        // while keeping Turf & Distance >= min_apt (B=6 in Ace, C=5 in Parent Farmer).
+        let min_ground_apt = if is_dirt { min_apt.min(4) } else { min_apt };
+        if has_apt_data && (ground_apt < min_ground_apt || dist_apt < min_apt) {
             continue;
         }
         out.push(AvailableRace {
@@ -1347,10 +1410,74 @@ fn available_voluntary_races_inner(state: &J, turn: i64, include_op: bool, min_a
     out
 }
 
+/// Zero-allocation existence check equivalent to `!available_voluntary_races(state, turn).is_empty()`.
+pub fn has_available_voluntary_race(state: &J, turn: i64) -> bool {
+    if turn < 13 || turn > 72 || is_summer_turn(turn) {
+        return false;
+    }
+    if let Some(race_row) = find_command_row(state, 401) {
+        if race_row.get("is_enable").and_then(|v| v.as_i64()) == Some(0) {
+            return false;
+        }
+    }
+    if needs_maiden_win(state, turn) {
+        return true;
+    }
+    let cat = catalog();
+    let Some(pids) = cat.valid_turn_programs.get(&turn) else {
+        return false;
+    };
+    let chara = state.get("chara_info");
+    let turf_apt = j_i64(chara.and_then(|c| c.get("proper_ground_turf")));
+    let dirt_apt = j_i64(chara.and_then(|c| c.get("proper_ground_dirt")));
+    let short_apt = j_i64(chara.and_then(|c| c.get("proper_distance_short")));
+    let mile_apt = j_i64(chara.and_then(|c| c.get("proper_distance_mile")));
+    let med_apt = j_i64(chara.and_then(|c| c.get("proper_distance_middle")));
+    let long_apt = j_i64(chara.and_then(|c| c.get("proper_distance_long")));
+    let has_apt_data = turf_apt > 0 || dirt_apt > 0;
+    let fans_opt = chara.and_then(|c| c.get("fans")).and_then(|v| v.as_i64());
+
+    pids.iter().any(|&pid| {
+        let Some(info) = cat.races.get(&pid) else { return false };
+        if grade_rank(&info.grade) > 2 {
+            return false;
+        }
+        if let Some(cur_fans) = fans_opt {
+            if info.need_fans > cur_fans {
+                return false;
+            }
+        }
+        if has_apt_data {
+            let is_dirt = info.ground.eq_ignore_ascii_case("Dirt");
+            let ground_apt = if is_dirt { dirt_apt } else { turf_apt };
+            let dist_apt = if info.distance <= 1400 {
+                short_apt
+            } else if info.distance <= 1800 {
+                mile_apt
+            } else if info.distance <= 2400 {
+                med_apt
+            } else {
+                long_apt
+            };
+            let min_ground_apt = if is_dirt { 4 } else { 6 };
+            if ground_apt < min_ground_apt || dist_apt < 6 {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 /// Find graded voluntary races available on `turn` that fit the trainee's live surface & distance
 /// aptitudes (Turf/Dirt >= B and Distance >= B), sorted G1 > G2 > G3 then highest fans & aptitude.
 pub fn available_voluntary_races(state: &J, turn: i64) -> Vec<AvailableRace> {
     available_voluntary_races_inner(state, turn, false, 6)
+}
+
+/// Parent-mode aware voluntary race filter: allows C+ (5) Turf/Distance and D+ (4) Dirt
+/// in `parent_farmer` mode, while keeping B+ (6) Turf/Distance and D+ (4) Dirt in Ace mode.
+pub fn available_voluntary_races_for_mode(state: &J, turn: i64, mode_parent: bool) -> Vec<AvailableRace> {
+    available_voluntary_races_inner(state, turn, false, if mode_parent { 5 } else { 6 })
 }
 
 /// Evaluate whether an upcoming career goal (`kind == 1` mandatory race fan entry gate,
@@ -1412,11 +1539,12 @@ pub fn evaluate_goal_race_urgency(state: &J, turn: i64) -> Option<GoalRaceUrgenc
         });
     }
 
-    let mandatory_turns: std::collections::HashSet<i64> = goals
-        .iter()
-        .filter(|g| g.kind == 1 && g.turn > turn)
-        .map(|g| g.turn)
-        .collect();
+    let mut mandatory_turns_mask: u128 = 0;
+    for g in goals {
+        if g.kind == 1 && g.turn > turn && (1..=127).contains(&g.turn) {
+            mandatory_turns_mask |= 1u128 << (g.turn as u32);
+        }
+    }
 
     // Find the earliest unmet upcoming goal requirement (fan gate or grade placement count).
     struct UnmetReq {
@@ -1593,7 +1721,8 @@ pub fn evaluate_goal_race_urgency(state: &J, turn: i64) -> Option<GoalRaceUrgenc
 
     let mut eligible_future_turns = 0usize;
     for t in (turn + 1)..req.deadline {
-        if is_summer_turn(t) || mandatory_turns.contains(&t) {
+        let is_mand = (1..=127).contains(&t) && (mandatory_turns_mask & (1u128 << (t as u32))) != 0;
+        if is_summer_turn(t) || is_mand {
             continue;
         }
         let Some(pids) = cat.valid_turn_programs.get(&t) else { continue };
@@ -1611,11 +1740,8 @@ pub fn evaluate_goal_race_urgency(state: &J, turn: i64) -> Option<GoalRaceUrgenc
                 return false;
             }
             if has_apt_data {
-                let g_apt = if info.ground.eq_ignore_ascii_case("Dirt") {
-                    dirt_apt
-                } else {
-                    turf_apt
-                };
+                let is_dirt = info.ground.eq_ignore_ascii_case("Dirt");
+                let g_apt = if is_dirt { dirt_apt } else { turf_apt };
                 let d_apt = if info.distance <= 1400 {
                     short_apt
                 } else if info.distance <= 1800 {
@@ -1625,7 +1751,9 @@ pub fn evaluate_goal_race_urgency(state: &J, turn: i64) -> Option<GoalRaceUrgenc
                 } else {
                     long_apt
                 };
-                if g_apt < 6 || d_apt < 6 {
+                // Match `available_voluntary_races_inner`: Dirt >= D (4), Turf & Distance >= B (6).
+                let min_g = if is_dirt { 4 } else { 6 };
+                if g_apt < min_g || d_apt < 6 {
                     return false;
                 }
             }
@@ -1919,7 +2047,7 @@ fn build_override_mandatory_race(
 
 fn apply_tier1_rules(
     orig: &AdviceSnap,
-    state: &J,
+    _state: &J,
     turn: i64,
     scen_id: i64,
     pyr: Option<&GmPyramid>,
@@ -1933,47 +2061,13 @@ fn apply_tier1_rules(
     }
 
     // Never override user's explicit [LOCKED] event choice!
-    if let AdviceAction::EventChoice { slot, choice_count } = orig.action {
-        if orig.headline.contains("[LOCKED]") {
-            return Tier1Outcome {
-                override_advice: None,
-                hold_red_hint: false,
-            };
-        }
-        let ev0 = state
-            .get("unchecked_event_array")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first());
-        let sid = ev0.map(|e| j_i64(e.get("story_id"))).unwrap_or(0);
-        let ev_name = if sid > 0 { catalog().story_name(sid) } else { String::new() };
-        let ev_low = ev_name.to_ascii_lowercase();
-
-        // 1a) Extra Training -> +5 Energy (Choice #2) when not near full energy
-        if ev_low == "extra training" && choice_count >= 2 {
-            let chara = state.get("chara_info");
-            let vital = j_i64(chara.and_then(|c| c.get("vital")));
-            let max_vital = j_i64(chara.and_then(|c| c.get("max_vital"))).max(100);
-            if vital <= max_vital - 5 && slot != 2 {
-                let reason = "Extra Training -> take +5 Energy (Choice #1 is only +5 to 1 stat)";
-                let adv = build_override_event(orig, 2, choice_count, "GM Rule", reason);
-                return Tier1Outcome {
-                    override_advice: Some((adv, reason.into())),
-                    hold_red_hint: false,
-                };
-            }
-        }
-
-        // 1b) Senior New Year ("New Year's Shrine Visit", T49) -> SP (+35, Choice #3)
-        let is_senior_ny = ev_low.contains("shrine visit")
-            || (turn == 49 && sid > 0 && sid % 1000 == 102);
-        if is_senior_ny && choice_count >= 3 && slot != 3 {
-            let reason = "Senior New Year -> pick Choice #3 (SP +35) over stats";
-            let adv = build_override_event(orig, 3, choice_count, "GM Rule", reason);
-            return Tier1Outcome {
-                override_advice: Some((adv, reason.into())),
-                hold_red_hint: false,
-            };
-        }
+    // (Extra Training & Senior New Year are handled cleanly by `local_ev::score_event_choice`
+    //  with Stat/Energy + Red-heal priority, so no hardcoded Tier-1 event overrides here.)
+    if let AdviceAction::EventChoice { .. } = orig.action {
+        return Tier1Outcome {
+            override_advice: None,
+            hold_red_hint: false,
+        };
     }
 
     if scen_id != 5 || !cfg.blueprint.prefer_red_anchors {
@@ -2059,18 +2153,21 @@ fn fallback_hold_red_move(
     }
 
     // Score each safe facility weighted slightly by blueprint target stat deficits!
-    let best = safe
-        .into_iter()
-        .max_by_key(|f| {
-            let mut weighted = f.sp * 10;
-            for i in 0..5 {
-                let deficit = (blueprint.target_stats[i] - cur_stats[i]).max(0);
-                let mult = if deficit >= 300 { 14 } else if deficit > 0 { 12 } else { 7 };
-                weighted += f.gains[i] * mult;
-            }
-            weighted
-        })
-        .unwrap();
+    let Some(best) = safe.into_iter().max_by_key(|f| {
+        let mut weighted = f.sp * 10;
+        for i in 0..5 {
+            let deficit = (blueprint.target_stats[i] - cur_stats[i]).max(0);
+            let mult = if deficit >= 300 { 14 } else if deficit > 0 { 12 } else { 7 };
+            weighted += f.gains[i] * mult;
+        }
+        weighted
+    }) else {
+        let reason = format!(
+            "HOLD RED for T{anchor} ({} frag turns left) — Rest safely",
+            turns_left.saturating_sub(1)
+        );
+        return build_override_rest(orig, is_sum, "GM Rule", &reason);
+    };
     let reason = format!(
         "HOLD RED for T{anchor} ({} frag turns left) — train {} ({}% fail)",
         turns_left.saturating_sub(1),
@@ -2208,12 +2305,8 @@ pub fn should_invoke_llm(
             return (false, "phase1-junior-fast-rl");
         }
         // Phase 2 (Classic Early + First Summer T25-T40): laser-gated to high-impact Goddess & Summer turns
-        let vital = j_i64(state.get("chara_info").and_then(|c| c.get("vital")));
-        let empty_shards = BTreeMap::new();
-        let shards = pyr.map(|p| &p.command_shards).unwrap_or(&empty_shards);
-        let facs = extract_facility_table(state, shards);
-
-        // 2a) Goddess burst ready / Wisdom activation OR Pyramid Slot 1 / Slot 5
+        // 2a) Goddess burst ready / Wisdom activation OR Pyramid Slot 1 / Slot 5 (checked BEFORE
+        //     extracting the facility table so these common early-returns do zero extra allocation!)
         //     Ensures custom user holds (e.g. hold Blue for Classic Early Oct T43 / Early Apr) &
         //     target Goddess colors are honored BEFORE Sweepy blindly pops or locks a burst!
         if scen_id == 5 {
@@ -2247,6 +2340,11 @@ pub fn should_invoke_llm(
                 }
             }
         }
+
+        let vital = j_i64(state.get("chara_info").and_then(|c| c.get("vital")));
+        let empty_shards = BTreeMap::new();
+        let shards = pyr.map(|p| &p.command_shards).unwrap_or(&empty_shards);
+        let facs = extract_facility_table(state, shards);
 
         // 2b) Pre-First-Summer energy prep (T35-T36): catch Sweepy draining energy before Summer Lv5
         if matches!(turn, 35 | 36) && vital < 75 {
@@ -2410,7 +2508,7 @@ pub fn should_invoke_llm(
             }
             if picked_val <= 24
                 && consecutive_races_before(state, turn) < 2
-                && !available_voluntary_races(state, turn).is_empty()
+                && has_available_voluntary_race(state, turn)
             {
                 return (true, "weak-training-vs-race");
             }
@@ -2476,7 +2574,7 @@ CORE DECISION PHILOSOPHY:
      - On <=12% fail strong rainbows, take them; avoid >=25% fail unless massive >=65-stat jackpot.
   5. EVENTS & GODDESS FRAGMENT CHOICES:
      - On `A Change of Pace with the Goddesses`: Choice #1 = +1 RED (+9 SP), Choice #2 = +1 BLUE (+4 Spd/+4 SP), Choice #3 = +1 YELLOW (+4 Sta/+4 SP) when pyramid <8/8 & no burst active. Steer toward Slot 1/5 anchors, 1st-burst Blue, FCM 3/3/3, and T72/T78 Red. When pyramid is 8/8 or active, pick pure stat/SP value.
-     - Otherwise pick the option that best fits the Blueprint (energy when low, SP on Senior New Year, target skills).
+     - Otherwise ALWAYS prioritize Stat Gain and Energy Gain (NEVER trade stats or energy for unrequested/off-distance skill hints or small SP, unless the user explicitly requested hunting specific skills or skill categories via `target_skills` or `blueprint.user_goal_prompt`).
   6. DEAD TRAINING vs. OPTIONAL G1/G2/G3 SP-SQUEEZE: Always assume career races are won! G1 gives ~+20st/+57sp, G2 ~+17st/+47sp, G3 ~+20st/+42sp (20% 2x shard on optional, 100% 2x on target races). On genuinely dead boards (best training is 0p or weak 1p <=20st, no Ancestors, no critical Slot 1/5 shard) — ESPECIALLY when holding a full 8/8 Red Burst before T48/T72 — prefer overriding to \"race\" (G1 > G2 > G3) over clicking a dead 0p training! Avoid 3+ consecutive optional races (fatigue risk).
 
 LEGALITY RULES:
@@ -3034,7 +3132,15 @@ pub fn apply_validated_reply(
                     &reason,
                 ))
             } else {
-                let avail = available_voluntary_races(state, turn);
+                let mut avail = available_voluntary_races(state, turn);
+                // Keep emergency fan-gate / goal-placement fallback races (e.g. OP or C-aptitude
+                // races exposed by `build_turn_context_json`) selectable here too so a career-saving
+                // Coach race override is never silently dropped!
+                if let Some(urg) = evaluate_goal_race_urgency(state, turn) {
+                    if !avail.iter().any(|r| r.program_id == urg.recommended_race.program_id) {
+                        avail.insert(0, urg.recommended_race);
+                    }
+                }
                 let picked = avail
                     .iter()
                     .find(|r| reply.program_id > 0 && r.program_id == reply.program_id)
@@ -3225,29 +3331,19 @@ pub(crate) struct ReflectionOutput {
     pub has_bug_flags_key: bool,
 }
 
-/// One-shot async post-run reflection via a temporary hidden `AgySession`.
-/// Never touches the live gameplay session; returns distilled cross-run tactical `lessons`
-/// PLUS suspected systematic `nn_bug_flags` (reward/policy/sim/mask issues for retraining!).
-pub(crate) fn reflect_on_run_via_agy(model: &str, payload: &J) -> Result<ReflectionOutput, String> {
-    let bin = find_agy_binary().ok_or_else(|| "agy CLI not found".to_string())?;
-    let prompt = format!(
-        "You are an expert Umamusume: Pretty Derby Grand Masters coach & RL engineer performing a post-run review.\n\
-CRITICAL CONSTRAINTS:\n\
-- Do NOT call any tools, do NOT read or edit files, do NOT run commands.\n\
-- 1) `lessons`: Review `latest_run` vs `blueprint_goal` and merge/refine `previous_learned_lessons` into 3 to 6 crisp, actionable tactical rules (<= 115 chars each) for the NEXT run of this trainee.\n\
-- 2) `nn_bug_flags`: Inspect `latest_run`, `recent_runs`, and `override_notes` for evidence of SYSTEMATIC bugs in the Trained NN / simulator / legal masks (e.g. a target stat repeatedly finishing 300+ short across runs, excessive Rest spam >=8, repeated AGY overrides for the same mistake like Pal Outing at >70% EN or 0-card empty clicks, high fail rates >=3, or missed Red anchors). Merge/refine `previous_nn_bug_flags` into 0 to 5 concise engineering flags (<= 140 chars each) prefixed with [reward], [policy], [sim], or [mask]. Drop flags that recent runs clearly fixed; return [] if the NN played cleanly with no systematic bug!\n\
-- Reply ONLY with raw JSON: {{\"lessons\": [\"rule 1\", ...], \"nn_bug_flags\": [\"[reward] ...\", ...]}}\n\n\
-RUN REPORT:\n{}",
-        payload
-    );
-    let cancel = AtomicBool::new(false);
-    let mut sess = AgySession::spawn(&bin, model)?;
-    let raw_res = sess.ask(&prompt, &prompt, &cancel);
-    sess.close();
-    let raw_text = raw_res?;
+/// Pure JSON parser for post-run AGY reflection replies. Guards against malformed brace order
+/// (`}` before `{`) so an unexpected LLM response can never trigger a slice-bounds panic.
+pub(crate) fn parse_reflection_json(raw_text: &str) -> Result<ReflectionOutput, String> {
     let trimmed = raw_text.trim();
-    let start = trimmed.find('{').ok_or_else(|| "no JSON object in reflection reply".to_string())?;
-    let end = trimmed.rfind('}').ok_or_else(|| "unclosed JSON object in reflection reply".to_string())?;
+    let start = trimmed
+        .find('{')
+        .ok_or_else(|| "no JSON object in reflection reply".to_string())?;
+    let end = trimmed
+        .rfind('}')
+        .ok_or_else(|| "unclosed JSON object in reflection reply".to_string())?;
+    if end <= start {
+        return Err("malformed JSON bounds in reflection reply".to_string());
+    }
     let parsed: J = serde_json::from_str(&trimmed[start..=end])
         .map_err(|e| format!("bad reflection JSON: {e}"))?;
     let arr = parsed
@@ -3275,6 +3371,29 @@ RUN REPORT:\n{}",
         nn_bug_flags,
         has_bug_flags_key,
     })
+}
+
+/// One-shot async post-run reflection via a temporary hidden `AgySession`.
+/// Never touches the live gameplay session; returns distilled cross-run tactical `lessons`
+/// PLUS suspected systematic `nn_bug_flags` (reward/policy/sim/mask issues for retraining!).
+pub(crate) fn reflect_on_run_via_agy(model: &str, payload: &J) -> Result<ReflectionOutput, String> {
+    let bin = find_agy_binary().ok_or_else(|| "agy CLI not found".to_string())?;
+    let prompt = format!(
+        "You are an expert Umamusume: Pretty Derby Grand Masters coach & RL engineer performing a post-run review.\n\
+CRITICAL CONSTRAINTS:\n\
+- Do NOT call any tools, do NOT read or edit files, do NOT run commands.\n\
+- 1) `lessons`: Review `latest_run` vs `blueprint_goal` and merge/refine `previous_learned_lessons` into 3 to 6 crisp, actionable tactical rules (<= 115 chars each) for the NEXT run of this trainee.\n\
+- 2) `nn_bug_flags`: Inspect `latest_run`, `recent_runs`, and `override_notes` for evidence of SYSTEMATIC bugs in the Trained NN / simulator / legal masks (e.g. a target stat repeatedly finishing 300+ short across runs, excessive Rest spam >=8, repeated AGY overrides for the same mistake like Pal Outing at >70% EN or 0-card empty clicks, high fail rates >=3, or missed Red anchors). Merge/refine `previous_nn_bug_flags` into 0 to 5 concise engineering flags (<= 140 chars each) prefixed with [reward], [policy], [sim], or [mask]. Drop flags that recent runs clearly fixed; return [] if the NN played cleanly with no systematic bug!\n\
+- Reply ONLY with raw JSON: {{\"lessons\": [\"rule 1\", ...], \"nn_bug_flags\": [\"[reward] ...\", ...]}}\n\n\
+RUN REPORT:\n{}",
+        payload
+    );
+    let cancel = AtomicBool::new(false);
+    let mut sess = AgySession::spawn(&bin, model)?;
+    let raw_res = sess.ask(&prompt, &prompt, &cancel);
+    sess.close();
+    let raw_text = raw_res?;
+    parse_reflection_json(&raw_text)
 }
 
 // ── Public Entry Point (called from `mod.rs::run_decide_worker`) ─────────────
@@ -3558,6 +3677,8 @@ pub fn maybe_review_decision(
 /// stats, energy/mood, GM pyramid + Goddess levels + Ancestors Passion/dates,
 /// all 5 facilities (+stat/+sp/energy/fail%/partners/shard/Anc), and top available voluntary races.
 pub fn format_board_audit_line(state: &J, turn: i64, scen_id: i64) -> Option<String> {
+    use std::fmt::Write as _;
+
     let chara = state.get("chara_info")?;
     let vital = j_i64(chara.get("vital"));
     let max_vital = j_i64(chara.get("max_vital")).max(100);
@@ -3572,78 +3693,74 @@ pub fn format_board_audit_line(state: &J, turn: i64, scen_id: i64) -> Option<Str
         return None;
     }
 
-    let anc = detect_ancestors_state(state);
-    let mut gm_part = String::new();
+    let mut out = String::with_capacity(320);
+    let _ = write!(out, "[sweepy-board] T{turn} HP:{vital}/{max_vital} M:{mood}");
+    let bad_conds = extract_bad_conditions(state);
+    if !bad_conds.is_empty() {
+        out.push_str(" Cond:");
+        for (i, c) in bad_conds.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(c);
+        }
+    }
+    let _ = write!(
+        out,
+        " SP:{sp} | Stats:{}/{}/{}/{}/{}",
+        cur[0], cur[1], cur[2], cur[3], cur[4]
+    );
+
     if let Some(ref p) = pyr {
+        let anc = detect_ancestors_state(state);
         let ready = p.ready_burst.as_deref().unwrap_or("-");
         let act = p.active_goddess.as_deref().unwrap_or("-");
         let pas = if anc.passion_active { "Pas:ON" } else { "Pas:off" };
-        let dates = anc
-            .dates_remaining
-            .map(|d| format!(" D:{d}"))
-            .unwrap_or_default();
-        gm_part = format!(
-            " | GM:R{}/B{}/Y{} {}/8 rdy={ready} act={act} {pas}{dates}",
+        let _ = write!(
+            out,
+            " | GM:R{}/B{}/Y{} {}/8 rdy={ready} act={act} {pas}",
             p.levels[0], p.levels[1], p.levels[2], p.bottom_count
         );
+        if let Some(d) = anc.dates_remaining {
+            let _ = write!(out, " D:{d}");
+        }
     }
 
-    let labels = ["SPD", "STA", "POW", "GUT", "WIT"];
-    let mut fac_bits = Vec::with_capacity(5);
+    const LABELS: [&str; 5] = ["SPD", "STA", "POW", "GUT", "WIT"];
+    out.push_str(" |");
     for f in &facs {
-        let mut tags = Vec::new();
-        tags.push(format!("{}p", f.partners));
+        let dis = if !f.enabled { "OFF " } else { "" };
+        let _ = write!(
+            out,
+            " {}:{dis}+{}st/{:+}sp/{:+}e/{}%({}p",
+            LABELS[f.facility_idx], f.total_stat, f.sp, f.energy, f.fail_pct, f.partners
+        );
         if let Some(ref sh) = f.shard {
             let c = sh.color.chars().next().unwrap_or('?');
             if sh.double {
-                tags.push(format!("2x{c}"));
+                let _ = write!(out, ",2x{c}");
             } else {
-                tags.push(c.to_string());
+                let _ = write!(out, ",{c}");
             }
         }
         if f.has_ancestors {
-            tags.push("Anc".into());
+            out.push_str(",Anc");
         }
-        let dis = if !f.enabled { "OFF " } else { "" };
-        fac_bits.push(format!(
-            "{}:{dis}+{}st/{:+}sp/{:+}e/{}%({})",
-            labels[f.facility_idx],
-            f.total_stat,
-            f.sp,
-            f.energy,
-            f.fail_pct,
-            tags.join(",")
-        ));
+        out.push(')');
     }
 
     let races = available_voluntary_races(state, turn);
-    let race_part = if races.is_empty() {
-        String::new()
-    } else {
-        let top: Vec<String> = races
-            .iter()
-            .take(2)
-            .map(|r| format!("{} {}({})", r.grade, r.name, r.program_id))
-            .collect();
-        format!(" | Races:{}", top.join(", "))
-    };
+    if !races.is_empty() {
+        out.push_str(" | Races:");
+        for (i, r) in races.iter().take(2).enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{} {}({})", r.grade, r.name, r.program_id);
+        }
+    }
 
-    let bad_conds = extract_bad_conditions(state);
-    let cond_part = if bad_conds.is_empty() {
-        String::new()
-    } else {
-        format!(" Cond:{}", bad_conds.join(","))
-    };
-
-    Some(format!(
-        "[sweepy-board] T{turn} HP:{vital}/{max_vital} M:{mood}{cond_part} SP:{sp} | Stats:{}/{}/{}/{}/{}{gm_part} | {}{race_part}",
-        cur[0],
-        cur[1],
-        cur[2],
-        cur[3],
-        cur[4],
-        fac_bits.join(" ")
-    ))
+    Some(out)
 }
 
 // ── Run Pace Checkpoints (T24 Junior End, T37 Summer 1, T48 Classic End, T72 Senior End) ──
@@ -4317,5 +4434,98 @@ mod tests {
         let (wake_w, why_w) =
             should_invoke_llm(&wisdom_pick, &st38, 38, 5, pyr38.as_ref(), &cfg_p2, false);
         assert!(wake_w && why_w == "phase2-goddess-burst-check");
+    }
+
+    #[test]
+    fn reflection_json_parser_guards_against_inverted_braces() {
+        // Previously `&trimmed[start..=end]` panicked when `}` appeared before `{`!
+        assert!(parse_reflection_json("oops } no valid json {").is_err());
+        assert!(parse_reflection_json("no braces at all").is_err());
+        let ok = parse_reflection_json(
+            "Here:\n```json\n{\"lessons\": [\"Hold Red for T72\"], \"nn_bug_flags\": [\"[policy] rest spam\"]}\n```",
+        )
+        .unwrap();
+        assert_eq!(ok.lessons, vec!["Hold Red for T72"]);
+        assert!(ok.has_bug_flags_key);
+        assert_eq!(ok.nn_bug_flags, vec!["[policy] rest spam"]);
+    }
+
+    #[test]
+    fn consecutive_races_bitmask_and_has_available_voluntary_race_match_baseline() {
+        let st = json!({
+            "race_history": [
+                {"turn": 45, "program_id": 1001},
+                {"turn": 46, "program_id": 1002},
+                {"turn": 47, "program_id": 2001} // GM scenario race ignored
+            ]
+        });
+        assert_eq!(consecutive_races_before(&st, 47), 2);
+        assert_eq!(consecutive_races_before(&st, 48), 0);
+
+        let st47 = sample_gm_state(47, 50, true);
+        assert_eq!(
+            has_available_voluntary_race(&st47, 47),
+            !available_voluntary_races(&st47, 47).is_empty()
+        );
+        let st28 = sample_gm_state(28, 70, false);
+        assert_eq!(
+            has_available_voluntary_race(&st28, 28),
+            !available_voluntary_races(&st28, 28).is_empty()
+        );
+    }
+
+    #[test]
+    fn apply_validated_reply_honors_emergency_c_aptitude_goal_race_override() {
+        // Satono Diamond (card 106701, Turf A / Mile C / Med A / Long S) at T30 (Classic Mar Late):
+        // all T30 graded races are Sprint/Mile (no B+ races!), and T31 Satsuki Sho requires 4500 fans
+        // (`turns_left = 1 <= 4`) -> `evaluate_goal_race_urgency` falls back to C-aptitude Spring Stakes!
+        let mut st30 = sample_gm_state(30, 70, false);
+        st30["chara_info"]["fans"] = json!(2000);
+        st30["chara_info"]["proper_ground_turf"] = json!(7);
+        st30["chara_info"]["proper_distance_short"] = json!(1);
+        st30["chara_info"]["proper_distance_mile"] = json!(5); // C aptitude
+        st30["chara_info"]["proper_distance_middle"] = json!(7);
+        st30["chara_info"]["proper_distance_long"] = json!(8);
+        assert!(
+            available_voluntary_races(&st30, 30).is_empty(),
+            "T30 has no B+ graded races for Mile-C Satono"
+        );
+        let urg = evaluate_goal_race_urgency(&st30, 30)
+            .expect("emergency C-aptitude goal race urgency on T30");
+        let em_pid = urg.recommended_race.program_id;
+        assert!(em_pid > 0);
+        assert!(urg.must_race_now);
+
+        let cfg = StrategyCoachConfig::default();
+        let sw_train = AdviceSnap {
+            category: "training".into(),
+            headline: "TRAIN SPEED".into(),
+            action: AdviceAction::Training {
+                facility_idx: 0,
+                command_id: 101,
+                is_summer: false,
+            },
+            ..Default::default()
+        };
+        let (_ctx, legal) = build_turn_context_json(&sw_train, &st30, 30, 5, None, &cfg, false);
+        assert!(legal.contains(&"race".to_string()));
+
+        let rep = CoachJsonReply {
+            decision: "race".into(),
+            choice_slot: 0,
+            program_id: em_pid,
+            reason: "Emergency Mile-C race to clear Satsuki Sho 4500 fan gate".into(),
+        };
+        let (out, changed, _) =
+            apply_validated_reply(sw_train, &rep, &legal, &st30, 30, None, false, "AGY");
+        assert!(changed, "emergency goal-saving race override must be applied, never dropped!");
+        assert!(matches!(
+            out.action,
+            AdviceAction::Race {
+                program_id,
+                mandatory: false,
+                ..
+            } if program_id == em_pid
+        ));
     }
 }

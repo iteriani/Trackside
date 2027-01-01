@@ -215,10 +215,11 @@ fn compute_parent_terminal(
         stat_score += over * 0.0004;
     }
 
-    // G1 / G2-G3 win affinity spark rewards (v18: 100% terminal +0.55 per G1 up to 22, +0.25 per G2/G3!)
+    // G1 / G2-G3 win affinity spark rewards: +0.55 per G1 up to 22; G2/G3 grant ZERO G1 race
+    // sparks (tiny +0.02 tie-breaker so G2/G3 detours never beat real stat rainbows!).
     let g1_capped = g1_wins.min(22) as f32;
     let g23_capped = g23_wins.min(10) as f32;
-    let race_score = g1_capped * 0.55 + g23_capped * 0.25;
+    let race_score = g1_capped * 0.55 + g23_capped * 0.02;
 
     // SP + useful hint discounts (white spark skills!)
     let sp_score = (sp as f32 + 0.75 * useful_hint_score) * 0.00165;
