@@ -175,7 +175,7 @@ fn compute_ace_terminal(
 }
 
 /// Mode 1: Parent Farmer (`mode_parent_farmer == 1.0`)
-/// Exact Umamusume 3★ Blue Spark thresholds (`600+` & `1100+`) + G1/G2/G3 Affinity wins + SP!
+/// Exact Umamusume 3★ Blue Spark thresholds (`600+` & `1100+`, Triple-1100+ synergy) + G1 Affinity + SP!
 #[inline]
 fn compute_parent_terminal(
     stats: &[i32; 5],
@@ -188,6 +188,7 @@ fn compute_parent_terminal(
     g23_wins: i32,
 ) -> f32 {
     let mut stat_score = 0.0f32;
+    let mut count_1100 = 0i32;
     for i in 0..5 {
         let s = stats[i] as f32;
         let is_primary = i == 0 || i == 2 || targets[i] >= 1000;
@@ -201,18 +202,34 @@ fn compute_parent_terminal(
             stat_score += 1.05;
         }
 
-        // Smooth slope 600..1100
-        let mid = (s.min(1100.0) - 600.0).max(0.0);
-        stat_score += mid * if is_primary { 0.0018 } else { 0.0011 };
+        // Smooth slope 600..1100: strong pull on primary stats (SPD/STA/POW), tight cap on secondary
+        // stats (GUT/WIT) above 650 so excess training shifts into 1100+ Stamina/Power instead of
+        // 900 Guts / 1100 Wit.
+        if is_primary {
+            let mid = (s.min(1100.0) - 600.0).max(0.0);
+            stat_score += mid * 0.0020;
+        } else {
+            let buf = (s.min(650.0) - 600.0).max(0.0);
+            let upper = (s.min(1100.0) - 650.0).max(0.0);
+            stat_score += buf * 0.00055 + upper * 0.00020;
+        }
 
         // Huge step bonus for 1100+ (max 3★ blue spark rate)
         if stats[i] >= 1100 {
-            stat_score += if is_primary { 1.45 } else { 0.55 };
+            count_1100 += 1;
+            stat_score += if is_primary { 1.60 } else { 0.30 };
         }
 
-        // Mild taper above 1100
-        let over = (s - 1100.0).max(0.0);
-        stat_score += over * 0.0004;
+        // Tight diminishing returns above 1100: small 1100..=1120 safety margin, near-flat > 1120
+        // so the policy redirects excess >1120 Speed straight into 1100+ Stamina/Power!
+        let margin = (s.min(1120.0) - 1100.0).max(0.0);
+        let over = (s - 1120.0).max(0.0);
+        stat_score += margin * 0.00035 + over * 0.00005;
+    }
+
+    // Triple-1100+ synergy bonus (e.g. 1100+ SPD / 1100+ STA / 1100+ POW)
+    if count_1100 >= 3 {
+        stat_score += 0.60;
     }
 
     // G1 / G2-G3 win affinity spark rewards: +0.55 per G1 up to 22; G2/G3 grant ZERO G1 race
@@ -224,12 +241,19 @@ fn compute_parent_terminal(
     // SP + useful hint discounts (white spark skills!)
     let sp_score = (sp as f32 + 0.75 * useful_hint_score) * 0.00165;
 
-    // Mild goddess bonus
+    // Goddess bonus: target levels + Lv4+ awareness (unlocks real T78 +10 all stats + Gold hint)
     let mut goddess_score = 0.0f32;
+    let mut any_lv4 = false;
     for g in 0..3 {
         if goddess_levels[g] >= target_goddess[g] {
             goddess_score += 0.20;
         }
+        if goddess_levels[g] >= 4 {
+            any_lv4 = true;
+        }
+    }
+    if any_lv4 {
+        goddess_score += 0.25;
     }
 
     stat_score + race_score + sp_score + goddess_score

@@ -1122,11 +1122,11 @@ pub fn support_card_specialty(support_card_id: i64) -> Option<usize> {
         // SPD (0)
         30028 | 30078 | 30107 | 30002 | 30008 | 30026 | 30034 | 30086 | 30101 => Some(0),
         // STA (1)
-        30016 | 30127 | 30009 | 30024 | 30068 | 30138 => Some(1),
+        30016 | 30127 | 30009 | 30024 | 30029 | 30068 => Some(1),
         // POW (2)
-        30011 | 30019 | 30022 | 30067 | 30133 => Some(2),
+        30011 | 30019 | 30022 | 30067 | 30133 | 30138 => Some(2),
         // GUT (3)
-        30130 | 30029 | 30081 | 30089 | 30105 | 30124 => Some(3),
+        30130 | 30081 | 30089 | 30105 | 30124 => Some(3),
         // WIT (4)
         30134 | 30010 | 30054 | 30073 | 30093 | 30113 => Some(4),
         _ => None,
@@ -1845,8 +1845,12 @@ pub(crate) fn effective_nn_goals(
 ///   Cure on dead turns (`best_safe_train_stats < 42`, or `< 52` if Skin Outbreak already dropped
 ///   Mood to `<= 2`), OR instead of `Rest` (5) / `Solo Outing` (7) when `vital >= 25` (Infirmary
 ///   gives `+20` HP while wiping the ailment so we don't rot at Mood 1-2 for 20 turns).
+///   Exception: `Practice Poor` (6) only adds +2% training fail rate and has zero effect on T78
+///   racing, so never cure `Practice Poor` in Finals (`turn >= 73`) or over `Pal Outing` (`6`) at
+///   low Mood (`<= 3`). `Skin Outbreak` IS still cured in Finals!
 pub(crate) fn should_infirmary_override_for_ailment(
     state: &J,
+    turn: i64,
     chosen_action: usize,
     mask: &[bool; NUM_ACTIONS],
     best_safe_train_stats: i64,
@@ -1880,7 +1884,12 @@ pub(crate) fn should_infirmary_override_for_ailment(
                 moderate = Some("Skin Outbreak");
             }
             12 => moderate = moderate.or(Some("Under the Weather")),
-            6 => moderate = moderate.or(Some("Practice Poor")),
+            6 => {
+                // Practice Poor has 0 race impact on T78 Finale -> never waste Finals turns curing it
+                if turn < 73 {
+                    moderate = moderate.or(Some("Practice Poor"));
+                }
+            }
             _ => {}
         }
     }
@@ -1893,6 +1902,9 @@ pub(crate) fn should_infirmary_override_for_ailment(
     if let Some(name) = moderate {
         let mood = j_i64(chara.get("motivation"));
         let vital = j_i64(chara.get("vital"));
+        if name == "Practice Poor" && chosen_action == 6 && mood <= 3 {
+            return None;
+        }
         let dead_thr = if skin_outbreak && mood <= 2 { 52 } else { 42 };
         let is_dead_board = best_safe_train_stats < dead_thr;
         let replacing_rest_or_solo = matches!(chosen_action, 5 | 7) && vital >= 25;
@@ -2182,6 +2194,7 @@ pub fn decide(state: &J, scen_id: i64, turn: i64, cfg: &SweepyConfig) -> LocalDe
             if let Some((mut chosen_action, mut decision)) = chosen {
                 if let Some(ailment) = should_infirmary_override_for_ailment(
                     state,
+                    turn,
                     chosen_action,
                     &mask,
                     best_safe_train_stats,
@@ -3522,49 +3535,78 @@ mod tests {
         // 1) Slacker (2): cure ASAP on normal +48 board, skip ONLY on monster +70 rainbow or free Blue ready
         let st_slacker = mk(&[2], 5, 80);
         assert_eq!(
-            should_infirmary_override_for_ailment(&st_slacker, 0, &mask, 48, false, false, false, false),
+            should_infirmary_override_for_ailment(&st_slacker, 40, 0, &mask, 48, false, false, false, false),
             Some("Slacker")
         );
         assert_eq!(
-            should_infirmary_override_for_ailment(&st_slacker, 0, &mask, 48, true, false, false, false),
+            should_infirmary_override_for_ailment(&st_slacker, 40, 0, &mask, 48, true, false, false, false),
             None
         );
         assert_eq!(
-            should_infirmary_override_for_ailment(&st_slacker, 0, &mask, 70, false, false, false, false),
+            should_infirmary_override_for_ailment(&st_slacker, 40, 0, &mask, 70, false, false, false, false),
             None
         );
 
         // 2) Skin Outbreak (3): keep strong +50 rainbow at Mood 4, cure on dead +32 board,
-        //    AND cure on +48 board once Mood already fell to 2, OR when replacing Rest at vital>=25!
+        //    AND cure on +48 board once Mood already fell to 2, OR when replacing Rest at vital>=25,
+        //    AND STILL cure Skin Outbreak in Finals (turn >= 73)!
         let st_skin_m4 = mk(&[3], 4, 60);
         assert_eq!(
-            should_infirmary_override_for_ailment(&st_skin_m4, 1, &mask, 50, false, false, false, false),
+            should_infirmary_override_for_ailment(&st_skin_m4, 40, 1, &mask, 50, false, false, false, false),
             None
         );
         assert_eq!(
-            should_infirmary_override_for_ailment(&st_skin_m4, 1, &mask, 32, false, false, false, false),
+            should_infirmary_override_for_ailment(&st_skin_m4, 40, 1, &mask, 32, false, false, false, false),
             Some("Skin Outbreak")
         );
         assert_eq!(
-            should_infirmary_override_for_ailment(&st_skin_m4, 5, &mask, 55, false, false, false, false),
+            should_infirmary_override_for_ailment(&st_skin_m4, 40, 5, &mask, 55, false, false, false, false),
             Some("Skin Outbreak")
         );
         let st_skin_m2 = mk(&[3], 2, 60);
         assert_eq!(
-            should_infirmary_override_for_ailment(&st_skin_m2, 1, &mask, 48, false, false, false, false),
+            should_infirmary_override_for_ailment(&st_skin_m2, 40, 1, &mask, 48, false, false, false, false),
+            Some("Skin Outbreak")
+        );
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_skin_m2, 74, 1, &mask, 40, false, false, false, false),
             Some("Skin Outbreak")
         );
 
-        // 3) Never override on scheduled/mandatory race or when Infirmary is illegal (Summer)
+        // 3) Practice Poor (6): cure on dead board mid-career, NEVER cure in Finals (turn >= 73),
+        //    and NEVER override Pal Outing (6) at Mood <= 3!
+        let st_pp_m2 = mk(&[6], 2, 60);
         assert_eq!(
-            should_infirmary_override_for_ailment(&st_slacker, 9, &mask, 20, false, false, true, false),
+            should_infirmary_override_for_ailment(&st_pp_m2, 40, 1, &mask, 30, false, false, false, false),
+            Some("Practice Poor")
+        );
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_pp_m2, 40, 6, &mask, 30, false, false, false, false),
+            None
+        );
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_pp_m2, 76, 6, &mask, 20, false, false, false, false),
+            None
+        );
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_pp_m2, 76, 1, &mask, 20, false, false, false, false),
+            None
+        );
+
+        // 4) Never override on scheduled/mandatory race or when Infirmary is illegal (Summer)
+        assert_eq!(
+            should_infirmary_override_for_ailment(&st_slacker, 40, 9, &mask, 20, false, false, true, false),
             None
         );
         let mut summer_mask = mask;
         summer_mask[8] = false;
         assert_eq!(
-            should_infirmary_override_for_ailment(&st_slacker, 0, &summer_mask, 20, false, false, false, false),
+            should_infirmary_override_for_ailment(&st_slacker, 40, 0, &summer_mask, 20, false, false, false, false),
             None
         );
+
+        // 5) Support card specialty check for Nice Nature POW (30138) & Satono Diamond STA (30029)
+        assert_eq!(support_card_specialty(30138), Some(2));
+        assert_eq!(support_card_specialty(30029), Some(1));
     }
 }

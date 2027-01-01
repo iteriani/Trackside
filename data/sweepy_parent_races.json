@@ -681,6 +681,35 @@
                                                   "71":  80,
                                                   "72":  81
                                               }
+                             },
+                             {
+                                 "slug":  "mile_dirt_rudolf",
+                                 "label":  "Mile+Dirt G1: Symboli Rudolf (22)",
+                                 "description":  "Symboli Rudolf zero-clash Mile+Dirt G1 route (swaps T46 -> Mile CS #78 for mandatory T70 Japan Cup, drops clashing T48 Tokyo Daishoten)",
+                                 "schedule":  {
+                                                  "23":  624,
+                                                  "24":  625,
+                                                  "31":  163,
+                                                  "33":  164,
+                                                  "34":  166,
+                                                  "36":  74,
+                                                  "37":  1023,
+                                                  "44":  168,
+                                                  "45":  77,
+                                                  "46":  78,
+                                                  "51":  1106,
+                                                  "52":  1,
+                                                  "54":  3,
+                                                  "56":  4,
+                                                  "57":  5,
+                                                  "59":  73,
+                                                  "60":  1022,
+                                                  "67":  1109,
+                                                  "68":  76,
+                                                  "69":  1026,
+                                                  "71":  80,
+                                                  "72":  81
+                                              }
                              }
                          ],
     "turns":  [

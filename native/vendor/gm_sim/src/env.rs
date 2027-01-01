@@ -1760,10 +1760,13 @@ impl GmEnv {
             return;
         }
 
-        // v20: Official `Those Who Ran Before` (+10 all stats) fires at Turn 78 start (verified live T77->T78!)
+        // v22: Official `Those Who Ran Before` (+10 all stats) fires at Turn 78 start ONLY when
+        // at least one Goddess reached Lv4+ (verified 18/18 in live T77->T78 career logs!).
         if self.turn == MAX_TURNS {
-            for s in 0..5 {
-                self.add_stat_halved(s, 10);
+            if self.pyramid.goddess_levels.iter().any(|&lv| lv >= 4) {
+                for s in 0..5 {
+                    self.add_stat_halved(s, 10);
+                }
             }
             return;
         }
@@ -2251,6 +2254,31 @@ mod tests {
             ((r_g1 - r0) - 0.55).abs() < 1e-5,
             "1 G1 win in parent_farmer must remain +0.55, got {}",
             r_g1 - r0
+        );
+
+        // 3) T78 `Those Who Ran Before` (+10 all stats) fires ONLY when max(goddess_levels) >= 4!
+        let mut env_lo = GmEnv::new_with_preset(501, true, CareerPreset::Generalist);
+        env_lo.turn = MAX_TURNS;
+        env_lo.stats = [800; 5];
+        env_lo.pyramid.goddess_levels = [3, 3, 2];
+        env_lo.apply_turn_start_events();
+        assert_eq!(env_lo.stats, [800; 5], "max goddess <= 3 must grant +0 at T78 start");
+
+        let mut env_hi = GmEnv::new_with_preset(501, true, CareerPreset::Generalist);
+        env_hi.turn = MAX_TURNS;
+        env_hi.stats = [800; 5];
+        env_hi.pyramid.goddess_levels = [4, 2, 1];
+        env_hi.apply_turn_start_events();
+        assert_eq!(env_hi.stats, [810; 5], "max goddess >= 4 must grant +10 all stats at T78 start");
+
+        // 4) Parent reward strongly prefers Triple-1100+ (1120/1110/1120/620/650) over over-trained
+        //    1290 Spd / 920 Sta / 1150 Pow / 900 Gut / 660 Wit!
+        let t_par = [1100, 1120, 1120, 620, 800];
+        let r_triple = compute_terminal_reward(true, &[1120, 1110, 1120, 620, 650], &t_par, &caps, 2200, 200.0, &[4, 3, 2], &[5, 3, 3], 19, 0);
+        let r_over = compute_terminal_reward(true, &[1290, 920, 1150, 900, 660], &t_par, &caps, 2200, 200.0, &[4, 3, 2], &[5, 3, 3], 19, 0);
+        assert!(
+            r_triple > r_over + 2.0,
+            "Triple-1100+ ({r_triple:.3}) must decisively beat over-trained 1290 Spd / 920 Sta ({r_over:.3})"
         );
     }
 }

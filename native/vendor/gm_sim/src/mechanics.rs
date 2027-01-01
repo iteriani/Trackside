@@ -719,15 +719,16 @@ const GROWTH_TEMPLATES: [[i32; 5]; 15] = [
 ];
 
 /// Realistic 5-card normal support deck archetypes (+ 30137 Progenitors Group 6th card)
-const DECK_ARCHETYPES: [[usize; 5]; 8] = [
-    [0, 0, 1, 1, 4], // 2 Spd / 2 Sta / 1 Wit (Long/Med Ace & Satono Diamond CM24)
-    [0, 0, 1, 2, 4], // 2 Spd / 1 Sta / 1 Pow / 1 Wit (Med Ace)
-    [0, 0, 0, 2, 4], // 3 Spd / 1 Pow / 1 Wit (Mile/Sprint Ace)
-    [0, 0, 2, 4, 4], // 2 Spd / 1 Pow / 2 Wit (Mile/Parent)
-    [0, 0, 1, 4, 4], // 2 Spd / 1 Sta / 2 Wit (Med/Parent)
-    [0, 0, 3, 4, 4], // 2 Spd / 1 Gut / 2 Wit (Guts/Mile Ace)
-    [0, 0, 0, 4, 4], // 3 Spd / 2 Wit (High Spd/Wit)
-    [0, 0, 1, 2, 3], // 2 Spd / 1 Sta / 1 Pow / 1 Gut (Balanced)
+const DECK_ARCHETYPES: [[usize; 5]; 9] = [
+    [0, 0, 1, 1, 4], // 0: 2 Spd / 2 Sta / 1 Wit (Long/Med Ace & Satono Diamond CM24)
+    [0, 0, 1, 2, 4], // 1: 2 Spd / 1 Sta / 1 Pow / 1 Wit (Med Ace)
+    [0, 0, 0, 2, 4], // 2: 3 Spd / 1 Pow / 1 Wit (Mile/Sprint Ace)
+    [0, 0, 2, 4, 4], // 3: 2 Spd / 1 Pow / 2 Wit (Mile/Parent)
+    [0, 0, 1, 4, 4], // 4: 2 Spd / 1 Sta / 2 Wit (Med/Parent)
+    [0, 0, 3, 4, 4], // 5: 2 Spd / 1 Gut / 2 Wit (Guts/Mile Ace)
+    [0, 0, 0, 4, 4], // 6: 3 Spd / 2 Wit (High Spd/Wit)
+    [0, 0, 1, 2, 3], // 7: 2 Spd / 1 Sta / 1 Pow / 1 Gut (Balanced)
+    [0, 0, 1, 1, 2], // 8: 2 Spd / 2 Sta / 1 Pow (Triple-1100+ Parent Farmer deck!)
 ];
 
 /// Sample a domain-randomized support deck aligned with preset, mode & target stats (P0-6)
@@ -742,7 +743,8 @@ pub fn sample_deck(
     }
 
     let arch_idx = if mode_parent {
-        let choices = [1, 3, 4, 0, 2, 6];
+        // Weight 2 Spd / 2 Sta / 1 Pow (#8) & 2 Spd / 2 Sta / 1 Wit (#0) heavily for Triple-1100+ parents
+        let choices = [8, 8, 8, 0, 0, 1, 3, 4];
         choices[rng.gen_range(0..choices.len())]
     } else if target_stats[1] >= 1100 {
         let choices = [0, 1, 4];
@@ -751,7 +753,7 @@ pub fn sample_deck(
         let choices = [5, 7, 1, 3];
         choices[rng.gen_range(0..choices.len())]
     } else {
-        rng.gen_range(0..DECK_ARCHETYPES.len())
+        rng.gen_range(0..8)
     };
     let specialties = DECK_ARCHETYPES[arch_idx];
 
@@ -838,11 +840,12 @@ pub fn sample_goals(
     }
 
     let base_targets: [i32; 5] = if mode_parent {
-        const PARENT_PRESETS: [[i32; 5]; 4] = [
-            [1150, 800, 1150, 650, 900],
-            [1150, 1100, 900, 650, 850],
-            [1150, 700, 1150, 700, 1100],
-            [1100, 950, 1100, 700, 950],
+        const PARENT_PRESETS: [[i32; 5]; 5] = [
+            [1120, 1120, 1120, 620, 650], // Triple-1100+ (SPD/STA/POW)
+            [1100, 1120, 1120, 620, 800], // Triple-1100+ (live default parent_farmer goals)
+            [1120, 1120, 1120, 620, 650], // Triple-1100+ extra weight
+            [1150, 1100, 900, 650, 850],  // Stamina-heavy Long parent
+            [1150, 800, 1150, 650, 900],  // Speed/Power Mile/Med parent
         ];
         PARENT_PRESETS[rng.gen_range(0..PARENT_PRESETS.len())]
     } else {
@@ -919,26 +922,41 @@ pub fn sample_schedules(
     }
 
     if mode_parent {
-        let g1_candidates: [usize; 22] = [
-            23, 24, 31, 33, 34, 35, 36, 42, 44, 45, 46, 47, 48, 52, 54, 56, 57, 59, 60, 66, 68,
-            71,
-        ];
-        let mut sched_count = 0;
-        let max_sched = rng.gen_range(10..=14);
-        for &t in &g1_candidates {
-            if sched_count >= max_sched || mandatory[t] {
-                continue;
+        if rng.gen_bool(0.55) {
+            // Dense 18-22 G1 Mile+Dirt/Turf parent schedule WITH real 3-5 consecutive race chains
+            // (T44-T48, T51-T52, T67-T72) so PPO learns to hit all scheduled races AND properly
+            // account for curing Skin Outbreak (Infirmary / Pal Date #2 / Blue Wisdom)!
+            const DENSE_G1_TURNS: [usize; 23] = [
+                23, 24, 31, 33, 34, 36, 37, 44, 45, 46, 47, 48, 51, 52, 54, 56, 57, 60, 67, 68,
+                69, 70, 72,
+            ];
+            for &t in &DENSE_G1_TURNS {
+                if !mandatory[t] && rng.gen_bool(0.88) {
+                    scheduled[t] = true;
+                }
             }
-            let prev1 = t >= 2 && (mandatory[t - 1] || scheduled[t - 1]);
-            let prev2 = t >= 3 && (mandatory[t - 2] || scheduled[t - 2]);
-            let next1 = t + 1 <= 78 && (mandatory[t + 1] || scheduled[t + 1]);
-            let next2 = t + 2 <= 78 && (mandatory[t + 2] || scheduled[t + 2]);
-            if (prev1 && prev2) || (prev1 && next1) || (next1 && next2) {
-                continue;
-            }
-            if rng.gen_bool(0.75) {
-                scheduled[t] = true;
-                sched_count += 1;
+        } else {
+            let g1_candidates: [usize; 22] = [
+                23, 24, 31, 33, 34, 35, 36, 42, 44, 45, 46, 47, 48, 52, 54, 56, 57, 59, 60, 66,
+                68, 71,
+            ];
+            let mut sched_count = 0;
+            let max_sched = rng.gen_range(10..=14);
+            for &t in &g1_candidates {
+                if sched_count >= max_sched || mandatory[t] {
+                    continue;
+                }
+                let prev1 = t >= 2 && (mandatory[t - 1] || scheduled[t - 1]);
+                let prev2 = t >= 3 && (mandatory[t - 2] || scheduled[t - 2]);
+                let next1 = t + 1 <= 78 && (mandatory[t + 1] || scheduled[t + 1]);
+                let next2 = t + 2 <= 78 && (mandatory[t + 2] || scheduled[t + 2]);
+                if (prev1 && prev2) || (prev1 && next1) || (next1 && next2) {
+                    continue;
+                }
+                if rng.gen_bool(0.75) {
+                    scheduled[t] = true;
+                    sched_count += 1;
+                }
             }
         }
     }

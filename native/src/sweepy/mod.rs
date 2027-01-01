@@ -1030,6 +1030,7 @@ pub fn matching_mile_dirt_preset_slug(card_id: i64, schedule: &BTreeMap<String, 
         1034 => Some("mile_dirt_inari"),
         1024 => Some("mile_dirt_mayano"),
         1020 => Some("mile_dirt_seiun"),
+        1017 => Some("mile_dirt_rudolf"),
         _ => None,
     };
     if let Some(slug) = curated_slug {
@@ -5076,6 +5077,8 @@ mod tests {
             ("mile_dirt_digital", 101901, 23),
             ("mile_dirt_inari", 103401, 22),
             ("mile_dirt_mayano", 102401, 21),
+            ("mile_dirt_seiun", 102001, 22),
+            ("mile_dirt_rudolf", 101701, 22),
         ];
 
         for &(slug, card_id, expected_count) in expected {

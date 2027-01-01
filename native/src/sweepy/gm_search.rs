@@ -162,6 +162,23 @@ fn satono_card_template(sc_id: i64) -> Option<SupportCard> {
     }
 }
 
+/// Official Lv50 Race Bonus for common Global meta support cards outside `SATONO_106702_DECK`
+/// so T24/T48/T72/T78 race+epilogue projections match exact live deck race bonus.
+fn card_race_bonus(sc_id: i64) -> f32 {
+    match sc_id {
+        30107 // Maruzensky (SPD)
+        | 30029 // Satono Diamond (STA)
+        | 30138 // Nice Nature (POW)
+        | 30010 // Fine Motion (WIT)
+        | 30125 // Sakura Laurel (STA)
+        | 30062 // Silence Suzuka (STA)
+        | 30078 // Matikanefukukitaru (SPD)
+        | 30134 // Mejiro Ramonu (WIT)
+        => 0.10,
+        _ => 0.05,
+    }
+}
+
 /// Invert Umamusume's >1200 preview stat-gain halving so adding slate flat bonuses + multiplying
 /// by `(1 + sum(GODDESS_TR_EFF))` and re-applying `halved_over_1200` never double-halves >1200 gains.
 #[inline]
@@ -584,7 +601,7 @@ pub fn reconstruct_live_gm_env(
                 sp_bonus: 0.0,
                 hint_rate: 0.08,
                 hint_value: card_hint_value(sc_id),
-                race_bonus: 0.05,
+                race_bonus: card_race_bonus(sc_id),
                 energy_cost_red: 0.0,
                 failure_prot: 0.0,
                 wit_friendship_recov: if spec == 4 { 3 } else { 0 },
