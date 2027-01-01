@@ -89,20 +89,18 @@ unsafe fn write_target(value: i32) {
     }
 }
 
+static DIRTY: AtomicBool = AtomicBool::new(false);
+
 pub fn set_unfocused_cap(value: i32) {
     let v = value.max(0);
     UNFOCUSED_CAP.store(v, Ordering::Relaxed);
     if IS_UNFOCUSED.load(Ordering::Relaxed) {
-        let eff = effective_cap();
-        unsafe {
-            write_vsync(resolve_vsync(0));
-            write_target(if eff == 0 { 60 } else { eff });
-        }
+        DIRTY.store(true, Ordering::Release);
     }
 }
 
 /// Poll whether this process currently owns the foreground window. Called once per overlay frame.
-/// When focus flips and an unfocused cap is configured, immediately applies or restores the cap.
+/// Only updates atomics and marks `DIRTY`; actual Unity icalls run on the main thread in `poll()`.
 pub fn poll_focus() {
     extern "system" {
         fn GetForegroundWindow() -> isize;
@@ -116,10 +114,25 @@ pub fn poll_focus() {
     let unfocused = fg == 0 || pid != std::process::id();
     let prev = IS_UNFOCUSED.swap(unfocused, Ordering::Relaxed);
     if prev != unfocused && UNFOCUSED_CAP.load(Ordering::Relaxed) > 0 {
-        let eff = effective_cap();
-        unsafe {
+        DIRTY.store(true, Ordering::Release);
+    }
+}
+
+/// Apply any queued FPS / VSync change safely on the Unity main thread (`ui_tempo::update_hook`).
+pub fn poll() {
+    if !DIRTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let eff = effective_cap();
+    unsafe {
+        if eff == 0 {
             write_vsync(resolve_vsync(0));
-            write_target(if eff == 0 { 60 } else { eff });
+            if IS_UNFOCUSED.load(Ordering::Relaxed) || UNFOCUSED_CAP.load(Ordering::Relaxed) > 0 {
+                write_target(60);
+            }
+        } else {
+            write_vsync(resolve_vsync(0));
+            write_target(eff);
         }
     }
 }
@@ -198,32 +211,17 @@ unsafe fn write_vsync(value: i32) {
 }
 
 /// Apply an FPS cap. 0 = off, -1 = uncapped (+vSync off), N = cap at N (+vSync off).
-/// vSync-forced-on (see `set_vsync`) overrides the force-off.
+/// vSync-forced-on (see `set_vsync`) overrides the force-off. Queued for Unity main thread (`poll()`).
 pub fn set_cap(value: i32) {
     CURRENT.store(value, Ordering::Relaxed);
-    let eff = effective_cap();
-    if eff == 0 {
-        // Cap off: still honour a forced vSync, else let the game's values pass through.
-        if VSYNC.load(Ordering::Relaxed) > 0 {
-            unsafe { write_vsync(VSYNC.load(Ordering::Relaxed)) };
-        }
-        return;
-    }
-    unsafe {
-        write_vsync(resolve_vsync(0)); // 0 unless vSync is forced on
-        write_target(eff);
-    }
+    DIRTY.store(true, Ordering::Release);
 }
 
 /// Force vSync. 0 = don't force (cap/game decides), 1 = on (sync to refresh — tear-free),
-/// 2 = half refresh. Applied immediately; the hooks keep re-asserting it after.
+/// 2 = half refresh. Queued for Unity main thread (`poll()`).
 pub fn set_vsync(mode: i32) {
     VSYNC.store(mode, Ordering::Relaxed);
-    unsafe {
-        // When turning vSync off while a cap is active, fall back to 0; otherwise write the
-        // requested vSync so the change takes effect this frame, not just on the next engine write.
-        write_vsync(resolve_vsync(0));
-    }
+    DIRTY.store(true, Ordering::Release);
 }
 
 unsafe fn hook(

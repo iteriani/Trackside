@@ -69,10 +69,18 @@ unsafe fn select_tab(idx: i32) -> bool {
     if fvc == 0 {
         return false;
     }
+    if !crate::ui_input::is_unity_alive(fvc as *mut c_void) {
+        FVC.store(0, Ordering::Relaxed);
+        return false;
+    }
     if let Some(inv) = ON_SELECT_TAB.get() {
         if inv.ok() {
-            let f: unsafe extern "C" fn(*mut c_void, i32, *mut c_void) = std::mem::transmute(inv.code);
-            f(fvc as *mut c_void, idx, inv.mi as *mut c_void);
+            let code = inv.code;
+            let mi = inv.mi;
+            crate::seh::guard_void("followers::select_tab", move || {
+                let f: unsafe extern "C" fn(*mut c_void, i32, *mut c_void) = std::mem::transmute(code);
+                f(fvc as *mut c_void, idx, mi as *mut c_void);
+            });
             return true;
         }
     }

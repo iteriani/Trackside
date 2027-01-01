@@ -70,26 +70,31 @@ fn store() -> &'static Mutex<Store> {
     S.get_or_init(|| Mutex::new(load_from_disk()))
 }
 
-/// A profile queued by the UI (render thread) to be SENT from the game main thread by `pump()`.
-/// RequestBase.Send touches Unity main-thread-only objects, so it must not run on the render thread.
-fn pending() -> &'static Mutex<Option<Profile>> {
-    static P: OnceLock<Mutex<Option<Profile>>> = OnceLock::new();
+/// Operations queued by the UI (D3D11 render thread) to run safely on the Unity main thread in `pump()`.
+/// Both snapshotting/validating IL2CPP decks and driving the editor's builder MUST stay off the render thread.
+enum PendingOp {
+    Apply(usize),
+    SaveCurrent(String),
+}
+
+fn pending() -> &'static Mutex<Option<PendingOp>> {
+    static P: OnceLock<Mutex<Option<PendingOp>>> = OnceLock::new();
     P.get_or_init(|| Mutex::new(None))
 }
 
-/// Result/progress of the deferred apply (written by `pump`, shown by the UI).
+/// Result/progress of the deferred op (written by `pump`, shown by the UI).
 fn pump_status_buf() -> &'static Mutex<String> {
     static S: OnceLock<Mutex<String>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(String::new()))
 }
 
-/// The latest deferred-apply status line, for the UI to display.
+/// The latest deferred-op status line, for the UI to display.
 pub fn pump_status() -> String {
     pump_status_buf().lock().map(|s| s.clone()).unwrap_or_default()
 }
 
 /// Run on the GAME MAIN THREAD every frame (called from ui_tempo's TweenManager.Update hook).
-/// If an apply is queued, perform the actual send here — the only safe place for RequestBase.Send.
+/// Executes queued Save/Apply IL2CPP work safely on the main thread (never on the render thread).
 pub fn pump() {
     // Re-entrancy guard: apply_to_builder calls OnDeckChange → the view refresh may call back into
     // HasError (which also pumps). Don't recurse.
@@ -109,15 +114,26 @@ pub fn pump() {
     // UpdateView hook). Cheap: one pointer read when the team screen is open, a no-op otherwise.
     il2cpp_bridge::capture_from_vc();
 
-    let profile = match pending().lock() {
+    let op = match pending().lock() {
         Ok(mut g) => g.take(),
         Err(_) => return,
     };
-    let Some(profile) = profile else { return };
-    crate::crashlog::step("padder:pump:apply-to-builder");
-    let msg = match il2cpp_bridge::apply_to_builder(&profile) {
-        Ok(_) => format!("Loaded \"{}\" — press Confirm in-game.", profile.name),
-        Err(e) => format!("Apply failed: {e}"),
+    let Some(op) = op else { return };
+    let msg = match op {
+        PendingOp::SaveCurrent(name) => {
+            crate::crashlog::step("padder:pump:save-current");
+            match save_current_main(&name) {
+                Ok(saved) => format!("Saved current team as \"{saved}\"."),
+                Err(e) => format!("Save failed: {e}"),
+            }
+        }
+        PendingOp::Apply(idx) => {
+            crate::crashlog::step("padder:pump:apply-to-builder");
+            match apply_main(idx) {
+                Ok(name) => format!("Loaded \"{name}\" — press Confirm in-game."),
+                Err(e) => format!("Apply failed: {e}"),
+            }
+        }
     };
     if let Ok(mut s) = pump_status_buf().lock() {
         *s = msg;
@@ -162,8 +178,23 @@ pub fn count() -> usize {
     store().lock().map(|s| s.profiles.len()).unwrap_or(0)
 }
 
-/// Snapshot the current live team into a new profile. Returns Ok(name) or an error string.
+/// Queue snapshotting the current live team on the Unity main thread (`pump()`).
+/// Safe to call from the D3D11 render thread (never touches IL2CPP on the caller thread).
 pub fn save_current(name: &str) -> Result<String, String> {
+    {
+        let s = store().lock().map_err(|_| "lock")?;
+        if s.profiles.len() >= MAX_PROFILES {
+            return Err(format!("Max {MAX_PROFILES} profiles. Delete one first."));
+        }
+    }
+    *pending().lock().map_err(|_| "lock")? = Some(PendingOp::SaveCurrent(name.to_string()));
+    if let Ok(mut s) = pump_status_buf().lock() {
+        *s = "Saving…".into();
+    }
+    Ok(name.trim().to_string())
+}
+
+fn save_current_main(name: &str) -> Result<String, String> {
     let slots = il2cpp_bridge::snapshot_current_deck()?;
     if slots.is_empty() {
         return Err("Could not read the current team (are you in Team Trials?).".into());
@@ -234,8 +265,26 @@ pub fn missing_ids(idx: usize) -> Result<Vec<i32>, String> {
     il2cpp_bridge::filter_missing(&ids)
 }
 
-/// Apply a profile (the actual 1-click swap). Validates first; refuses on any missing id.
+/// Queue applying a profile on the Unity main thread (`pump()`).
+/// Safe to call from the D3D11 render thread: validation (`missing_ids`) + builder apply both run on main thread.
 pub fn apply(idx: usize) -> Result<(), String> {
+    if !edit_screen_open() {
+        return Err("Open the Team Trials team-edit screen first.".into());
+    }
+    {
+        let s = store().lock().map_err(|_| "lock")?;
+        if idx >= s.profiles.len() {
+            return Err("profile doesn't exist".into());
+        }
+    }
+    *pending().lock().map_err(|_| "lock")? = Some(PendingOp::Apply(idx));
+    if let Ok(mut s) = pump_status_buf().lock() {
+        *s = "Applying…".into();
+    }
+    Ok(())
+}
+
+fn apply_main(idx: usize) -> Result<String, String> {
     let missing = missing_ids(idx)?;
     if !missing.is_empty() {
         return Err(format!(
@@ -250,13 +299,8 @@ pub fn apply(idx: usize) -> Result<(), String> {
         let s = store().lock().map_err(|_| "lock")?;
         s.profiles.get(idx).cloned().ok_or("profile doesn't exist")?
     };
-    // Queue for the main-thread pump — driving the editor's builder must happen on the game main
-    // thread (the menu/apply click runs on the render thread).
-    *pending().lock().map_err(|_| "lock")? = Some(profile);
-    if let Ok(mut s) = pump_status_buf().lock() {
-        *s = "Applying…".into();
-    }
-    Ok(())
+    il2cpp_bridge::apply_to_builder(&profile)?;
+    Ok(profile.name)
 }
 
 fn uniquify(s: &Store, name: &str) -> String {
@@ -824,8 +868,8 @@ pub(crate) fn draw_panel(ui: &hudhook::imgui::Ui, w: f32) {
         if crate::overlay::btn_primary_sized(ui, "##ttsave", "Save current", ui.frame_height()) {
             let name = NEWBUF.with(|b| b.borrow().clone());
             match crate::padder::save_current(&name) {
-                Ok(saved) => {
-                    set_status(format!("Saved current team as \"{saved}\"."));
+                Ok(_) => {
+                    set_status(String::new());
                     NEWBUF.with(|b| b.borrow_mut().clear());
                 }
                 Err(e) => set_status(e),
@@ -844,11 +888,11 @@ pub(crate) fn draw_panel(ui: &hudhook::imgui::Ui, w: f32) {
             ui.text_colored(GOOD, &*st);
         }
     });
-    // deferred-apply result (sent from the main-thread pump)
+    // deferred-op result (sent from the main-thread pump)
     let ps = crate::padder::pump_status();
     if !ps.is_empty() {
         ui.dummy([0.0, 2.0]);
-        let col = if ps.starts_with("Apply failed") { WARN } else { GOOD };
+        let col = if ps.starts_with("Apply failed") || ps.starts_with("Save failed") { WARN } else { GOOD };
         ui.text_colored(col, &ps);
     }
 }

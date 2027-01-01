@@ -65,6 +65,14 @@ unsafe extern "C" fn update_hook(update_type: i32, mut dt: f32, mut idt: f32, mi
     // consolidated here: one detour, every pump. All pumps are idempotent/guarded and safe on the main
     // thread (the only place RequestBase.Send / SoftwareReset may run).
     let pump_t0 = std::time::Instant::now();
+    crate::crashlog::step("tween:perf-pump");
+    crate::seh::guard_void("fps::poll", crate::performance::fps::poll);
+    crate::seh::guard_void("graphics::poll", crate::performance::graphics::poll);
+    #[cfg(feature = "banner")]
+    {
+        crate::seh::guard_void("startup_probe::poll", crate::startup_probe::poll);
+        crate::seh::guard_void("bgm::poll", crate::bgm::poll);
+    }
     crate::crashlog::step("tween:hunter-pump");
     crate::seh::guard_void("hunter::frame_pump", crate::hunter::frame_pump); // opponent-hunter jittered auto-roll
     crate::crashlog::step("tween:padder-pump");

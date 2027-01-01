@@ -57,32 +57,37 @@ const O_SHOWDETAIL: usize = 0x50;
 // leak on top of it. DIALOG_OPEN mirrors `DialogManager.get_IsShowDialog()`, sampled on the main thread
 // by `poll()` (calling that il2cpp getter from the render thread would be a GC hazard).
 static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+static SHOW_DETAIL: AtomicBool = AtomicBool::new(false);
 static ISDLG_FN: AtomicUsize = AtomicUsize::new(0);
 static ISDLG_M: AtomicUsize = AtomicUsize::new(0);
 
 /// True while the Legacy Select MAIN view is the visible step and no picker/detail/dialog is on top.
+/// Render-thread safe: reads only atomics populated on the Unity main thread by `poll()`.
 pub fn active() -> bool {
-    let step = STEP.load(Ordering::Relaxed);
-    if step == 0 {
-        return false;
-    }
-    // Any dialog open (e.g. the candidate stat sheet) → hide the badges.
-    if DIALOG_OPEN.load(Ordering::Relaxed) {
-        return false;
-    }
-    // _showDetail (bool) @0x50 — inline picker overlay open → don't show.
-    let detail = unsafe { *((step + O_SHOWDETAIL) as *const u8) };
-    detail == 0
+    STEP.load(Ordering::Relaxed) != 0
+        && !DIALOG_OPEN.load(Ordering::Relaxed)
+        && !SHOW_DETAIL.load(Ordering::Relaxed)
 }
 
-/// Main-thread poll (driven by ui_tempo's single TweenManager.Update detour): refresh DIALOG_OPEN from the game's
-/// own `DialogManager.get_IsShowDialog()`. Only sampled while on Legacy Select (STEP set) — cheap and
-/// avoids calling the getter on unrelated screens / before DialogManager exists.
+/// Main-thread poll (driven by ui_tempo's single TweenManager.Update detour): refresh DIALOG_OPEN
+/// and SHOW_DETAIL safely on the Unity main thread after validating `STEP` liveness.
 pub fn poll() {
-    if STEP.load(Ordering::Relaxed) == 0 {
+    let step = STEP.load(Ordering::Relaxed);
+    if step == 0 {
         DIALOG_OPEN.store(false, Ordering::Relaxed);
+        SHOW_DETAIL.store(false, Ordering::Relaxed);
         return;
     }
+    if !unsafe { crate::ui_input::is_unity_alive(step as *mut c_void) } {
+        STEP.store(0, Ordering::Relaxed);
+        DIALOG_OPEN.store(false, Ordering::Relaxed);
+        SHOW_DETAIL.store(false, Ordering::Relaxed);
+        return;
+    }
+    // _showDetail (bool) @0x50 — sampled on the main thread under SEH protection in `ui_tempo`.
+    let detail = unsafe { *((step + O_SHOWDETAIL) as *const u8) };
+    SHOW_DETAIL.store(detail != 0, Ordering::Relaxed);
+
     let f = ISDLG_FN.load(Ordering::Relaxed);
     let m = ISDLG_M.load(Ordering::Relaxed);
     if f == 0 || m == 0 {

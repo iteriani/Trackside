@@ -39,11 +39,22 @@ extern "system" {
 }
 
 static BREADCRUMB: AtomicU32 = AtomicU32::new(0);
+static BREADCRUMB_TID: AtomicU32 = AtomicU32::new(0);
 
-/// Stamp the current execution point (called on entry to risky hooks). Cheap relaxed store.
+/// Stamp the current execution point (called on entry to risky hooks). Records the stamping
+/// thread's TID so crashes on unrelated worker threads are never misattributed to another thread's hook.
 #[inline]
 pub fn crumb(code: u32) {
-    BREADCRUMB.store(code, Ordering::Relaxed);
+    if code == 0 {
+        BREADCRUMB.store(0, Ordering::Relaxed);
+        BREADCRUMB_TID.store(0, Ordering::Relaxed);
+    } else {
+        BREADCRUMB_TID.store(
+            unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+            Ordering::Relaxed,
+        );
+        BREADCRUMB.store(code, Ordering::Relaxed);
+    }
 }
 
 // ── granular string breadcrumb ──────────────────────────────────────────────────
@@ -728,7 +739,16 @@ unsafe extern "system" fn handler(info: *const ExceptionPointers) -> i32 {
     let code = (*rec).code;
     let addr = (*rec).address as usize;
     let (module, off) = module_for(addr);
-    let bc = BREADCRUMB.load(Ordering::Relaxed);
+    let cur_tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+    let bc_raw = BREADCRUMB.load(Ordering::Relaxed);
+    let bc_tid = BREADCRUMB_TID.load(Ordering::Relaxed);
+    let (bc, hook_note) = if bc_raw != 0 && (bc_tid == 0 || bc_tid == cur_tid) {
+        (bc_raw, crumb_name(bc_raw).to_string())
+    } else if bc_raw != 0 {
+        (0, format!("none (other tid {bc_tid} in [{bc_raw}] {})", crumb_name(bc_raw)))
+    } else {
+        (0, crumb_name(0).to_string())
+    };
     // granular string step (if any hook stamped one)
     let cp = CRUMB_PTR.load(Ordering::Relaxed);
     let cl = CRUMB_LEN.load(Ordering::Relaxed);
@@ -759,8 +779,7 @@ unsafe extern "system" fn handler(info: *const ExceptionPointers) -> i32 {
     // is held, unwinding here DEADLOCKS, and doing it first would trade every crash record we
     // currently get for a hang with no log at all. The stack is a bonus; the record is not.
     write_crash(&format!(
-        "\n=== CRASH ===\n  code   : 0x{code:08x}\n  at     : 0x{addr:016x}  ({module} + 0x{off:x})\n  hook   : [{bc}] {}\n  step   : {step_str}{extra}",
-        crumb_name(bc)
+        "\n=== CRASH ===\n  code   : 0x{code:08x}\n  tid    : {cur_tid}\n  at     : 0x{addr:016x}  ({module} + 0x{off:x})\n  hook   : [{bc}] {hook_note}\n  step   : {step_str}{extra}",
     ));
 
     // Who jumped here? For a corrupted trampoline the faulting address is meaningless garbage and

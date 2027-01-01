@@ -17,7 +17,7 @@
 use core::ffi::c_void;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -65,10 +65,11 @@ fn active() -> bool {
 }
 
 // Worker: 0 = response (prefix + encrypt + body/key/iv), 3 = request (verbatim type-3 packet).
-static TX: OnceLock<Sender<(u8, Vec<u8>)>> = OnceLock::new();
-fn tx() -> &'static Sender<(u8, Vec<u8>)> {
+// Bounded to 256 messages so slow chunked UDP sends can never leak unbounded RAM.
+static TX: OnceLock<SyncSender<(u8, Vec<u8>)>> = OnceLock::new();
+fn tx() -> &'static SyncSender<(u8, Vec<u8>)> {
     TX.get_or_init(|| {
-        let (tx, rx) = channel::<(u8, Vec<u8>)>();
+        let (tx, rx) = sync_channel::<(u8, Vec<u8>)>(256);
         std::thread::spawn(move || {
             let sock = UdpSocket::bind("0.0.0.0:0").ok();
             blog(&format!("worker started, socket bound = {}", sock.is_some()));
@@ -92,7 +93,7 @@ pub fn send_response(plain: &[u8]) {
     if !active() || plain.is_empty() || plain.len() > 50 * 1024 * 1024 {
         return;
     }
-    let _ = tx().send((0, plain.to_vec()));
+    let _ = tx().try_send((0, plain.to_vec()));
 }
 
 /// Feed the raw request bytes (the buffer written into the game's AES CryptoStream). Non-blocking.
@@ -100,7 +101,7 @@ pub fn send_request(plain: &[u8]) {
     if !active() || plain.is_empty() || plain.len() > 65535 {
         return;
     }
-    let _ = tx().send((3, plain.to_vec()));
+    let _ = tx().try_send((3, plain.to_vec()));
 }
 
 /// type-3 request packet: `[3, len_hi, len_lo, ...plain]` — sent verbatim (CarrotBlender-identical).
@@ -195,18 +196,21 @@ unsafe extern "C" fn on_write(
     // Forward the whole buffer (CarrotBlender ignores offset/count too). Capturing here means the
     // type-3 payload includes the game's 4-byte length header — the same bytes CarrotBlender sends.
     if !buffer.is_null() {
-        let len = h::array_len(buffer as *mut h::RawObject);
-        if len > 0 && len <= 65535 {
-            let data = (buffer as *mut u8).add(0x20);
-            let slice = std::slice::from_raw_parts(data, len);
-            send_request(slice);
-            // Independent/Idle Training Career setups (carry `training_policy_param_rate_set_id`).
-            // Cheap content check; only writes on an actual idle start (rare).
-            crate::jp_idle::note_request(slice);
-            crate::plugin_api::dispatch_request(slice);
-            // Native Sweepy Advisor — non-blocking request delta capture.
-            crate::sweepy::note_request(slice);
-        }
+        let buf_addr = buffer as usize;
+        crate::seh::guard_void("uma_bridge::on_write", move || {
+            let len = h::array_len(buf_addr as *mut h::RawObject);
+            if len > 0 && len <= 65535 {
+                let data = (buf_addr as *mut u8).add(0x20);
+                let slice = std::slice::from_raw_parts(data, len);
+                send_request(slice);
+                // Independent/Idle Training Career setups (carry `training_policy_param_rate_set_id`).
+                // Cheap content check; only writes on an actual idle start (rare).
+                crate::jp_idle::note_request(slice);
+                crate::plugin_api::dispatch_request(slice);
+                // Native Sweepy Advisor — non-blocking request delta capture.
+                crate::sweepy::note_request(slice);
+            }
+        });
     }
     let t = WRITE_ORIG.load(Ordering::Relaxed);
     if t != 0 {

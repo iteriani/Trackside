@@ -66,6 +66,13 @@ static SAVED_VOICE: [AtomicU32; 4] = [
     AtomicU32::new(0x3f80_0000), AtomicU32::new(0x3f80_0000),
 ];
 static VOICE_SAVED: AtomicBool = AtomicBool::new(false);
+// Main-thread command queue: callers on the D3D11 render thread set these atomics and `poll()`
+// executes the actual IL2CPP AudioManager / `il2cpp::new_string` calls safely on the Unity main thread.
+static REQ_MUTE_BGM: AtomicBool = AtomicBool::new(false);
+static REQ_FORCE_MUTE: AtomicBool = AtomicBool::new(false);
+static REQ_RESTORE_BGM: AtomicBool = AtomicBool::new(false);
+static REQ_MUTE_VOICE: AtomicBool = AtomicBool::new(false);
+static REQ_RESTORE_VOICE: AtomicBool = AtomicBool::new(false);
 
 /// Low-level: SetBusVolume(this, busName, vol). The 2-arg overload is instance on the singleton
 /// (same calling shape as SetBgmVolume). Safe string+float call — no object deref.
@@ -113,17 +120,17 @@ fn get_bus(inst: *mut c_void, name: &str) -> f32 {
 /// call — the game re-asserts bus volumes and the CRI title voice cue can start/re-trigger after
 /// the first frame, so muting once is not enough (re-issuing the calls each frame at the title
 /// is cheap and is what actually keeps it silent).
+/// Queue voice/bus mute for the Unity main thread (`poll()`). Safe to call from the render thread.
 pub fn mute_voice() {
+    REQ_RESTORE_VOICE.store(false, Ordering::Relaxed);
+    REQ_MUTE_VOICE.store(true, Ordering::Release);
+}
+
+fn mute_voice_main() {
     let inst = instance();
     if inst.is_null() {
         return;
     }
-    // Save each bus's REAL prior volume + zero the buses ONCE. `set_bus`/`get_bus` allocate a
-    // managed string (`il2cpp::new_string`) every call — doing that 60x/s from the render thread
-    // is what tripped the GC "collect from unknown thread" crash. So the bus mute is one-shot;
-    // VOICE_SAVED doubles as the "was saved" flag (cleared in restore_voice). The Master/Voice/SE
-    // buses are not re-asserted by the game, so once is enough (the title BGM volume IS re-forced
-    // every frame, but that's `force_mute`, which takes a float and never allocates).
     if !VOICE_SAVED.swap(true, Ordering::Relaxed) {
         for (i, name) in INTRO_MUTE_BUSES.iter().enumerate() {
             let cur = get_bus(inst, name);
@@ -134,10 +141,6 @@ pub fn mute_voice() {
         }
         log("[bgm] intro buses muted");
     }
-    // Re-kill the CRI title voice cue on a throttle (~7x/s). StopVoiceAll(float)/
-    // SetVoiceUnavailable(bool) use cached method pointers and do NOT allocate managed memory, but
-    // we still keep render-thread IL2CPP traffic minimal to stay clear of the GC race. The cue
-    // never restarts faster than this, so the voice stays silent.
     if VOICE_TICK.fetch_add(1, Ordering::Relaxed) % 8 == 0 {
         call_f32(inst, &STOP_VOICE_ALL, 0.0);
         call_bool(inst, &SET_VOICE_UNAVAIL, true);
@@ -175,7 +178,13 @@ fn call_bool(inst: *mut c_void, slot: &AtomicUsize, v: bool) {
 /// Restore every intro-muted bus to its pre-mute volume when leaving the title. A bus the user
 /// had legitimately muted (read 0 at mute time) was stored as 0, so it stays muted — we never
 /// force-unmute a bus the user chose to silence.
+/// Queue restoring intro-muted buses for the Unity main thread (`poll()`). Safe from render thread.
 pub fn restore_voice() {
+    REQ_MUTE_VOICE.store(false, Ordering::Relaxed);
+    REQ_RESTORE_VOICE.store(true, Ordering::Release);
+}
+
+fn restore_voice_main() {
     // Only restore if we actually muted this visit (clears the flag for the next title entry).
     if !VOICE_SAVED.swap(false, Ordering::Relaxed) {
         return;
@@ -206,7 +215,13 @@ fn instance() -> *mut c_void {
     f(m)
 }
 
+/// Queue BGM mute for the Unity main thread (`poll()`). Safe from render thread.
 pub fn mute() {
+    REQ_RESTORE_BGM.store(false, Ordering::Relaxed);
+    REQ_MUTE_BGM.store(true, Ordering::Release);
+}
+
+fn mute_main() {
     if !RESOLVED.load(Ordering::Relaxed) {
         return;
     }
@@ -214,9 +229,6 @@ pub fn mute() {
     if inst.is_null() {
         return;
     }
-    // Save the REAL current BGM volume (even if it's already 0 — the user may have muted BGM
-    // themselves; force-unmuting them on restore would be wrong). BGM_SAVED records that we have
-    // a genuine read so restore() knows it's safe to apply.
     let gvm = GET_VOL.load(Ordering::Relaxed) as *const c_void;
     if !gvm.is_null() {
         let gp = il2cpp::method_pointer(gvm as il2cpp::Method);
@@ -231,9 +243,12 @@ pub fn mute() {
     log("[bgm] muted");
 }
 
-/// Force the BGM volume to 0 with no logging and no save — called every frame while at the
-/// title so the game's PlayBgm volume reset can't bring the original track back.
+/// Queue BGM force-mute for the Unity main thread (`poll()`). Safe from render thread.
 pub fn force_mute() {
+    REQ_FORCE_MUTE.store(true, Ordering::Release);
+}
+
+fn force_mute_main() {
     if !RESOLVED.load(Ordering::Relaxed) {
         return;
     }
@@ -243,12 +258,17 @@ pub fn force_mute() {
     }
 }
 
+/// Queue BGM restore for the Unity main thread (`poll()`). Safe from render thread.
 pub fn restore() {
+    REQ_MUTE_BGM.store(false, Ordering::Relaxed);
+    REQ_FORCE_MUTE.store(false, Ordering::Relaxed);
+    REQ_RESTORE_BGM.store(true, Ordering::Release);
+}
+
+fn restore_main() {
     if !RESOLVED.load(Ordering::Relaxed) {
         return;
     }
-    // Nothing genuine was saved (mute() never read a real value) → don't apply the 1.0 default,
-    // which could force-unmute a BGM the user had silenced.
     if !BGM_SAVED.swap(false, Ordering::Relaxed) {
         return;
     }
@@ -259,6 +279,28 @@ pub fn restore() {
     let v = f32::from_bits(SAVED.load(Ordering::Relaxed));
     set_volume(inst, v);
     log(&format!("[bgm] restored to {v}"));
+}
+
+/// Execute queued AudioManager calls safely on the Unity main thread (`ui_tempo::update_hook`).
+pub fn poll() {
+    if !RESOLVED.load(Ordering::Relaxed) {
+        return;
+    }
+    if REQ_RESTORE_VOICE.swap(false, Ordering::AcqRel) {
+        restore_voice_main();
+    } else if REQ_MUTE_VOICE.swap(false, Ordering::AcqRel) {
+        mute_voice_main();
+    }
+    if REQ_RESTORE_BGM.swap(false, Ordering::AcqRel) {
+        restore_main();
+    } else {
+        if REQ_MUTE_BGM.swap(false, Ordering::AcqRel) {
+            mute_main();
+        }
+        if REQ_FORCE_MUTE.swap(false, Ordering::AcqRel) {
+            force_mute_main();
+        }
+    }
 }
 
 fn set_volume(inst: *mut c_void, vol: f32) {

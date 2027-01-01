@@ -54,6 +54,8 @@ static QS_ANTIALIAS: AtomicUsize = AtomicUsize::new(0); // set_antiAliasing(int)
 static QS_SHADOWS: AtomicUsize = AtomicUsize::new(0); // set_shadows(int) ShadowQuality
 static QS_TEXLIMIT: AtomicUsize = AtomicUsize::new(0); // set_masterTextureLimit(int)
 static QS_PIXELLIGHTS: AtomicUsize = AtomicUsize::new(0); // set_pixelLightCount(int)
+/// Pending MSAA value queued from UI/render thread (`-1` = none). Applied on Unity main thread in `poll()`.
+static PENDING_AA: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 fn log(msg: &str) {
     crate::tools::log(msg);
@@ -70,13 +72,21 @@ pub fn set_extras_enabled(on: bool) {
 pub fn antialiasing() -> i32 {
     AA.load(Ordering::Relaxed)
 }
-/// Force MSAA. 0 = off (game decides), 2/4/8 = sample count. Applies now (the game's next
-/// quality pass re-asserts it via the hook, so it sticks).
+/// Force MSAA. 0 = off, 2/4/8 = sample count. Queued for the Unity main thread (`poll()`) so the
+/// D3D11 render thread never calls main-thread-only `QualitySettings::set_antiAliasing` directly,
+/// and applies `0` cleanly when turning AA back off.
 pub fn set_antialiasing(samples: i32) {
-    AA.store(samples, Ordering::Relaxed);
-    unsafe {
-        if samples > 0 {
-            set_i32(&QS_ANTIALIAS, samples);
+    let v = samples.max(0);
+    AA.store(v, Ordering::Relaxed);
+    PENDING_AA.store(v, Ordering::Release);
+}
+
+/// Apply any queued `QualitySettings` update safely on the Unity main thread (called from `ui_tempo::update_hook`).
+pub fn poll() {
+    let pending = PENDING_AA.swap(-1, Ordering::AcqRel);
+    if pending >= 0 {
+        unsafe {
+            set_i32(&QS_ANTIALIAS, pending);
         }
     }
 }
@@ -136,7 +146,14 @@ unsafe fn apply_extras() {
 
 // ApplyGraphicsQuality(this, quality: i32, force: bool, MethodInfo*)
 unsafe extern "C" fn on_apply_quality(this: *mut c_void, quality: i32, force: bool, method: *mut c_void) {
+    struct CrumbGuard;
+    impl Drop for CrumbGuard {
+        fn drop(&mut self) {
+            crate::crashlog::crumb(0);
+        }
+    }
     crate::crashlog::crumb(21);
+    let _crumb = CrumbGuard;
     let t = TR_AGQ.load(Ordering::Relaxed);
     if t == 0 {
         return;

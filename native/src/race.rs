@@ -287,7 +287,11 @@ unsafe extern "C" fn on_frame(reader: *mut c_void, horse_idx: i32, m: *mut c_voi
     } else {
         std::ptr::null_mut()
     };
-    if retval.is_null() {
+    if retval.is_null() || reader.is_null() {
+        return retval;
+    }
+    let k_reader = K_READER.load(Ordering::Relaxed) as il2cpp::Class;
+    if !k_reader.is_null() && !il2cpp::object_is(reader, k_reader) {
         return retval;
     }
     let idx = horse_idx as i64;
@@ -357,6 +361,13 @@ fn reset_for_import() {
 // latter isn't even instantiated for a skipped career race).
 unsafe extern "C" fn on_post(reader: *mut c_void, m: *mut c_void) {
     call_void(&TR_POST, reader, m);
+    if reader.is_null() {
+        return;
+    }
+    let k_reader = K_READER.load(Ordering::Relaxed) as il2cpp::Class;
+    if !k_reader.is_null() && !il2cpp::object_is(reader, k_reader) {
+        return;
+    }
     let sim = ((reader as usize + 0x10) as *const usize).read_unaligned() as *mut c_void;
     if !sim.is_null() {
         let horse_count = ((sim as usize + 0x30) as *const i32).read_unaligned() as i64;
