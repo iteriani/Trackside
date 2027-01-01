@@ -2216,19 +2216,33 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
             let deck_events = cat.collect_deck_events(snap.telemetry.card_id, &snap.telemetry.support_card_ids);
 
             ui.text_colored(GOLD, "Target Skills (priority order):");
-            ui.same_line();
-            if ui.small_button("+ Front Runner Velocity##ts_add_fr_vel") {
-                update_config(
-                    |c| {
-                        for &sid in crate::sweepy::FRONT_RUNNER_VELOCITY_TARGET_SKILLS {
-                            if !c.parent_config.target_skills.contains(&sid) {
-                                c.parent_config.target_skills.push(sid);
+            ui.text_colored(DIM, "Add style velocity:");
+            for (lbl, id, list) in [
+                ("Front", "fr", crate::sweepy::FRONT_RUNNER_VELOCITY_TARGET_SKILLS),
+                ("Pace", "pc", crate::sweepy::PACE_CHASER_VELOCITY_TARGET_SKILLS),
+                ("Late", "ls", crate::sweepy::LATE_SURGER_VELOCITY_TARGET_SKILLS),
+                ("End", "ec", crate::sweepy::END_CLOSER_VELOCITY_TARGET_SKILLS),
+            ] {
+                ui.same_line();
+                if ui.small_button(&format!("+{lbl}##ts_add_{id}_vel")) {
+                    update_config(
+                        |c| {
+                            for &sid in list {
+                                if !c.parent_config.target_skills.contains(&sid) {
+                                    c.parent_config.target_skills.push(sid);
+                                }
                             }
-                        }
-                    },
-                    true,
-                    false,
-                );
+                        },
+                        true,
+                        false,
+                    );
+                }
+            }
+            if !cfg.parent_config.target_skills.is_empty() {
+                ui.same_line();
+                if ui.small_button("Clear##ts_clear_all") {
+                    update_config(|c| c.parent_config.target_skills.clear(), true, false);
+                }
             }
             if sweepy_toggle_row(
                 ui,

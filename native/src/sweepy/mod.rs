@@ -43,22 +43,93 @@ pub const PARENT_MAX_TARGET_SKILLS: usize = 64;
 pub const PARENT_MAX_EVENT_LOCKS: usize = 256;
 pub const PARENT_MAX_CUSTOM_PRESETS: usize = 32;
 
-/// Curated Front Runner-only velocity skills + approved universal mid-race velocity skills
-/// (Ramp Up / It's On!, Slipstream, Playtime's Over!, Tail Held High) for one-click Target Skills setup.
+/// Curated Front Runner-only velocity skills + universal mid-race velocity skills
+/// (It's On! / Ramp Up, Slipstream, Playtime's Over!, Tail Held High).
 pub const FRONT_RUNNER_VELOCITY_TARGET_SKILLS: &[i64] = &[
-    200541, // Escape Artist (FR gold velocity)
-    200542, // Fast-Paced (FR white velocity)
+    200541, // Escape Artist
+    200542, // Fast-Paced
     201251, // Front Runner Corners ◎
     201252, // Front Runner Corners ○
     201241, // Front Runner Straightaways ◎
     201242, // Front Runner Straightaways ○
-    201271, // Top Runner (FR gold velocity)
-    201272, // Leader's Pride (FR white velocity)
-    202391, // Givin' It 1000% (FR gold velocity)
-    202392, // Mad Dash (FR white velocity)
-    202461, // Can't Even Catch My Shadow (FR gold velocity)
-    202462, // Firm Resolve (FR white velocity)
-    200461, // It's On! (Ramp Up gold)
+    201271, // Top Runner
+    201272, // Leader's Pride
+    202391, // Givin' It 1000%
+    202392, // Mad Dash
+    202461, // Can't Even Catch My Shadow
+    202462, // Firm Resolve
+    200461, // It's On!
+    200462, // Ramp Up
+    201651, // Slipstream
+    201661, // Playtime's Over!
+    201611, // Tail Held High
+];
+
+/// Curated Pace Chaser-only velocity skills + universal velocity skills.
+pub const PACE_CHASER_VELOCITY_TARGET_SKILLS: &[i64] = &[
+    200581, // Speed Star
+    200582, // Prepared to Pass
+    201321, // Pace Chaser Corners ◎
+    201322, // Pace Chaser Corners ○
+    201311, // Pace Chaser Straightaways ◎
+    201312, // Pace Chaser Straightaways ○
+    202371, // Unstoppable
+    202372, // On the Attack
+    202411, // Ambitious Breeze
+    202412, // Aspire
+    202431, // Solid Strike
+    202432, // Steady Gait
+    202471, // Hot Pursuit
+    202472, // Latch On
+    200461, // It's On!
+    200462, // Ramp Up
+    201651, // Slipstream
+    201661, // Playtime's Over!
+    201611, // Tail Held High
+];
+
+/// Curated Late Surger-only velocity skills + universal velocity skills.
+pub const LATE_SURGER_VELOCITY_TARGET_SKILLS: &[i64] = &[
+    200591, // Fast & Furious
+    200592, // Position Pilfer
+    200611, // Rising Dragon
+    200612, // Outer Swell
+    201391, // Late Surger Corners ◎
+    201392, // Late Surger Corners ○
+    201383, // Sharp Streak
+    201381, // Late Surger Straightaways ◎
+    201382, // Late Surger Straightaways ○
+    201411, // 15,000,000 CC
+    201412, // 1,500,000 CC
+    202121, // Dauntless
+    202122, // Fearless
+    202151, // Keep Going!
+    202152, // Full Throttle
+    202451, // Top Gear
+    202452, // Pedal to the Metal
+    202471, // Hot Pursuit
+    202472, // Latch On
+    200461, // It's On!
+    200462, // Ramp Up
+    201651, // Slipstream
+    201661, // Playtime's Over!
+    201611, // Tail Held High
+];
+
+/// Curated End Closer-only velocity skills + universal velocity skills.
+pub const END_CLOSER_VELOCITY_TARGET_SKILLS: &[i64] = &[
+    200631, // Sturm und Drang
+    200632, // Masterful Gambit
+    201461, // End Closer Corners ◎
+    201462, // End Closer Corners ○
+    201453, // Moonlit Flash
+    201451, // End Closer Straightaways ◎
+    201452, // End Closer Straightaways ○
+    202021, // Daring Strike
+    202022, // Early Start
+    202381, // Breakin' Ahead
+    202382, // Breakin' Out
+    200461, // It's On!
     200462, // Ramp Up
     201651, // Slipstream
     201661, // Playtime's Over!
@@ -5422,5 +5493,21 @@ mod tests {
             }
         });
         assert!(plan_parent_target_skills(&st_unhinted, &targets, 0).is_none());
+
+        // 5) Every ID in all 4 style velocity presets must exist in the embedded skill catalog.
+        let cat = catalog();
+        for preset in [
+            FRONT_RUNNER_VELOCITY_TARGET_SKILLS,
+            PACE_CHASER_VELOCITY_TARGET_SKILLS,
+            LATE_SURGER_VELOCITY_TARGET_SKILLS,
+            END_CLOSER_VELOCITY_TARGET_SKILLS,
+        ] {
+            for &sid in preset {
+                let e = cat
+                    .skill_entry(sid as i32)
+                    .unwrap_or_else(|| panic!("missing skill_entry for {sid}"));
+                assert!(e.tier > 0 && e.base_cost > 0, "invalid preset skill {sid}");
+            }
+        }
     }
 }
