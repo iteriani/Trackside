@@ -129,6 +129,12 @@ pub fn on_learn_screen() -> bool {
     INSTANCE.load(Ordering::Relaxed) != 0 && !offered_skill_ids().is_empty()
 }
 
+/// True when `SingleModeSkillLearningViewController.Setup` and `PlayOutView` detours are active,
+/// making `on_learn_screen()` authoritative even while Unity animates/pools a closing skill view.
+pub fn lifecycle_hooks_installed() -> bool {
+    SETUP_TRAMP.load(Ordering::Relaxed) != 0 && OUT_TRAMP.load(Ordering::Relaxed) != 0
+}
+
 /// Live `(skill_id, next_tier_cost)` pairs captured on the Skill Learning screen.
 static OFFERED_COSTS: OnceLock<Mutex<Vec<(i32, i32)>>> = OnceLock::new();
 static DECIDE_REQUESTED: AtomicBool = AtomicBool::new(false);

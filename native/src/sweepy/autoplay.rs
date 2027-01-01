@@ -1131,6 +1131,18 @@ pub(crate) fn detect_danger_button_reason(
     None
 }
 
+/// Returns true when button-path matching for `SingleModeSkillLearningView` should be suppressed:
+/// either autoplay explicitly permits the skill screen (auto skill-buy active), or `skill_buyer`'s
+/// `Setup`/`PlayOutView` lifecycle hooks are installed and confirm the skill screen is already
+/// closed (filtering out teardown/pooled ghost buttons that fire during the next view transition).
+pub(crate) fn should_ignore_skill_button_path(
+    allow_skill_screen: bool,
+    lifecycle_hooks_installed: bool,
+    on_learn_screen: bool,
+) -> bool {
+    allow_skill_screen || (lifecycle_hooks_installed && !on_learn_screen)
+}
+
 fn check_danger_screens_scoped(
     live_btns: &[LiveBtn],
     pend: Option<&PendingAdvice>,
@@ -1139,12 +1151,18 @@ fn check_danger_screens_scoped(
     allow_retire_dialog: bool,
 ) -> Option<String> {
     // 1) Check live play-pane button paths for critical modals/screens (zero heap allocations!)
+    let ignore_skill_btn_path = should_ignore_skill_button_path(
+        allow_skill_screen,
+        crate::skill_buyer::lifecycle_hooks_installed(),
+        crate::skill_buyer::on_learn_screen(),
+    );
     let mut has_continue_btn = false;
     let mut has_next_btn = false;
     for b in live_btns {
         if let Some(reason) =
-            detect_danger_button_reason(&b.path, allow_skill_screen, allow_retire_dialog)
+            detect_danger_button_reason(&b.path, ignore_skill_btn_path, allow_retire_dialog)
         {
+            alog(&format!("danger button triggered '{reason}': {}", b.path));
             return Some(reason.into());
         }
         if b.name == "ContinueButton" {
@@ -1286,6 +1304,9 @@ unsafe fn step_loop_task(task: &mut LoopTask, btns: &[LiveBtn]) -> bool {
                     "Ramonu auto-buy finished ({n} skill(s)) — resuming career"
                 ));
                 *task = LoopTask::None;
+                if let Ok(mut g) = driver().lock() {
+                    g.clear_button_caches();
+                }
                 set_status("Ramonu skills bought — resuming career");
             }
             true
@@ -1320,6 +1341,9 @@ unsafe fn step_loop_task(task: &mut LoopTask, btns: &[LiveBtn]) -> bool {
                     "Pre-Long auto-buy finished ({lbl}: {n} tier(s)) — entering race"
                 ));
                 *task = LoopTask::None;
+                if let Ok(mut g) = driver().lock() {
+                    g.clear_button_caches();
+                }
                 set_status(format!("{lbl} bought — entering race"));
             }
             true
@@ -4716,5 +4740,18 @@ mod tests {
             "State A",
             "State B"
         ));
+    }
+
+    #[test]
+    fn skill_button_ghosts_ignored_when_lifecycle_hooks_confirm_screen_closed() {
+        // Auto skill-buy active: always allowed.
+        assert!(should_ignore_skill_button_path(true, true, true));
+        assert!(should_ignore_skill_button_path(true, false, false));
+        // Lifecycle hooks installed & PlayOutView already closed the learn screen: ignore teardown ghost!
+        assert!(should_ignore_skill_button_path(false, true, false));
+        // User manually opened Skill Learning screen: hooks report on_learn_screen=true -> must pause!
+        assert!(!should_ignore_skill_button_path(false, true, true));
+        // Hooks unavailable: fall back safely to button-path check.
+        assert!(!should_ignore_skill_button_path(false, false, false));
     }
 }
