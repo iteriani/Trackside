@@ -2247,7 +2247,7 @@ pub(crate) fn draw_menu_panel(ui: &Ui, w: f32) {
             if sweepy_toggle_row(
                 ui,
                 "##sw_buy_targets",
-                "Auto-buy Target Skills immediately when hinted",
+                "Auto-buy Target Skills after each Inspiration (T31 / T55)",
                 cfg.parent_config.auto_buy_target_skills,
                 w,
             ) {

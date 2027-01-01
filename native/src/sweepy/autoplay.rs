@@ -1614,8 +1614,14 @@ unsafe fn step_skill_buy_subflow(
                 return false;
             }
             let picks: Vec<i32> = if let Some(targets) = explicit_picks {
-                let offered = crate::skill_buyer::offered_skill_ids();
-                let offered_groups: HashSet<i32> = offered
+                // Only consider live shop items that still have a valid purchasable SP cost
+                // (already-learned rows have no numeric cost / `i32::MAX`!).
+                let buyable: HashSet<i32> = costs
+                    .iter()
+                    .filter(|&&(_, c)| c > 0 && c < i32::MAX)
+                    .map(|&(id, _)| id)
+                    .collect();
+                let buyable_groups: HashSet<i32> = buyable
                     .iter()
                     .filter_map(|&id| crate::skill_advisor::group_of(id))
                     .collect();
@@ -1623,9 +1629,9 @@ unsafe fn step_skill_buy_subflow(
                     .iter()
                     .copied()
                     .filter(|sid| {
-                        offered.contains(sid)
+                        buyable.contains(sid)
                             || crate::skill_advisor::group_of(*sid)
-                                .map(|gid| offered_groups.contains(&gid))
+                                .map(|gid| buyable_groups.contains(&gid))
                                 .unwrap_or(false)
                     })
                     .collect()

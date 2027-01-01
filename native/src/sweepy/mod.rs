@@ -196,8 +196,8 @@ pub struct ParentConfig {
     /// (200352) — from the Skills screen right before entering a Long race (>= 2500m, e.g. Kikuka Sho,
     /// Tenno Sho Spring, Arima Kinen).
     pub auto_buy_pre_long_recovery: bool,
-    /// In Parent Farmer mode, immediately open the Skills screen and auto-buy any skill in
-    /// `target_skills` as soon as it is hinted and affordable (including prerequisites).
+    /// In Parent Farmer mode, auto-buy hinted & affordable skills in `target_skills` once after
+    /// each Inspiration (1st Inspiration T31+, 2nd Inspiration T55+), including prerequisite tiers.
     pub auto_buy_target_skills: bool,
 }
 
@@ -3591,7 +3591,7 @@ fn run_decide_worker(
             maybe_trigger_pre_long_recovery_buy(&state_snapshot, turn, *pid, op, &cfg_now);
         }
     }
-    maybe_trigger_parent_target_skills_buy(&state_snapshot, turn, &cfg_now);
+    maybe_trigger_parent_target_skills_buy(&state_snapshot, turn, &adv.action, &cfg_now);
     let meta = if let Some(ref ld) = local_decision {
         let src = if was_override {
             "Strategy Coach Override".to_string()
@@ -3763,7 +3763,12 @@ fn maybe_trigger_pre_long_recovery_buy(
         .get("chara_info")
         .map(|c| j_i64(c.get("playing_state")))
         .unwrap_or(0);
-    if playing_state != 1 {
+    let has_event = state
+        .get("unchecked_event_array")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if playing_state != 1 || has_event {
         return;
     }
     let info = catalog().race_info(program_id);
@@ -3824,6 +3829,10 @@ pub(crate) fn plan_parent_target_skills(
                         .entry(e.group_id)
                         .and_modify(|m| *m = (*m).max(e.tier))
                         .or_insert(e.tier);
+                } else if let Some(gid) = crate::skill_advisor::group_of(sid) {
+                    // Gold/evolved tier-3+ skills absent from sweepy_skill_catalog.json (e.g.
+                    // 201253 above Front Runner Corners ◎) supersede all lower tiers of that group.
+                    owned_max_tier.insert(gid, i32::MAX);
                 }
             }
         }
@@ -3927,22 +3936,74 @@ pub(crate) fn plan_parent_target_skills(
     Some((picks, summary))
 }
 
-static LAST_TARGET_SKILL_BUY: OnceLock<Mutex<(i64, i64, Vec<i32>)>> = OnceLock::new();
+/// Return which post-Inspiration Target Skills buy stage applies on `turn`:
+/// - `0`: before 1st Inspiration (`turn < 31`) -> do not buy yet
+/// - `1`: after 1st Inspiration (`31..=54`) -> buy once
+/// - `2`: after 2nd Inspiration (`turn >= 55`) -> buy once
+pub(crate) fn post_inspiration_buy_stage(turn: i64) -> u8 {
+    if turn >= 55 {
+        2
+    } else if turn >= 31 {
+        1
+    } else {
+        0
+    }
+}
 
-fn maybe_trigger_parent_target_skills_buy(state: &J, turn: i64, cfg: &SweepyConfig) {
+/// True only when the advice action is a clean Career Home screen action (never mid-event or mid-race).
+pub(crate) fn is_clean_home_action(action: &AdviceAction) -> bool {
+    match action {
+        AdviceAction::Training { .. }
+        | AdviceAction::Rest { .. }
+        | AdviceAction::Outing { .. }
+        | AdviceAction::Infirmary
+        | AdviceAction::Wisdom => true,
+        AdviceAction::Race { phase, .. } => phase == "entry",
+        _ => false,
+    }
+}
+
+static LAST_TARGET_SKILL_STAGE: OnceLock<Mutex<(i64, u8)>> = OnceLock::new();
+
+fn maybe_trigger_parent_target_skills_buy(
+    state: &J,
+    turn: i64,
+    action: &AdviceAction,
+    cfg: &SweepyConfig,
+) {
     if cfg.mode != "parent_farmer"
         || !cfg.parent_config.auto_buy_target_skills
         || cfg.parent_config.target_skills.is_empty()
         || !autoplay::is_enabled()
         || autoplay::has_active_loop_task()
+        || !is_clean_home_action(action)
     {
+        return;
+    }
+    let stage = post_inspiration_buy_stage(turn);
+    if stage == 0 {
         return;
     }
     let Some(ci) = state.get("chara_info") else {
         return;
     };
-    if j_i64(ci.get("playing_state")) != 1 {
+    let has_event = state
+        .get("unchecked_event_array")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if j_i64(ci.get("playing_state")) != 1 || has_event {
         return;
+    }
+    let sm_cid = j_i64(ci.get("single_mode_chara_id"));
+    {
+        let g = LAST_TARGET_SKILL_STAGE
+            .get_or_init(|| Mutex::new((0, 0)))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.0 == sm_cid && g.1 >= stage {
+            return;
+        }
     }
     // Keep a small SP buffer right before Kikuka Sho (T44) / Tenno Sho Spring (T56) if
     // Pre-Long Recovery is enabled and we haven't bought Corner Recovery / Maestro yet.
@@ -3966,23 +4027,27 @@ fn maybe_trigger_parent_target_skills_buy(state: &J, turn: i64, cfg: &SweepyConf
     } else {
         0
     };
+    // Mark this Inspiration stage done even if 0 skills are eligible right now, so we only
+    // attempt once after 1st Inspiration (T31+) and once after 2nd Inspiration (T55+) — never
+    // looping every turn.
+    let mut g = LAST_TARGET_SKILL_STAGE
+        .get_or_init(|| Mutex::new((0, 0)))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if g.0 == sm_cid && g.1 >= stage {
+        return;
+    }
+    *g = (sm_cid, stage);
     let Some((picks, label)) =
         plan_parent_target_skills(state, &cfg.parent_config.target_skills, reserve_sp)
     else {
         return;
     };
-    let sm_cid = j_i64(ci.get("single_mode_chara_id"));
-    let key = (sm_cid, turn, picks.clone());
-    let mut g = LAST_TARGET_SKILL_BUY
-        .get_or_init(|| Mutex::new((0, 0, Vec::new())))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if *g == key {
-        return;
-    }
-    *g = key;
+    let stage_lbl = if stage == 1 { "Post-1st Inspo" } else { "Post-2nd Inspo" };
     autoplay::start_targeted_skill_buy(picks, label.clone());
-    push_log(format!("T{turn}: Target Skills — auto-buying {label}"));
+    push_log(format!(
+        "T{turn}: Target Skills ({stage_lbl}) — auto-buying {label}"
+    ));
 }
 
 /// Check whether a scheduled race in `parent_config.race_schedule` should actually run on `turn`,
@@ -5494,7 +5559,44 @@ mod tests {
         });
         assert!(plan_parent_target_skills(&st_unhinted, &targets, 0).is_none());
 
-        // 5) Every ID in all 4 style velocity presets must exist in the embedded skill catalog.
+        // 5) Owning tier-3 Gold/evolved skill (e.g. 201253 above Front Runner Corners ◎)
+        //    must suppress re-buying lower tiers 201252 / 201251!
+        let st_t3 = json!({
+            "chara_info": {
+                "skill_point": 600,
+                "skill_array": [{"skill_id": 201253}],
+                "skill_tips_array": [{"group_id": 20125, "rarity": 1, "level": 3}]
+            }
+        });
+        assert!(plan_parent_target_skills(&st_t3, &[201252, 201251], 0).is_none());
+
+        // 6) Post-Inspiration stage & clean Home action guards
+        assert_eq!(post_inspiration_buy_stage(29), 0);
+        assert_eq!(post_inspiration_buy_stage(30), 0);
+        assert_eq!(post_inspiration_buy_stage(31), 1);
+        assert_eq!(post_inspiration_buy_stage(54), 1);
+        assert_eq!(post_inspiration_buy_stage(55), 2);
+        assert_eq!(post_inspiration_buy_stage(72), 2);
+        assert!(is_clean_home_action(&AdviceAction::Training {
+            facility_idx: 0,
+            command_id: 101,
+            is_summer: false,
+        }));
+        assert!(is_clean_home_action(&AdviceAction::Race {
+            phase: "entry".into(),
+            program_id: 163,
+            race_name: "Satsuki Sho".into(),
+            running_style: 1,
+            mandatory: true,
+            clock_limit: 5,
+        }));
+        assert!(!is_clean_home_action(&AdviceAction::EventChoice {
+            slot: 1,
+            choice_count: 2,
+        }));
+        assert!(!is_clean_home_action(&AdviceAction::ContinueEvent));
+
+        // 7) Every ID in all 4 style velocity presets must exist in the embedded skill catalog.
         let cat = catalog();
         for preset in [
             FRONT_RUNNER_VELOCITY_TARGET_SKILLS,
